@@ -620,15 +620,18 @@
 	let isDraggingFiles = $state(false);
 	let uploadMessage = $state<{ type: 'success' | 'error'; text: string; details?: any } | null>(null);
 	let autoExtractIndex = $state(true);
+	let uploadDataType = $state<'AUTO' | 'OPTIONS' | 'INDEX'>('AUTO');
 	let fileInputElement = $state<HTMLInputElement | null>(null);
 
 	// ThetaData Sync State
 	let thetadataStartDate = $state('');
 	let thetadataEndDate = $state('');
 	let thetadataMock = $state(false);
+	let thetadataSyncTarget = $state<'all' | 'index' | 'options'>('all');
 	let isThetaSyncing = $state(false);
 	let thetadataLog = $state<string | null>(null);
 	let isExtractingIndex = $state(false);
+
 
 	async function loadDataStatus(sym = dataSymbol) {
 		isDataLoading = true;
@@ -654,6 +657,7 @@
 		}
 		formData.append('symbol', dataSymbol);
 		formData.append('auto_extract_index', autoExtractIndex ? 'true' : 'false');
+		formData.append('data_type', uploadDataType);
 
 		try {
 			const res = await fetch('/api/data/upload', {
@@ -664,7 +668,7 @@
 			if (res.ok) {
 				uploadMessage = {
 					type: 'success',
-					text: `${data.files_processed} Datei(en) erfolgreich hochgeladen und verarbeitet! ${data.total_rows_uploaded.toLocaleString()} Optionen-Zeilen in die Jahres-Parquets (${data.years_affected?.join(', ') || 'N/A'}) zusammengeführt.`,
+					text: `${data.files_processed} Datei(en) erfolgreich verarbeitet (${uploadDataType === 'AUTO' ? 'Auto-Erkennung' : uploadDataType})! ${data.total_rows_uploaded.toLocaleString()} Zeilen verarbeitet.`,
 					details: data.details
 				};
 				await loadDataStatus();
@@ -696,9 +700,11 @@
 					symbol: dataSymbol,
 					start_date: thetadataStartDate || null,
 					end_date: thetadataEndDate || null,
-					mock: thetadataMock
+					mock: thetadataMock,
+					sync_target: thetadataSyncTarget
 				})
 			});
+
 			const data = await res.json();
 			thetadataLog = data.log || (data.status === 'SUCCESS' ? 'Synchronisation erfolgreich abgeschlossen.' : JSON.stringify(data));
 			if (res.ok && data.status === 'SUCCESS') {
@@ -1996,21 +2002,51 @@
 
 				<!-- Upload Zone -->
 				<div class="rounded-xl border border-slate-800 bg-slate-900/90 p-5 shadow-sm">
-					<div class="flex items-center justify-between mb-3">
+					<div class="flex flex-wrap items-center justify-between gap-3 mb-3">
 						<div>
 							<h3 class="text-sm font-bold text-white flex items-center gap-2">
 								<Upload class="h-4 w-4 text-sky-400" />
 								Parquet-Dateien hochladen
 							</h3>
 							<p class="text-xs text-slate-400 mt-0.5">
-								Ziehe .parquet-Dateien direkt hier hinein oder wähle sie aus. Unterstützt Standard-Optionen, OptionsDX Parquets und Index-Historien.
+								Ziehe .parquet-Dateien direkt hier hinein oder wähle sie aus. Das System unterscheidet automatisch oder nach deiner Vorgabe zwischen Optionen und Index.
 							</p>
 						</div>
-						<label class="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
-							<input type="checkbox" bind:checked={autoExtractIndex} class="rounded border-slate-700 bg-slate-800 text-sky-500" />
-							Index-Historie (`spx_index_history.parquet`) automatisch extrahieren
-						</label>
+
+						<div class="flex flex-wrap items-center gap-3">
+							<!-- Data Type Distinction Selector -->
+							<div class="flex items-center rounded-lg bg-slate-950 p-1 border border-slate-800 text-xs">
+								<span class="text-[11px] font-semibold text-slate-400 px-2">Dateityp:</span>
+								<button
+									type="button"
+									onclick={() => (uploadDataType = 'AUTO')}
+									class="rounded px-2.5 py-1 text-xs font-medium transition {uploadDataType === 'AUTO' ? 'bg-sky-600 text-white font-semibold shadow-sm' : 'text-slate-400 hover:text-white'}"
+								>
+									Auto-Erkennung
+								</button>
+								<button
+									type="button"
+									onclick={() => (uploadDataType = 'OPTIONS')}
+									class="rounded px-2.5 py-1 text-xs font-medium transition {uploadDataType === 'OPTIONS' ? 'bg-sky-600 text-white font-semibold shadow-sm' : 'text-slate-400 hover:text-white'}"
+								>
+									Optionen EOD
+								</button>
+								<button
+									type="button"
+									onclick={() => (uploadDataType = 'INDEX')}
+									class="rounded px-2.5 py-1 text-xs font-medium transition {uploadDataType === 'INDEX' ? 'bg-emerald-600 text-white font-semibold shadow-sm' : 'text-slate-400 hover:text-white'}"
+								>
+									Index EOD
+								</button>
+							</div>
+
+							<label class="flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
+								<input type="checkbox" bind:checked={autoExtractIndex} class="rounded border-slate-700 bg-slate-800 text-sky-500" />
+								Index auto-sync
+							</label>
+						</div>
 					</div>
+
 
 					<!-- Drag & Drop Area -->
 					<div
@@ -2067,10 +2103,14 @@
 							<div class="flex-1">
 								<p class="font-medium">{uploadMessage.text}</p>
 								{#if uploadMessage.details}
-									<ul class="mt-2 space-y-1 list-disc list-inside text-[11px] text-slate-300">
+									<ul class="mt-2 space-y-1.5 text-[11px] text-slate-300">
 										{#each uploadMessage.details as d}
-											<li>
-												<strong>{d.filename || d.file_type}:</strong> {d.message || `${d.rows_uploaded || d.rows_processed} Zeilen`}
+											<li class="flex items-center gap-2">
+												<span class="rounded px-1.5 py-0.5 text-[10px] font-bold uppercase {d.file_type === 'index' ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30' : 'bg-sky-500/20 text-sky-400 border border-sky-500/30'}">
+													{d.file_type === 'index' ? 'Index EOD' : 'Optionen EOD'}
+												</span>
+												<strong>{d.filename || 'Datei'}:</strong>
+												<span>{d.message || `${d.rows_uploaded || d.rows_processed} Zeilen`}</span>
 											</li>
 										{/each}
 									</ul>
@@ -2081,6 +2121,7 @@
 							</button>
 						</div>
 					{/if}
+
 				</div>
 
 				<!-- ThetaData Synchronisation & Merge Studio -->
@@ -2108,7 +2149,7 @@
 						</div>
 					</div>
 
-					<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 bg-slate-950/60 p-3.5 rounded-lg border border-slate-800">
+					<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 bg-slate-950/60 p-3.5 rounded-lg border border-slate-800">
 						<div>
 							<label class="text-[11px] font-semibold text-slate-400 block mb-1">Startdatum (optional)</label>
 							<input
@@ -2127,23 +2168,35 @@
 								class="w-full rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white focus:border-sky-500 focus:outline-none"
 							/>
 						</div>
+						<div>
+							<label class="text-[11px] font-semibold text-slate-400 block mb-1">Sync-Ziel</label>
+							<select
+								bind:value={thetadataSyncTarget}
+								class="w-full rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white focus:border-sky-500 focus:outline-none"
+							>
+								<option value="all">Optionen & Index EOD</option>
+								<option value="index">Nur Index EOD</option>
+								<option value="options">Nur Optionen EOD</option>
+							</select>
+						</div>
 						<div class="flex flex-col justify-end">
 							<label class="flex items-center gap-2 text-xs text-slate-300 cursor-pointer pb-2">
 								<input type="checkbox" bind:checked={thetadataMock} class="rounded border-slate-700 bg-slate-800 text-sky-500" />
-								Mock-Modus (offline Test)
+								Mock-Modus (offline)
 							</label>
 						</div>
 						<div class="flex flex-col justify-end">
 							<button
 								onclick={runThetaDataSync}
 								disabled={isThetaSyncing}
-								class="flex items-center justify-center gap-2 rounded-md bg-purple-600 px-4 py-2 text-xs font-semibold text-white hover:bg-purple-500 disabled:opacity-50 transition shadow-sm"
+								class="flex items-center justify-center gap-2 rounded-md bg-purple-600 px-3 py-2 text-xs font-semibold text-white hover:bg-purple-500 disabled:opacity-50 transition shadow-sm"
 							>
 								<RefreshCw class="h-3.5 w-3.5 {isThetaSyncing ? 'animate-spin' : ''}" />
-								{isThetaSyncing ? 'Synchronisiere...' : 'ThetaData Sync starten'}
+								{isThetaSyncing ? 'Synchronisiere...' : 'Sync starten'}
 							</button>
 						</div>
 					</div>
+
 
 					{#if thetadataLog}
 						<div class="mt-3 rounded-lg border border-slate-800 bg-slate-950 p-3">

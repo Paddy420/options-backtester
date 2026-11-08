@@ -192,4 +192,57 @@ def test_api_upload_endpoint(temp_data_dir, monkeypatch):
     assert status["total_rows"] == 1
     assert status["index_file"]["exists"] is True
 
+def test_data_type_explicit_distinction(temp_data_dir):
+    service = DataService(base_data_dir=temp_data_dir)
+
+    # 1. Upload index file explicitly
+    idx_df = pl.DataFrame({
+        "quote_date": [date(2023, 1, 3), date(2023, 1, 4)],
+        "underlying_last": [3824.14, 3852.97]
+    })
+    buf1 = tempfile.NamedTemporaryFile(suffix=".parquet", delete=False)
+    idx_df.write_parquet(buf1.name)
+    buf1.close()
+
+    res_idx = service.process_and_merge_parquet(buf1.name, "spx_index.parquet", symbol="SPX", data_type="INDEX")
+    os.remove(buf1.name)
+    assert res_idx["status"] == "SUCCESS"
+    assert res_idx["data_type"] == "INDEX_EOD"
+    assert res_idx["file_type"] == "index"
+
+    # 2. Upload options file explicitly
+    opt_df = pl.DataFrame({
+        "quote_date": [datetime(2023, 5, 10)],
+        "underlying_last": [4100.0],
+        "expire_date": [datetime(2023, 6, 16)],
+        "dte": [37.0],
+        "strike": [4000.0],
+        "bid": [12.0],
+        "ask": [12.5],
+        "last": [12.2],
+        "volume": [100],
+        "implied_volatility": [0.18],
+        "delta": [-0.20],
+        "gamma": [0.001],
+        "vega": [0.05],
+        "theta": [-0.10],
+        "rho": [-0.02],
+        "option_type": ["P"]
+    })
+    buf2 = tempfile.NamedTemporaryFile(suffix=".parquet", delete=False)
+    opt_df.write_parquet(buf2.name)
+    buf2.close()
+
+    res_opt = service.process_and_merge_parquet(buf2.name, "spx_opt.parquet", symbol="SPX", data_type="OPTIONS")
+    os.remove(buf2.name)
+    assert res_opt["status"] == "SUCCESS"
+    assert res_opt["data_type"] == "OPTION_EOD"
+    assert res_opt["file_type"] == "options"
+
+    # 3. Test sync_target="index" in mock mode
+    sync_idx = service.sync_thetadata(symbol="SPX", mock=True, sync_target="index")
+    assert sync_idx["status"] == "SUCCESS"
+    assert "Mock index saved" in sync_idx["log"]
+
+
 

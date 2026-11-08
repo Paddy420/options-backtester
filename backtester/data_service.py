@@ -185,12 +185,14 @@ class DataService:
         file_source,
         original_filename: str,
         symbol: str = "SPX",
-        auto_extract_index: bool = True
+        auto_extract_index: bool = True,
+        data_type: str = "AUTO"
     ) -> Dict[str, Any]:
         """
         Processes an uploaded parquet file (or bytes/buffer), normalizes columns,
         merges it into yearly partitioned files `{symbol.lower()}_eod_{year}.parquet`,
         and automatically updates the underlying index history if requested.
+        Supports data_type: 'AUTO', 'OPTIONS' (Option EOD), or 'INDEX' (Index EOD).
         """
         sym = symbol.upper()
         symbol_dir = os.path.join(self.base_data_dir, sym)
@@ -208,17 +210,39 @@ class DataService:
 
         lower_cols = [c.lower() for c in clean_cols]
 
-        # Case 1: Underlying index file (only quote_date & underlying_last / close)
-        is_index_file = (
-            ("quote_date" in lower_cols or "date" in lower_cols)
-            and ("underlying_last" in lower_cols or "close" in lower_cols or "price" in lower_cols)
-            and ("strike" not in lower_cols and "c_bid" not in lower_cols)
-        )
+        mode = (data_type or "AUTO").upper()
+        if mode == "INDEX":
+            is_index_file = True
+        elif mode == "OPTIONS":
+            is_index_file = False
+        else:  # AUTO detection
+            is_index_file = (
+                ("quote_date" in lower_cols or "date" in lower_cols)
+                and ("underlying_last" in lower_cols or "close" in lower_cols or "price" in lower_cols)
+                and ("strike" not in lower_cols and "c_bid" not in lower_cols)
+            )
 
         if is_index_file:
-            date_col = "quote_date" if "quote_date" in lower_cols else "date"
-            price_col = next(c for c in lower_cols if c in ["underlying_last", "close", "price"])
-            
+            date_col = next((c for c in lower_cols if c in ["quote_date", "date"]), None)
+            if not date_col:
+                # Fallback to the first date-like column
+                for col in clean_cols:
+                    if df[col].dtype == pl.Date or str(df[col].dtype).startswith("Datetime"):
+                        date_col = col.lower()
+                        break
+            if not date_col:
+                raise ValueError(f"Datumsspalte ('quote_date' oder 'date') in Index-Datei '{original_filename}' nicht gefunden.")
+
+            price_col = next((c for c in lower_cols if c in ["underlying_last", "close", "price"]), None)
+            if not price_col:
+                # Fallback to first numeric column
+                for col in clean_cols:
+                    if col.lower() != date_col and df[col].dtype in [pl.Float64, pl.Float32, pl.Int64, pl.Int32]:
+                        price_col = col.lower()
+                        break
+            if not price_col:
+                raise ValueError(f"Schlusskurs-Spalte ('underlying_last', 'close', 'price') in Index-Datei '{original_filename}' nicht gefunden.")
+
             # Find actual casing
             real_date_col = clean_cols[lower_cols.index(date_col)]
             real_price_col = clean_cols[lower_cols.index(price_col)]
@@ -228,7 +252,6 @@ class DataService:
                 pl.col("quote_date").cast(pl.Date),
                 pl.col(real_price_col).cast(pl.Float64).alias("underlying_last")
             ]).drop_nulls().unique(subset=["quote_date"]).sort("quote_date")
-
 
             index_file_path = os.path.join(symbol_dir, f"{sym.lower()}_index_history.parquet")
             if os.path.exists(index_file_path):
@@ -243,10 +266,19 @@ class DataService:
             return {
                 "status": "SUCCESS",
                 "file_type": "index",
+                "data_type": "INDEX_EOD",
                 "symbol": sym,
+                "filename": original_filename,
                 "rows_processed": idx_df.height,
+                "trading_days": idx_df.height,
+                "min_date": str(idx_df["quote_date"].min()),
+                "max_date": str(idx_df["quote_date"].max()),
                 "message": f"Successfully updated index history with {idx_df.height} trading days."
             }
+
+        # Validate options file if explicitly requested
+        if mode == "OPTIONS" and ("strike" not in lower_cols and "c_bid" not in lower_cols):
+            raise ValueError(f"Datei '{original_filename}' enthält keine Options-Daten (Spalte 'strike' oder 'c_bid' fehlt).")
 
         # Case 2: Wide OptionsDX format (C_BID, P_BID, etc.)
         if "c_bid" in lower_cols and "p_bid" in lower_cols:
@@ -254,6 +286,7 @@ class DataService:
         else:
             # Case 3: Long options format
             df = self._normalize_standard_options(df)
+
 
         # Ensure all canonical columns exist
         for col in CANONICAL_COLUMNS:
@@ -325,6 +358,7 @@ class DataService:
         return {
             "status": "SUCCESS",
             "file_type": "options",
+            "data_type": "OPTION_EOD",
             "symbol": sym,
             "filename": original_filename,
             "rows_uploaded": df.height,
@@ -336,6 +370,7 @@ class DataService:
         }
 
     def _normalize_optionsdx_wide(self, df: pl.DataFrame) -> pl.DataFrame:
+
         """Transforms OptionsDX wide format (calls and puts on same row) to standard long format."""
         col_map = {c.lower(): c for c in df.columns}
         
@@ -490,11 +525,13 @@ class DataService:
         symbol: str = "SPX",
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
-        mock: bool = False
+        mock: bool = False,
+        sync_target: str = "all"
     ) -> Dict[str, Any]:
         """
         Executes the ThetaData EOD data pull and Greeks calculation engine,
         merging with existing Parquet files and updating the index history.
+        sync_target: 'all' (Options + Index), 'index' (Index EOD only), 'options' (Option EOD only).
         """
         import sys
         import subprocess
@@ -509,7 +546,8 @@ class DataService:
         dest_dir = os.path.join(self.base_data_dir, sym, "parquet")
         os.makedirs(dest_dir, exist_ok=True)
 
-        cmd = [sys.executable, script_path, "--symbol", sym, "--dest-dir", dest_dir]
+        target = (sync_target or "all").lower()
+        cmd = [sys.executable, script_path, "--symbol", sym, "--dest-dir", dest_dir, "--sync-target", target]
 
         if mock:
             cmd.append("--mock")
@@ -532,19 +570,24 @@ class DataService:
             return {
                 "status": "ERROR",
                 "symbol": sym,
+                "sync_target": target,
                 "exit_code": result.returncode,
                 "log": log_output,
                 "message": f"ThetaData sync failed with exit code {result.returncode}."
             }
 
-        # Auto-extract index history after successful sync
-        index_res = self.extract_underlying_index(symbol=sym)
+        # Auto-extract index history if options were updated and not index-only
+        index_res = None
+        if target in ["all", "options"]:
+            index_res = self.extract_underlying_index(symbol=sym)
 
         return {
             "status": "SUCCESS",
             "symbol": sym,
+            "sync_target": target,
             "log": log_output,
             "index_result": index_res,
-            "message": f"ThetaData sync completed successfully for {sym}."
+            "message": f"ThetaData sync completed successfully for {sym} (Target: {target})."
         }
+
 

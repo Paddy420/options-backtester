@@ -62,6 +62,8 @@ class ThetaDataSyncRequest(BaseModel):
     start_date: Optional[str] = None
     end_date: Optional[str] = None
     mock: bool = False
+    sync_target: str = "all"  # 'all', 'index', or 'options'
+
 
 class ExtractIndexRequest(BaseModel):
     symbol: str = "SPX"
@@ -161,7 +163,8 @@ def get_data_status(symbol: str = "SPX"):
 async def upload_parquet_files(
     files: List[UploadFile] = File(...),
     symbol: str = Form("SPX"),
-    auto_extract_index: bool = Form(True)
+    auto_extract_index: bool = Form(True),
+    data_type: str = Form("AUTO")
 ):
     try:
         results = []
@@ -182,7 +185,8 @@ async def upload_parquet_files(
                     file_source=tmp_path,
                     original_filename=filename,
                     symbol=symbol,
-                    auto_extract_index=auto_extract_index
+                    auto_extract_index=auto_extract_index,
+                    data_type=data_type
                 )
                 results.append(res)
                 total_rows += res.get("rows_uploaded", res.get("rows_processed", 0))
@@ -195,6 +199,7 @@ async def upload_parquet_files(
         return {
             "status": "SUCCESS",
             "files_processed": len(files),
+            "data_type_requested": data_type,
             "total_rows_uploaded": total_rows,
             "years_affected": sorted(list(all_years)),
             "details": results
@@ -209,10 +214,12 @@ def sync_thetadata_endpoint(req: ThetaDataSyncRequest):
             symbol=req.symbol,
             start_date=req.start_date,
             end_date=req.end_date,
-            mock=req.mock
+            mock=req.mock,
+            sync_target=req.sync_target
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
 
 @app.post("/api/data/extract-index")
 def extract_index_endpoint(req: ExtractIndexRequest):

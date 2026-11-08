@@ -329,7 +329,9 @@ def main():
     parser.add_argument("--symbol", type=str, default="SPX", help="Underlying ticker (default: SPX)")
     parser.add_argument("--creds-file", type=str, default="creds.txt", help="Path to credentials file (default: creds.txt)")
     parser.add_argument("--dest-dir", type=str, default=None, help="Destination directory for parquet files (default: historical_data/<symbol>/parquet)")
+    parser.add_argument("--sync-target", type=str, choices=["all", "index", "options"], default="all", help="Data to sync: 'all', 'index', or 'options' (default: all)")
     parser.add_argument("--div-yield", type=float, default=0.015, help="Annual dividend yield to use in Greeks calculation (default: 0.015 for SPX)")
+
     parser.add_argument("--mock", action="store_true", help="Run in mock mode to verify calculations and parquet schema offline")
     
     args = parser.parse_args()
@@ -382,18 +384,31 @@ def main():
     
     print(f"=== ThetaData EOD Data Pull & Greeks Engine ===")
     print(f"Symbol:      {args.symbol.upper()}")
+    print(f"Sync Target: {args.sync_target.upper()}")
     print(f"Date Range:  {start_dt} to {end_dt}")
     print(f"Dest Dir:    {dest_dir}")
     print(f"Mock Mode:   {args.mock}")
     
     if args.mock:
         df, rate_df = generate_mock_data(start_dt, end_dt, args.symbol)
-        df_greeks = calculate_greeks(df, rate_df, args.div_yield)
-        save_to_parquet(df_greeks, dest_dir, args.symbol)
-        print("Mock test complete! Parquet file written successfully.")
-        sys.exit(0)
+        if args.sync_target in ["all", "index"]:
+            index_df = df.select(["quote_date", "underlying_last"]).unique(subset=["quote_date"]).sort("quote_date")
+            index_file = os.path.join(os.path.dirname(dest_dir), f"{args.symbol.lower()}_index_history.parquet")
+            os.makedirs(os.path.dirname(index_file), exist_ok=True)
+            index_df.write_parquet(index_file)
+            print(f"Mock index saved to {os.path.basename(index_file)} ({index_df.height} days)")
+            if args.sync_target == "index":
+                print("Mock test complete! Index history written successfully.")
+                sys.exit(0)
+
+        if args.sync_target in ["all", "options"]:
+            df_greeks = calculate_greeks(df, rate_df, args.div_yield)
+            save_to_parquet(df_greeks, dest_dir, args.symbol)
+            print("Mock test complete! Options parquet file written successfully.")
+            sys.exit(0)
         
     # Real Mode Execution
+
     # Load Credentials
     email = os.getenv("THETADATA_EMAIL")
     password = os.getenv("THETADATA_PASSWORD")
@@ -433,9 +448,28 @@ def main():
     try:
         underlying_ticks = fetch_underlying_history(tdx, args.symbol, start_str, end_str)
         index_df = extract_close_price(underlying_ticks)
+
+        # Save index if target is "all" or "index"
+        if args.sync_target in ["all", "index"]:
+            index_file = os.path.join(os.path.dirname(dest_dir), f"{args.symbol.lower()}_index_history.parquet")
+            os.makedirs(os.path.dirname(index_file), exist_ok=True)
+            if os.path.exists(index_file):
+                existing_idx = pl.read_parquet(index_file)
+                combined_idx = pl.concat([existing_idx, index_df]).unique(subset=["quote_date"]).sort("quote_date")
+            else:
+                combined_idx = index_df
+            combined_idx.write_parquet(index_file)
+            csv_path = os.path.splitext(index_file)[0] + ".csv"
+            combined_idx.write_csv(csv_path)
+            print(f"Saved {combined_idx.height:,} index trading days to {os.path.basename(index_file)}")
+
+        if args.sync_target == "index":
+            print("\nProcessing complete! Index history fetched and saved successfully.")
+            sys.exit(0)
     except Exception as e:
         print(f"Error: Failed to fetch underlying index closing prices: {e}")
         sys.exit(1)
+
         
     # 3. Pull options EOD date-by-date
     # Since expiration="*" is restricted to single-day queries EOD, we loop through dates
