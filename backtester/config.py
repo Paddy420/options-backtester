@@ -90,6 +90,7 @@ class BacktestConfig(BaseModel):
     max_margin_usage_pct: float = Field(1.0, ge=0.0, description="Limit of margin to equity ratio allowed (e.g. 1.0 = 100%)")
     earn_interest: bool = Field(True, description="Whether the cash balance earns the daily risk-free rate interest")
     sharpe_frequency: Literal["DAILY", "WEEKLY", "MONTHLY"] = Field("DAILY", description="Frequency of returns for Sharpe ratio calculation")
+    policy_code: Optional[str] = Field(None, description="Optional custom Python policy code validated by PreFlightValidator")
 
     @model_validator(mode="after")
     def validate_legs(self) -> 'BacktestConfig':

@@ -11,12 +11,28 @@ from backtester.portfolio import Portfolio, Leg, Trade
 logger = logging.getLogger(__name__)
 
 class BacktestEngine:
-    def __init__(self, config: BacktestConfig):
+    def __init__(self, config: BacktestConfig, policies: Optional[List[Any]] = None):
         self.config = config
         self.portfolio = Portfolio(config.initial_capital)
         self.data_manager = DataManager(config.options_dir)
         self.signal_engine = SignalEngine(config.index_file_path, config.entry_filters)
         self.daily_records: List[Dict[str, Any]] = []
+
+        # Composable Policy Support
+        self.adjustment_policies: List[Any] = []
+        self.sizing_policy: Optional[Any] = None
+        self.filter_policies: List[Any] = []
+
+        if policies:
+            for p in policies:
+                self._register_policy(p)
+
+        if getattr(config, "policy_code", None):
+            from backtester.policies import PreFlightValidator
+            is_valid, msg, instance = PreFlightValidator.validate(config.policy_code)
+            if not is_valid:
+                raise ValueError(f"Invalid policy_code in BacktestConfig: {msg}")
+            self._register_policy(instance)
 
         # Parse and store custom exit rules to avoid parsing on every loop iteration
         self.parsed_exit_rules = []
@@ -48,6 +64,15 @@ class BacktestEngine:
             if r_rule.trigger_event == "CUSTOM" and r_rule.trigger_rule:
                 all_rules.append(r_rule.trigger_rule)
         self.signal_engine.precalculate_indicators(all_rules)
+
+    def _register_policy(self, p: Any):
+        """Registers a composable policy component."""
+        if hasattr(p, "evaluate"):
+            self.adjustment_policies.append(p)
+        if hasattr(p, "calculate_contracts"):
+            self.sizing_policy = p
+        if hasattr(p, "allow_entry"):
+            self.filter_policies.append(p)
 
 
     def _get_trading_dates(self) -> List[date]:
@@ -134,6 +159,54 @@ class BacktestEngine:
                     continue
 
                 trade.update_state(quote_date, df_day)
+
+                # Check composable adjustment policies first (if provided)
+                if self.adjustment_policies:
+                    market_ctx = self.indicator_lookup.get(quote_date, {}) if hasattr(self, "indicator_lookup") else {}
+                    handled_by_policy = False
+                    for adj_policy in self.adjustment_policies:
+                        actions = adj_policy.evaluate(trade, quote_date, df_day, market_ctx)
+                        for action in actions:
+                            from backtester.policies.base import CloseTradeAction, RollTradeAction
+                            if isinstance(action, CloseTradeAction):
+                                self.portfolio.exit_trade(trade, quote_date, slippage=self.config.slippage, reason=action.reason)
+                                handled_by_policy = True
+                                break
+                            elif isinstance(action, RollTradeAction):
+                                from backtester.config import RollRule
+                                policy_roll_rule = RollRule(
+                                    trigger_event="CUSTOM",
+                                    trigger_rule="policy",
+                                    roll_action=action.action_type,
+                                    target_dte=action.target_dte,
+                                    target_delta=action.target_delta,
+                                    max_roll_delta=action.max_roll_delta,
+                                    max_target_dte=action.max_target_dte,
+                                    keep_expiration=action.keep_expiration,
+                                    min_roll_premium=action.min_roll_premium
+                                )
+                                spot_price = df_day["underlying_last"][0] if df_day.height > 0 else 0.0
+                                rolled_legs = self._construct_rolled_legs(trade, policy_roll_rule, quote_date, df_day, spot_price)
+                                if rolled_legs is not None:
+                                    trade_idx = len(self.portfolio.active_trades) + len(self.portfolio.closed_trades) + 1
+                                    new_trade_id = f"T_{quote_date.strftime('%Y%m%d')}_{trade_idx}"
+                                    reason = f"Policy Rolled ({action.reason})"
+                                    self.portfolio.roll_trade(
+                                        trade=trade,
+                                        quote_date=quote_date,
+                                        slippage=self.config.slippage,
+                                        reason=reason,
+                                        new_legs=rolled_legs,
+                                        new_trade_id=new_trade_id,
+                                        underlying_last=spot_price,
+                                        allocation_exceeded=trade.allocation_exceeded
+                                    )
+                                    handled_by_policy = True
+                                    break
+                        if handled_by_policy:
+                            break
+                    if handled_by_policy:
+                        continue
                 
                 # Check roll rules first
                 triggered_roll_rule = self._check_roll_rules(trade, quote_date, df_day)
@@ -269,7 +342,15 @@ class BacktestEngine:
             # ----------------------------------------------------
             # Step 2: Evaluate New Entries
             # ----------------------------------------------------
-            if quote_date in signal_dates:
+            allow_entry = (quote_date in signal_dates)
+            if allow_entry and self.filter_policies:
+                market_ctx = self.indicator_lookup.get(quote_date, {}) if hasattr(self, "indicator_lookup") else {}
+                for f_pol in self.filter_policies:
+                    if not f_pol.allow_entry(quote_date, market_ctx):
+                        allow_entry = False
+                        break
+
+            if allow_entry:
                 spot_price = df_day["underlying_last"][0] if df_day.height > 0 else 0.0
                 selected_legs, allocation_exceeded = self._select_legs_for_entry(
                     quote_date, df_day, spot_price, self.config.legs
@@ -448,6 +529,24 @@ class BacktestEngine:
         allocation_exceeded = False
         if force_contracts is not None:
             contracts = force_contracts
+        elif self.sizing_policy is not None:
+            is_vertical = False
+            if len(selected_legs_data) == 2:
+                leg0 = selected_legs_data[0]
+                leg1 = selected_legs_data[1]
+                if (leg0["row"]["expire_date"] == leg1["row"]["expire_date"] and
+                    leg0["cfg"].option_type == leg1["cfg"].option_type and
+                    leg0["cfg"].action != leg1["cfg"].action):
+                    is_vertical = True
+            if is_vertical:
+                spread_width = abs(selected_legs_data[0]["row"]["strike"] - selected_legs_data[1]["row"]["strike"])
+                risk_per_contract = spread_width * 100.0
+            else:
+                risk_per_contract = 100.0 * spot_price * 0.10
+            setup = {"risk_per_contract": risk_per_contract, "spot_price": spot_price}
+            market_data = self.indicator_lookup.get(quote_date, {}) if hasattr(self, "indicator_lookup") else {}
+            contracts = self.sizing_policy.calculate_contracts(self.portfolio, setup, market_data)
+            contracts = max(1, contracts)
         elif self.config.sizing_mode == "RISK_PCT":
             is_vertical = False
             if len(selected_legs_data) == 2:
