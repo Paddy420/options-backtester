@@ -737,9 +737,9 @@
 </script>
 
 
-<div class="flex h-screen w-full flex-col bg-slate-950 font-sans text-slate-100 antialiased selection:bg-sky-500/30 selection:text-white">
+<div class="flex min-h-screen w-full flex-col bg-slate-950 font-sans text-slate-100 antialiased selection:bg-sky-500/30 selection:text-white">
 	<!-- Top App Header -->
-	<header class="flex h-14 flex-shrink-0 items-center justify-between border-b border-slate-800 bg-slate-900 px-5">
+	<header class="sticky top-0 z-30 flex h-14 flex-shrink-0 items-center justify-between border-b border-slate-800 bg-slate-900/95 backdrop-blur px-5">
 		<div class="flex items-center gap-3">
 			<div class="flex h-8 w-8 items-center justify-center rounded-lg bg-sky-500/20 text-sky-400">
 				<TrendingUp class="h-5 w-5" />
@@ -754,7 +754,7 @@
 		</div>
 
 		<!-- Main Workspace Tabs -->
-		<div class="flex items-center gap-1 rounded-lg bg-slate-950/70 p-1 border border-slate-800">
+		<div class="flex items-center gap-1 rounded-lg bg-slate-950/70 p-1 border border-slate-800 overflow-x-auto max-w-full">
 			<button
 				onclick={() => (activeTab = 'studio')}
 				class="flex items-center gap-2 rounded-md px-3.5 py-1.5 text-xs font-medium transition {activeTab ===
@@ -814,17 +814,18 @@
 	</header>
 
 	<!-- Main App Content -->
-	<main class="flex-1 min-h-0 overflow-hidden p-3.5">
+	<main class="flex-1 w-full min-h-0 p-3.5">
 		{#if activeTab === 'studio'}
-			<div class="flex h-full w-full gap-0 overflow-hidden relative">
+			<div class="flex flex-col lg:flex-row w-full gap-4 relative">
 				<!-- Left Column: Agent Co-Pilot (Collapsible & Resizable) -->
 				{#if isChatOpen}
 					<div
-						style="width: {chatWidth}px; min-width: 300px; max-width: 65vw;"
-						class="flex h-full min-h-0 flex-shrink-0 flex-col rounded-xl border border-slate-800 bg-slate-900/80 p-3.5 shadow-2xl transition-[width] {isDragging ? 'transition-none select-none' : 'duration-150'}"
+						style="width: {chatWidth}px; min-width: 300px; max-width: 100%;"
+						class="flex flex-col rounded-xl border border-slate-800 bg-slate-900/90 p-3.5 shadow-2xl lg:sticky lg:top-20 lg:h-[calc(100vh-6rem)] h-[560px] w-full lg:w-auto flex-shrink-0 transition-[width] relative {isDragging ? 'transition-none select-none' : 'duration-150'}"
 					>
 						<!-- Agent Header -->
 						<div class="mb-2.5 flex flex-shrink-0 items-center justify-between border-b border-slate-800 pb-2.5">
+
 							<div class="flex items-center gap-2">
 								<div class="rounded-md bg-sky-500/20 p-1 text-sky-400">
 									<Bot class="h-4 w-4" />
@@ -960,33 +961,35 @@
 						</div>
 					</div>
 
-					<!-- Resizer Handle -->
+					<!-- Resizer Handle (Desktop only) -->
+					<!-- svelte-ignore a11y_no_static_element_interactions -->
 					<div
 						onpointerdown={startResizing}
 						role="separator"
 						aria-orientation="vertical"
 						title="Breite anpassen durch Ziehen"
-						class="group relative flex h-full w-3 flex-shrink-0 cursor-col-resize items-center justify-center transition hover:bg-sky-500/10 {isDragging ? 'bg-sky-500/20' : ''}"
+						class="hidden lg:flex group relative h-full w-3 flex-shrink-0 cursor-col-resize items-center justify-center transition hover:bg-sky-500/10 {isDragging ? 'bg-sky-500/20' : ''}"
 					>
-						<div class="h-8 w-1 rounded-full bg-slate-700 transition group-hover:bg-sky-400 {isDragging ? 'bg-sky-400' : ''}"></div>
+						<div class="h-10 w-1 rounded-full bg-slate-700 transition group-hover:bg-sky-400 group-hover:w-1.5 {isDragging ? 'bg-sky-400' : ''}"></div>
 					</div>
 				{:else}
 					<!-- Expand Agent Sidebar Button -->
-					<div class="mr-3 flex flex-shrink-0 flex-col justify-start">
+					<div class="flex flex-shrink-0 flex-col justify-start mb-2 lg:mb-0">
 						<button
 							onclick={() => (isChatOpen = true)}
 							title="Agent Co-Pilot einblenden"
-							class="flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-900 px-3 py-2.5 text-xs font-semibold text-slate-300 shadow-lg hover:bg-slate-800 hover:text-white transition"
+							class="flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-900 px-3 py-2 text-xs font-semibold text-slate-300 shadow-lg hover:bg-slate-800 hover:text-white transition"
 						>
 							<Bot class="h-4 w-4 text-sky-400" />
-							<span>Agent Co-Pilot</span>
+							<span>Agent Co-Pilot einblenden</span>
 							<ChevronRight class="h-4 w-4 text-slate-400" />
 						</button>
 					</div>
 				{/if}
 
 				<!-- Right Column: Manual Strategy Studio & Analytics Workbench -->
-				<div class="flex-1 flex h-full min-w-0 min-h-0 flex-col space-y-3.5 overflow-y-auto pr-1">
+				<div class="flex-1 min-w-0 flex flex-col space-y-4 pb-16">
+
 					<!-- Top Action Bar & Strategy Presets -->
 					<div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-900/90 p-3 shadow-lg">
 						<div class="flex items-center gap-3">
@@ -1694,7 +1697,7 @@
 			</div>
 		{:else if activeTab === 'lab'}
 			<!-- Tab 2: Autonomous Research Lab -->
-			<div class="h-full flex flex-col space-y-4 max-w-5xl mx-auto">
+			<div class="w-full flex flex-col space-y-5 max-w-5xl mx-auto pb-16">
 				<div class="rounded-xl border border-slate-800 bg-slate-900/80 p-5 shadow-xl">
 					<div class="flex items-center gap-2 border-b border-slate-800 pb-3 mb-4">
 						<Sparkles class="h-5 w-5 text-sky-400" />
@@ -1754,11 +1757,12 @@
 				</div>
 
 				<!-- Research Results Lineage -->
-				<div class="flex-1 rounded-xl border border-slate-800 bg-slate-900/80 p-5 shadow-xl overflow-y-auto">
+				<div class="rounded-xl border border-slate-800 bg-slate-900/80 p-5 shadow-xl">
 					<h3 class="text-xs font-bold uppercase tracking-wider text-slate-300 mb-3 flex items-center gap-2">
 						<GitBranch class="h-4 w-4 text-emerald-400" />
 						Forschungs-Ergebnisse & Mutations-Stammbaum
 					</h3>
+
 
 					<div class="space-y-3">
 						{#each sweepResults as r}
@@ -1813,7 +1817,7 @@
 			</div>
 		{:else if activeTab === 'experiments'}
 			<!-- Tab 3: Leaderboard & SQLite Store -->
-			<div class="h-full flex flex-col space-y-4 max-w-5xl mx-auto">
+			<div class="w-full flex flex-col space-y-5 max-w-5xl mx-auto pb-16">
 				<div class="flex items-center justify-between border-b border-slate-800 pb-3">
 					<div>
 						<h2 class="text-sm font-bold text-white">Strategie-Leaderboard (SQLite Store)</h2>
@@ -1834,7 +1838,7 @@
 					</div>
 				</div>
 
-				<div class="flex-1 overflow-y-auto rounded-xl border border-slate-800 bg-slate-900/80 p-4 shadow-xl">
+				<div class="overflow-x-auto rounded-xl border border-slate-800 bg-slate-900/80 p-4 shadow-xl">
 					<table class="w-full text-left text-xs">
 						<thead class="sticky top-0 bg-slate-900 text-[10px] uppercase text-slate-400 border-b border-slate-800">
 							<tr>
@@ -1872,7 +1876,8 @@
 			</div>
 		{:else if activeTab === 'data'}
 			<!-- Data Management & Parquet Upload Studio -->
-			<div class="flex flex-1 flex-col gap-5 overflow-y-auto p-6 max-w-7xl mx-auto w-full">
+			<div class="flex flex-col gap-6 max-w-7xl mx-auto w-full pb-16">
+
 				<!-- Header Row -->
 				<div class="flex flex-wrap items-center justify-between gap-4">
 					<div>
