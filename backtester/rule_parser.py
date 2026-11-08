@@ -1,0 +1,105 @@
+import re
+import ast
+
+class PolarsTransformer(ast.NodeTransformer):
+    """
+    Transforms Python AST to support Polars-compatible expressions.
+    - Replaces Python 'and' with BitAnd '&'
+    - Replaces Python 'or' with BitOr '|'
+    - Replaces Python logical negation 'not' with Invert '~'
+    - Splits chained comparisons (a < b < c) into parenthesized BitAnd expressions ((a < b) & (b < c))
+    """
+    def visit_BoolOp(self, node):
+        self.generic_visit(node)
+        if isinstance(node.op, ast.And):
+            op = ast.BitAnd()
+        elif isinstance(node.op, ast.Or):
+            op = ast.BitOr()
+        else:
+            return node
+            
+        left = node.values[0]
+        for right in node.values[1:]:
+            left = ast.BinOp(left=left, op=op, right=right)
+        return left
+
+    def visit_UnaryOp(self, node):
+        self.generic_visit(node)
+        if isinstance(node.op, ast.Not):
+            node.op = ast.Invert()
+        return node
+
+    def visit_Compare(self, node):
+        self.generic_visit(node)
+        if len(node.ops) <= 1:
+            return node
+            
+        compares = []
+        current_left = node.left
+        for op, comp in zip(node.ops, node.comparators):
+            compares.append(ast.Compare(left=current_left, ops=[op], comparators=[comp]))
+            current_left = comp
+            
+        left = compares[0]
+        for right in compares[1:]:
+            left = ast.BinOp(left=left, op=ast.BitAnd(), right=right)
+        return left
+
+def parse_and_rewrite_rule(rule: str) -> tuple[str, str, dict]:
+    """
+    Parses a custom rule string (e.g. "(price - ema(21)) / atr(14) > 1.5")
+    Returns a tuple:
+      - polars_expr_str: for entry filtering in Polars (e.g. "(pl.col('underlying_last') - pl.col('ema_21')) / pl.col('atr_14') > 1.5")
+      - python_expr_str: for exit evaluation in Python (e.g. "(underlying_last - ema_21) / atr_14 > 1.5")
+      - indicators: dictionary of indicator types and periods found, e.g. {"sma": [50], "ema": [21], "atr": [14]}
+    """
+    # Replace decimal commas with periods (e.g. 1,5 -> 1.5)
+    rule = re.sub(r"(\d+),(\d+)", r"\1.\2", rule)
+    
+    # Find all indicators with optional spaces
+    indicators = {"sma_vix": [], "ema_vix": [], "sma": [], "ema": [], "atr": []}
+    
+    for ind in ["sma_vix", "ema_vix", "sma", "ema", "atr"]:
+        pattern = re.compile(rf"{ind}\s*\(\s*(\d+)\s*\)", re.IGNORECASE)
+        for match in pattern.finditer(rule):
+            period = int(match.group(1))
+            if period not in indicators[ind]:
+                indicators[ind].append(period)
+                
+    # Normalize price/close aliases and VIX indicators (case-insensitive, whole words only)
+    rule_clean = rule
+    rule_clean = re.sub(r"\bprice\b", "underlying_last", rule_clean, flags=re.IGNORECASE)
+    rule_clean = re.sub(r"\bclose\b", "underlying_last", rule_clean, flags=re.IGNORECASE)
+    rule_clean = re.sub(r"\bvix\b", "vix", rule_clean, flags=re.IGNORECASE)
+    rule_clean = re.sub(r"\biv_rank\b", "vix_rank", rule_clean, flags=re.IGNORECASE)
+    rule_clean = re.sub(r"\bvix_rank\b", "vix_rank", rule_clean, flags=re.IGNORECASE)
+    
+    # Generate python expression string (e.g. replace ema(21) with ema_21)
+    py_expr = rule_clean
+    for ind, periods in indicators.items():
+        for p in periods:
+            pattern = re.compile(rf"{ind}\s*\(\s*{p}\s*\)", re.IGNORECASE)
+            py_expr = pattern.sub(f"{ind}_{p}", py_expr)
+            
+    # Generate Polars expression string using AST transformation
+    try:
+        tree = ast.parse(py_expr, mode='eval')
+        transformer = PolarsTransformer()
+        transformed_tree = transformer.visit(tree)
+        pl_expr_raw = ast.unparse(transformed_tree)
+    except Exception:
+        # Fallback to regex-based replacement if AST parsing fails
+        pl_expr_raw = py_expr
+        pl_expr_raw = re.sub(r"\bnot\b", "~", pl_expr_raw, flags=re.IGNORECASE)
+        
+    pl_expr = pl_expr_raw
+    cols_to_wrap = ["underlying_last", "vix", "vix_rank"]
+    for ind, periods in indicators.items():
+        for p in periods:
+            cols_to_wrap.append(f"{ind}_{p}")
+            
+    for col in cols_to_wrap:
+        # Wrap whole words only using word boundary
+        pl_expr = re.sub(rf"\b{col}\b", f"pl.col('{col}')", pl_expr)
+        
+    return pl_expr, py_expr, indicators

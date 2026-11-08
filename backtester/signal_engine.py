@@ -1,0 +1,326 @@
+import os
+from datetime import date
+from typing import Set, List
+import polars as pl
+import logging
+from backtester.config import EntryFilters
+
+logger = logging.getLogger(__name__)
+
+class SignalEngine:
+    def __init__(self, index_file_path: str, filters: EntryFilters):
+        self.index_file_path = os.path.abspath(index_file_path)
+        self.filters = filters
+        self.df_index = None
+
+    def _load_index_data(self) -> pl.DataFrame:
+        if not os.path.exists(self.index_file_path):
+            raise FileNotFoundError(f"Underlying index price file not found: {self.index_file_path}")
+
+        logger.info(f"Loading underlying index data from {self.index_file_path}...")
+        
+        ext = os.path.splitext(self.index_file_path)[1].lower()
+        if ext == ".parquet":
+            df = pl.read_parquet(self.index_file_path)
+        elif ext == ".csv":
+            df = pl.read_csv(self.index_file_path)
+        else:
+            raise ValueError(f"Unsupported index file format '{ext}'. Must be .csv or .parquet")
+
+        # Normalize date column
+        date_col = None
+        for col in ["quote_date", "date", "Date", "QUOTE_DATE"]:
+            if col in df.columns:
+                date_col = col
+                break
+
+        if not date_col:
+            raise ValueError(f"Could not find a valid date column in index file. Columns: {df.columns}")
+
+        # Rename date column to quote_date
+        if date_col != "quote_date":
+            df = df.rename({date_col: "quote_date"})
+
+        # Normalize date column type
+        quote_date_type = df.schema["quote_date"]
+        if quote_date_type not in (pl.Date,):
+            if quote_date_type in (pl.Utf8, pl.String):
+                df = df.with_columns([
+                    pl.col("quote_date").str.strptime(pl.Date, "%Y-%m-%d", strict=False)
+                    .fill_null(pl.col("quote_date").str.strptime(pl.Date, "%Y%m%d", strict=False))
+                    .alias("quote_date")
+                ])
+            else:
+                df = df.with_columns([
+                    pl.col("quote_date").cast(pl.String).str.strptime(pl.Date, "%Y%m%d", strict=False).alias("quote_date")
+                ])
+
+        # Normalize price column (e.g. underlying_last or close)
+        price_col = None
+        for col in ["underlying_last", "close", "Close", "underlying_price"]:
+            if col in df.columns:
+                price_col = col
+                break
+        
+        if price_col and price_col != "underlying_last":
+            df = df.rename({price_col: "underlying_last"})
+        elif not price_col:
+            logger.warning("No price column found in index file. Custom price filters might fail.")
+
+        # Try loading VIX data separately
+        try:
+            base_dir = os.path.dirname(os.path.dirname(self.index_file_path))
+            vix_parquet = os.path.join(base_dir, "VIX", "vix_index_history.parquet")
+            vix_csv = os.path.join(base_dir, "VIX", "vix_index_history.csv")
+            
+            df_vix = None
+            if os.path.exists(vix_parquet):
+                df_vix = pl.read_parquet(vix_parquet)
+            elif os.path.exists(vix_csv):
+                df_vix = pl.read_csv(vix_csv)
+                
+            if df_vix is not None:
+                # Normalize quote_date column in VIX
+                vix_date_col = None
+                for col in ["quote_date", "date", "Date", "QUOTE_DATE"]:
+                    if col in df_vix.columns:
+                        vix_date_col = col
+                        break
+                if vix_date_col and vix_date_col != "quote_date":
+                    df_vix = df_vix.rename({vix_date_col: "quote_date"})
+                
+                # Cast quote_date in VIX to Date
+                if df_vix.schema["quote_date"] not in (pl.Date,):
+                    if df_vix.schema["quote_date"] in (pl.Utf8, pl.String):
+                        df_vix = df_vix.with_columns(
+                            pl.col("quote_date").str.strptime(pl.Date, "%Y-%m-%d", strict=False)
+                            .fill_null(pl.col("quote_date").str.strptime(pl.Date, "%Y%m%d", strict=False))
+                        )
+                    else:
+                        df_vix = df_vix.with_columns(
+                            pl.col("quote_date").cast(pl.String).str.strptime(pl.Date, "%Y%m%d", strict=False)
+                        )
+                
+                # Keep only quote_date and vix columns
+                vix_col = None
+                for col in ["vix", "underlying_last", "Close", "close", "VIX"]:
+                    if col in df_vix.columns:
+                        vix_col = col
+                        break
+                if vix_col:
+                    df_vix = df_vix.select([
+                        pl.col("quote_date"),
+                        pl.col(vix_col).cast(pl.Float64).alias("vix")
+                    ])
+                    # Join with main index df
+                    df = df.join(df_vix, on="quote_date", how="left")
+                    # Forward-fill / backward-fill VIX to avoid gaps
+                    df = df.with_columns(pl.col("vix").forward_fill().backward_fill())
+                    logger.info("Successfully merged VIX data into index history.")
+                else:
+                    logger.warning("VIX data found but no close/vix column identified.")
+            else:
+                logger.info("No separate VIX dataset found. Rules referencing 'vix' may fail.")
+        except Exception as e:
+            logger.warning(f"Failed to load separate VIX dataset: {e}")
+
+        # Try loading RFR data separately
+        try:
+            base_dir = os.path.dirname(os.path.dirname(self.index_file_path))
+            rfr_parquet = os.path.join(base_dir, "RFR", "rfr_index_history.parquet")
+            rfr_csv = os.path.join(base_dir, "RFR", "rfr_index_history.csv")
+            
+            df_rfr = None
+            if os.path.exists(rfr_parquet):
+                df_rfr = pl.read_parquet(rfr_parquet)
+            elif os.path.exists(rfr_csv):
+                df_rfr = pl.read_csv(rfr_csv)
+                
+            if df_rfr is not None:
+                # Normalize quote_date column in RFR
+                rfr_date_col = None
+                for col in ["quote_date", "date", "Date", "QUOTE_DATE"]:
+                    if col in df_rfr.columns:
+                        rfr_date_col = col
+                        break
+                if rfr_date_col and rfr_date_col != "quote_date":
+                    df_rfr = df_rfr.rename({rfr_date_col: "quote_date"})
+                
+                # Cast quote_date in RFR to Date
+                if df_rfr.schema["quote_date"] not in (pl.Date,):
+                    if df_rfr.schema["quote_date"] in (pl.Utf8, pl.String):
+                        df_rfr = df_rfr.with_columns(
+                            pl.col("quote_date").str.strptime(pl.Date, "%Y-%m-%d", strict=False)
+                            .fill_null(pl.col("quote_date").str.strptime(pl.Date, "%Y%m%d", strict=False))
+                        )
+                    else:
+                        df_rfr = df_rfr.with_columns(
+                            pl.col("quote_date").cast(pl.String).str.strptime(pl.Date, "%Y%m%d", strict=False)
+                        )
+                
+                # Keep only quote_date and rfr columns
+                rfr_col = None
+                for col in ["rfr", "underlying_last", "Close", "close", "RFR"]:
+                    if col in df_rfr.columns:
+                        rfr_col = col
+                        break
+                if rfr_col:
+                    df_rfr = df_rfr.select([
+                        pl.col("quote_date"),
+                        pl.col(rfr_col).cast(pl.Float64).alias("rfr")
+                    ])
+                    # Join with main index df
+                    df = df.join(df_rfr, on="quote_date", how="left")
+                    # Forward-fill / backward-fill RFR to avoid gaps, defaulting to 0.0 if entirely empty
+                    df = df.with_columns(pl.col("rfr").forward_fill().backward_fill().fill_null(0.0))
+                    logger.info("Successfully merged RFR data into index history.")
+                else:
+                    logger.warning("RFR data found but no close/rfr column identified.")
+            else:
+                # Fallback: create rfr column filled with 0.0
+                df = df.with_columns(pl.lit(0.0).alias("rfr"))
+                logger.info("No separate RFR dataset found. Defaulting RFR to 0%.")
+        except Exception as e:
+            df = df.with_columns(pl.lit(0.0).alias("rfr"))
+            logger.warning(f"Failed to load separate RFR dataset: {e}. Defaulting RFR to 0%.")
+
+        return df.sort("quote_date")
+
+    def precalculate_indicators(self, rules: List[str]) -> pl.DataFrame:
+        """
+        Loads index data, parses custom rules for technical indicators,
+        and dynamically computes SMA, EMA, and ATR columns in Polars.
+        """
+        df = self._load_index_data()
+        
+        from backtester.rule_parser import parse_and_rewrite_rule
+        
+        all_indicators = {"sma": set(), "ema": set(), "atr": set(), "sma_vix": set(), "ema_vix": set()}
+        for rule in rules:
+            try:
+                if not rule.strip():
+                    continue
+                _, _, indicators = parse_and_rewrite_rule(rule)
+                for key in all_indicators:
+                    if key in indicators:
+                        all_indicators[key].update(indicators[key])
+            except Exception as e:
+                logger.error(f"Failed to parse rule '{rule}': {e}")
+                
+        # Include SMA/ATR from standard filters if configured
+        if self.filters.distance_to_sma_atr_min is not None or self.filters.distance_to_sma_atr_max is not None:
+            all_indicators["sma"].add(self.filters.sma_period)
+            all_indicators["atr"].add(self.filters.atr_period)
+            
+        # Calculate indicators
+        # Pre-compute True Range if ATR is requested
+        if all_indicators["atr"] and "high" in df.columns and "low" in df.columns and "underlying_last" in df.columns:
+            prev_close = pl.col("underlying_last").shift(1)
+            tr_expr = pl.max_horizontal(
+                pl.col("high") - pl.col("low"),
+                (pl.col("high") - prev_close).abs(),
+                (pl.col("low") - prev_close).abs()
+            ).fill_null(pl.col("high") - pl.col("low"))
+        else:
+            tr_expr = None
+            
+        with_cols = []
+        
+        # SMAs
+        for p in all_indicators["sma"]:
+            with_cols.append(pl.col("underlying_last").rolling_mean(window_size=p).alias(f"sma_{p}"))
+            
+        # EMAs
+        for p in all_indicators["ema"]:
+            with_cols.append(pl.col("underlying_last").ewm_mean(span=p, adjust=False).alias(f"ema_{p}"))
+            
+        # ATRs
+        if tr_expr is not None:
+            for p in all_indicators["atr"]:
+                with_cols.append(tr_expr.rolling_mean(window_size=p).alias(f"atr_{p}"))
+                
+        # VIX indicators
+        if "vix" in df.columns:
+            vix_min = pl.col("vix").rolling_min(window_size=252)
+            vix_max = pl.col("vix").rolling_max(window_size=252)
+            vix_rank_expr = pl.when(vix_max > vix_min).then((pl.col("vix") - vix_min) / (vix_max - vix_min)).otherwise(0.0).alias("vix_rank")
+            with_cols.append(vix_rank_expr)
+            
+            # VIX SMAs
+            for p in all_indicators.get("sma_vix", []):
+                with_cols.append(pl.col("vix").rolling_mean(window_size=p).alias(f"sma_vix_{p}"))
+                
+            # VIX EMAs
+            for p in all_indicators.get("ema_vix", []):
+                with_cols.append(pl.col("vix").ewm_mean(span=p, adjust=False).alias(f"ema_vix_{p}"))
+                
+        if with_cols:
+            df = df.with_columns(with_cols)
+            
+        self.df_index = df
+        return df
+
+    def generate_entry_signals(self) -> Set[date]:
+        """
+        Processes index data and returns a set of dates where entry signals are triggered.
+        """
+        # Ensure indicators are calculated
+        if self.df_index is None:
+            self.precalculate_indicators(self.filters.custom_entry_rules)
+            
+        df = self.df_index
+        
+        # We start with all dates
+        exprs = []
+        
+        # 1. Weekday Filter
+        if self.filters.weekdays:
+            polars_weekdays = [w + 1 for w in self.filters.weekdays]
+            exprs.append(pl.col("quote_date").dt.weekday().is_in(polars_weekdays))
+            
+        # 2. Minimum Underlying Price Filter
+        if self.filters.min_underlying_price is not None and "underlying_last" in df.columns:
+            exprs.append(pl.col("underlying_last") >= self.filters.min_underlying_price)
+
+        # 3. Standard SMA/ATR Distance Filters (backward compatibility)
+        if (self.filters.distance_to_sma_atr_min is not None or self.filters.distance_to_sma_atr_max is not None):
+            sma_col = f"sma_{self.filters.sma_period}"
+            atr_col = f"atr_{self.filters.atr_period}"
+            
+            if sma_col in df.columns and atr_col in df.columns:
+                df = df.with_columns(
+                    ((pl.col("underlying_last") - pl.col(sma_col)) / pl.col(atr_col)).alias("distance_to_sma_atr")
+                )
+                if self.filters.distance_to_sma_atr_min is not None:
+                    exprs.append(pl.col("distance_to_sma_atr") >= self.filters.distance_to_sma_atr_min)
+                if self.filters.distance_to_sma_atr_max is not None:
+                    exprs.append(pl.col("distance_to_sma_atr") <= self.filters.distance_to_sma_atr_max)
+
+        # 4. Custom Entry Rules
+        from backtester.rule_parser import parse_and_rewrite_rule
+        for rule in self.filters.custom_entry_rules:
+            if not rule.strip():
+                continue
+            try:
+                pl_expr_str, _, _ = parse_and_rewrite_rule(rule)
+                expr = eval(pl_expr_str)
+                if isinstance(expr, tuple):
+                    raise ValueError(f"Rule evaluated to a tuple: {expr}. Ensure you did not use a comma (,) instead of a period (.) for a decimal number.")
+                exprs.append(expr)
+            except Exception as e:
+                logger.error(f"Error evaluating custom entry rule '{rule}': {e}")
+
+        # Apply basic filters
+        if exprs:
+            # Combine filters with logical AND
+            combined_filter = exprs[0]
+            for expr in exprs[1:]:
+                combined_filter = combined_filter & expr
+            df_filtered = df.filter(combined_filter)
+        else:
+            df_filtered = df
+
+        # Extract signal dates
+        signal_dates = set(df_filtered["quote_date"].to_list())
+        logger.info(f"Signal Engine generated {len(signal_dates)} entry signal dates.")
+        return signal_dates

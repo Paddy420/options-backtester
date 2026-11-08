@@ -1,0 +1,375 @@
+from datetime import date
+from typing import List, Literal, Optional
+import polars as pl
+import logging
+
+logger = logging.getLogger(__name__)
+
+class Leg:
+    def __init__(self, action: Literal["BUY", "SELL"], option_type: Literal["C", "P"], 
+                 strike: float, expire_date: date, entry_price: float, contracts: int = 1):
+        self.action = action
+        self.option_type = option_type
+        self.strike = strike
+        self.expire_date = expire_date
+        self.entry_price = entry_price
+        self.contracts = contracts
+        
+        # Live state
+        self.current_price = entry_price
+        self.exit_price = None
+        
+        # Greeks (live/latest)
+        self.delta = 0.0
+        self.gamma = 0.0
+        self.theta = 0.0
+        self.vega = 0.0
+        self.implied_volatility = 0.0
+
+    def update_price(self, quote_date: date, df_day: pl.DataFrame) -> bool:
+        """
+        Updates the option's current price and Greeks from the daily options chain.
+        Returns True if successful, False if the contract was not found.
+        """
+        # Match by strike, expiration, and option type (case-insensitive)
+        match_df = df_day.filter(
+            (pl.col("strike") == self.strike) & 
+            (pl.col("expire_date") == self.expire_date) & 
+            (pl.col("option_type").str.to_uppercase().str.slice(0, 1) == self.option_type)
+        )
+        
+        if match_df.height == 0:
+            logger.warning(
+                f"Option contract not found on {quote_date}: "
+                f"{self.option_type} Strike {self.strike} Expire {self.expire_date}"
+            )
+            return False
+            
+        row = match_df.row(0, named=True)
+        
+        # Calculate mid price
+        bid = row.get("bid")
+        ask = row.get("ask")
+        mid = None
+        if bid is not None and ask is not None and bid >= 0 and ask >= 0:
+            mid = (bid + ask) / 2.0
+        elif row.get("last") is not None:
+            mid = row.get("last")
+            
+        if mid is not None:
+            if mid <= 0.0 and quote_date < self.expire_date:
+                logger.warning(
+                    f"Option price for strike {self.strike} on {quote_date} is 0.0 before expiration. "
+                    f"Keeping previous price {self.current_price:.2f}."
+                )
+            else:
+                self.current_price = mid
+            
+        # Update Greeks
+        self.delta = row.get("delta") or 0.0
+        self.gamma = row.get("gamma") or 0.0
+        self.theta = row.get("theta") or 0.0
+        self.vega = row.get("vega") or 0.0
+        self.implied_volatility = row.get("implied_volatility") or 0.0
+        return True
+
+    def get_pnl(self) -> float:
+        """
+        Returns the absolute P&L in USD for this leg.
+        """
+        multiplier = 100.0 * self.contracts
+        if self.action == "BUY":
+            return (self.current_price - self.entry_price) * multiplier
+        else:
+            return (self.entry_price - self.current_price) * multiplier
+
+    def get_m2m(self) -> float:
+        """
+        Returns the liquidating M2M value of the leg (positive if asset/long, negative if liability/short).
+        """
+        multiplier = 100.0 * self.contracts
+        if self.action == "BUY":
+            return self.current_price * multiplier
+        else:
+            return -self.current_price * multiplier
+
+    def get_entry_value(self) -> float:
+        """
+        Returns the entry net value of the leg (positive if asset/long, negative if liability/short).
+        """
+        multiplier = 100.0 * self.contracts
+        if self.action == "BUY":
+            return self.entry_price * multiplier
+        else:
+            return -self.entry_price * multiplier
+
+    def get_exit_value(self) -> float:
+        """
+        Returns the net cash flow value upon exit.
+        """
+        price = self.exit_price if self.exit_price is not None else self.current_price
+        multiplier = 100.0 * self.contracts
+        if self.action == "BUY":
+            return price * multiplier
+        else:
+            return -price * multiplier
+
+    def get_dte(self, quote_date: date) -> int:
+        return (self.expire_date - quote_date).days
+
+
+class Trade:
+    def __init__(self, trade_id: str, entry_date: date, legs: List[Leg], underlying_last: float = 0.0, allocation_exceeded: bool = False, rolled_from: Optional[str] = None):
+        self.id = trade_id
+        self.entry_date = entry_date
+        self.legs = legs
+        self.exit_date = None
+        self.status: Literal["OPEN", "CLOSED"] = "OPEN"
+        self.exit_reason = None
+        self.underlying_last = underlying_last
+        self.allocation_exceeded = allocation_exceeded
+        self.rolled_from = rolled_from
+        self.rolled_to = None
+
+        # Net cash flow at entry (positive = credit received, negative = debit paid)
+        self.initial_net_premium = sum(-leg.get_entry_value() for leg in self.legs)
+
+    def update_state(self, quote_date: date, df_day: pl.DataFrame) -> None:
+        """
+        Update the pricing and Greeks of all legs and current underlying spot price.
+        """
+        if df_day.height > 0:
+            self.underlying_last = df_day["underlying_last"][0]
+        for leg in self.legs:
+            leg.update_price(quote_date, df_day)
+
+    def get_margin_requirement(self, margin_mode: str, spot_price: float) -> float:
+        """
+        Calculates the margin required for the trade.
+        """
+        if not self.legs:
+            return 0.0
+
+        if margin_mode == "CASH_SECURED":
+            margin = 0.0
+            for leg in self.legs:
+                if leg.action == "BUY":
+                    margin += leg.entry_price * 100.0 * leg.contracts
+                else:  # SELL
+                    if leg.option_type == "P":
+                        margin += leg.strike * 100.0 * leg.contracts
+                    else:  # Short Call (fallback to Reg-T naked call margin)
+                        otm = max(0.0, spot_price - leg.strike)
+                        naked = max(0.10 * leg.strike, leg.current_price + 0.20 * spot_price - otm, leg.current_price + 0.10 * spot_price)
+                        margin += naked * 100.0 * leg.contracts
+            return margin
+
+        # REG_T Mode
+        # 1. Check if it is a Vertical Spread: 2 legs, same expiration, same option type, same contracts, one BUY and one SELL
+        if (len(self.legs) == 2 and 
+            self.legs[0].expire_date == self.legs[1].expire_date and 
+            self.legs[0].option_type == self.legs[1].option_type and 
+            self.legs[0].contracts == self.legs[1].contracts and 
+            self.legs[0].action != self.legs[1].action):
+            # Margin is the strike difference * 100 * contracts
+            return abs(self.legs[0].strike - self.legs[1].strike) * 100.0 * self.legs[0].contracts
+
+        # 2. General case (naked legs / sum of individual margin requirements)
+        margin = 0.0
+        for leg in self.legs:
+            if leg.action == "BUY":
+                margin += leg.entry_price * 100.0 * leg.contracts
+            else:  # SELL (Short option)
+                if leg.option_type == "P":
+                    otm = max(0.0, leg.strike - spot_price)
+                    naked = max(
+                        0.10 * leg.strike,
+                        leg.current_price + 0.20 * spot_price - otm,
+                        leg.current_price + 0.10 * leg.strike
+                    )
+                    margin += naked * 100.0 * leg.contracts
+                else:  # C
+                    otm = max(0.0, spot_price - leg.strike)
+                    naked = max(
+                        0.10 * leg.strike,
+                        leg.current_price + 0.20 * spot_price - otm,
+                        leg.current_price + 0.10 * spot_price
+                    )
+                    margin += naked * 100.0 * leg.contracts
+        return margin
+
+    def get_m2m_pnl(self) -> float:
+        """
+        Returns the total net P&L of the trade so far.
+        """
+        return sum(leg.get_pnl() for leg in self.legs)
+
+    def get_dte(self, quote_date: date) -> int:
+        """
+        Returns the minimum DTE among all active legs in the trade.
+        """
+        if not self.legs:
+            return 0
+        return min(leg.get_dte(quote_date) for leg in self.legs)
+
+    def get_net_delta(self) -> float:
+        # Sum delta scaled by action and contracts
+        return sum((1.0 if leg.action == "BUY" else -1.0) * leg.delta * leg.contracts for leg in self.legs)
+
+    def get_net_gamma(self) -> float:
+        return sum((1.0 if leg.action == "BUY" else -1.0) * leg.gamma * leg.contracts for leg in self.legs)
+
+    def get_net_theta(self) -> float:
+        return sum((1.0 if leg.action == "BUY" else -1.0) * leg.theta * leg.contracts for leg in self.legs)
+
+    def get_net_vega(self) -> float:
+        return sum((1.0 if leg.action == "BUY" else -1.0) * leg.vega * leg.contracts for leg in self.legs)
+
+    def check_exit_conditions(self, quote_date: date, profit_target_pct: Optional[float], 
+                              stop_loss_pct: Optional[float], dte_limit: Optional[int]) -> bool:
+        """
+        Checks if the trade triggers any exit rule (Profit Target, Stop Loss, DTE limit).
+        """
+        if self.status == "CLOSED":
+            return False
+
+        pnl = self.get_m2m_pnl()
+        premium_mag = abs(self.initial_net_premium)
+
+        # 1. Profit Target Check
+        if profit_target_pct is not None and premium_mag > 0 and pnl >= profit_target_pct * premium_mag:
+            self.exit_reason = f"Profit Target ({profit_target_pct * 100:.0f}%)"
+            return True
+
+        # 2. Stop Loss Check
+        if stop_loss_pct is not None and premium_mag > 0 and pnl <= -stop_loss_pct * premium_mag:
+            self.exit_reason = f"Stop Loss ({stop_loss_pct * 100:.0f}%)"
+            return True
+
+        # 3. DTE Limit Check
+        if dte_limit is not None:
+            dte = self.get_dte(quote_date)
+            if dte <= dte_limit:
+                self.exit_reason = f"DTE Limit ({dte} <= {dte_limit})"
+                return True
+
+        return False
+
+    def close_trade(self, quote_date: date, slippage: float, reason: Optional[str] = None) -> float:
+        """
+        Closes the trade at the current price, adjusting for slippage.
+        Returns the net cash inflow/outflow from closing the position.
+        """
+        self.status = "CLOSED"
+        self.exit_date = quote_date
+        if reason:
+            self.exit_reason = reason
+
+        closing_cash_flow = 0.0
+        for leg in self.legs:
+            # Slippage adjustment on exit:
+            # BUY leg (closing is selling): exit_price = current_price - slippage
+            # SELL leg (closing is buying back): exit_price = current_price + slippage
+            if leg.action == "BUY":
+                leg.exit_price = max(0.0, leg.current_price - slippage)
+            else:
+                leg.exit_price = max(0.0, leg.current_price + slippage)
+                
+            closing_cash_flow += leg.get_exit_value()
+
+        return closing_cash_flow
+
+
+class Portfolio:
+    def __init__(self, initial_capital: float):
+        self.initial_capital = initial_capital
+        self.cash = initial_capital
+        self.active_trades: List[Trade] = []
+        self.closed_trades: List[Trade] = []
+
+    def get_m2m_value(self) -> float:
+        """
+        Returns the current net liquidation value of all active trades.
+        """
+        return sum(leg.get_m2m() for trade in self.active_trades for leg in trade.legs)
+
+    def get_total_equity(self) -> float:
+        """
+        Total portfolio equity = Cash + M2M value of all active trades.
+        """
+        return self.cash + self.get_m2m_value()
+
+    def get_total_margin(self, margin_mode: str) -> float:
+        """
+        Returns the total margin requirement of all active trades.
+        """
+        return sum(trade.get_margin_requirement(margin_mode, getattr(trade, "underlying_last", 0.0)) for trade in self.active_trades)
+
+    def enter_trade(self, trade_id: str, entry_date: date, legs: List[Leg], slippage: float, underlying_last: float = 0.0, allocation_exceeded: bool = False) -> Trade:
+        # Adjust entry prices for slippage
+        # BUY leg (long): entry_price = mid + slippage
+        # SELL leg (short): entry_price = mid - slippage
+        for leg in legs:
+            if leg.action == "BUY":
+                leg.entry_price = leg.entry_price + slippage
+            else:
+                leg.entry_price = max(0.0, leg.entry_price - slippage)
+            leg.current_price = leg.entry_price
+
+        trade = Trade(trade_id, entry_date, legs, underlying_last=underlying_last, allocation_exceeded=allocation_exceeded)
+        
+        # Cash flow at entry:
+        # If trade is a net credit, cash increases. If debit, cash decreases.
+        self.cash += trade.initial_net_premium
+        self.active_trades.append(trade)
+        return trade
+
+    def exit_trade(self, trade: Trade, quote_date: date, slippage: float, reason: Optional[str] = None) -> None:
+        if trade not in self.active_trades:
+            return
+            
+        # Close position and get the liquidating cash flow
+        closing_cash_flow = trade.close_trade(quote_date, slippage, reason)
+        
+        # Cash is adjusted by the liquidating value:
+        # e.g., if we close short leg (cash outflow), we pay. If we close long leg (cash inflow), we receive.
+        # This matches the sign of trade.close_trade()
+        self.cash += closing_cash_flow
+        
+        self.active_trades.remove(trade)
+        self.closed_trades.append(trade)
+
+    def roll_trade(self, trade: Trade, quote_date: date, slippage: float, reason: str, 
+                   new_legs: List[Leg], new_trade_id: str, underlying_last: float = 0.0,
+                   allocation_exceeded: bool = False) -> Trade:
+        """
+        Closes the old trade and enters a new trade, linking them via rolled_from and rolled_to.
+        """
+        # 1. Close current trade
+        closing_cash_flow = trade.close_trade(quote_date, slippage, reason)
+        self.cash += closing_cash_flow
+        self.active_trades.remove(trade)
+        self.closed_trades.append(trade)
+        
+        # 2. Adjust entry prices for slippage
+        for leg in new_legs:
+            if leg.action == "BUY":
+                leg.entry_price = leg.entry_price + slippage
+            else:
+                leg.entry_price = max(0.0, leg.entry_price - slippage)
+            leg.current_price = leg.entry_price
+
+        # 3. Enter new trade
+        new_trade = Trade(
+            trade_id=new_trade_id, 
+            entry_date=quote_date, 
+            legs=new_legs, 
+            underlying_last=underlying_last, 
+            allocation_exceeded=allocation_exceeded,
+            rolled_from=trade.id
+        )
+        trade.rolled_to = new_trade_id
+        
+        self.cash += new_trade.initial_net_premium
+        self.active_trades.append(new_trade)
+        return new_trade

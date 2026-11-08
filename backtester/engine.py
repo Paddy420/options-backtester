@@ -1,0 +1,1012 @@
+from datetime import date
+from typing import List, Dict, Any, Tuple, Optional
+import polars as pl
+import logging
+
+from backtester.config import BacktestConfig, LegConfig
+from backtester.data_manager import DataManager
+from backtester.signal_engine import SignalEngine
+from backtester.portfolio import Portfolio, Leg, Trade
+
+logger = logging.getLogger(__name__)
+
+class BacktestEngine:
+    def __init__(self, config: BacktestConfig):
+        self.config = config
+        self.portfolio = Portfolio(config.initial_capital)
+        self.data_manager = DataManager(config.options_dir)
+        self.signal_engine = SignalEngine(config.index_file_path, config.entry_filters)
+        self.daily_records: List[Dict[str, Any]] = []
+
+        # Parse and store custom exit rules to avoid parsing on every loop iteration
+        self.parsed_exit_rules = []
+        from backtester.rule_parser import parse_and_rewrite_rule
+        for rule in self.config.exit_rules.custom_exit_rules:
+            if not rule.strip():
+                continue
+            try:
+                _, py_expr_str, _ = parse_and_rewrite_rule(rule)
+                self.parsed_exit_rules.append((rule, py_expr_str))
+            except Exception as e:
+                logger.error(f"Failed to parse custom exit rule '{rule}': {e}")
+
+        # Parse and store custom roll rules
+        self.parsed_roll_rules = []
+        for r_rule in getattr(self.config, "roll_rules", []):
+            if r_rule.trigger_event == "CUSTOM" and r_rule.trigger_rule:
+                if not r_rule.trigger_rule.strip():
+                    continue
+                try:
+                    _, py_expr_str, _ = parse_and_rewrite_rule(r_rule.trigger_rule)
+                    self.parsed_roll_rules.append((r_rule.trigger_rule, py_expr_str, r_rule))
+                except Exception as e:
+                    logger.error(f"Failed to parse custom roll rule '{r_rule.trigger_rule}': {e}")
+
+        # Precalculate technical indicators for all custom entry, exit and roll rules
+        all_rules = list(self.config.entry_filters.custom_entry_rules) + list(self.config.exit_rules.custom_exit_rules)
+        for r_rule in getattr(self.config, "roll_rules", []):
+            if r_rule.trigger_event == "CUSTOM" and r_rule.trigger_rule:
+                all_rules.append(r_rule.trigger_rule)
+        self.signal_engine.precalculate_indicators(all_rules)
+
+
+    def _get_trading_dates(self) -> List[date]:
+        """
+        Extracts sorted list of trading dates from index data within backtest range.
+        """
+        # Load the index file
+        df = self.signal_engine._load_index_data()
+        
+        # Filter dates within range
+        df_filtered = df.filter(
+            (pl.col("quote_date") >= self.config.start_date) & 
+            (pl.col("quote_date") <= self.config.end_date)
+        )
+        
+        trading_dates = df_filtered["quote_date"].unique().sort().to_list()
+        logger.info(f"Identified {len(trading_dates)} trading dates for the backtest.")
+        return trading_dates
+
+    def run(self) -> Tuple[List[Dict[str, Any]], List[Any]]:
+        """
+        Executes the EOD chronological backtest.
+        Returns a tuple of (daily_records, closed_trades).
+        """
+        trading_dates = self._get_trading_dates()
+        if not trading_dates:
+            logger.warning("No trading dates found in the specified range!")
+            return [], []
+
+        # Generate entry signals
+        signal_dates = self.signal_engine.generate_entry_signals()
+
+        # Build indicator lookup for exits
+        indicator_lookup = {}
+        df_index = self.signal_engine.df_index
+        if df_index is not None:
+            for row in df_index.to_dicts():
+                indicator_lookup[row["quote_date"]] = row
+        self.indicator_lookup = indicator_lookup
+
+        # Chronological Event Loop
+        prev_date = None
+        for quote_date in trading_dates:
+            logger.debug(f"Processing day: {quote_date}")
+            
+            # Calculate and credit cash interest overnight
+            if self.config.earn_interest and prev_date is not None:
+                rfr = self.indicator_lookup.get(prev_date, {}).get("rfr", 0.0)
+                days_elapsed = (quote_date - prev_date).days
+                interest_earned = self.portfolio.cash * rfr * (days_elapsed / 365.0)
+                self.portfolio.cash += interest_earned
+                logger.debug(f"Credited ${interest_earned:,.2f} interest for {days_elapsed} days at rate {rfr*100:.2f}% (Cash: ${self.portfolio.cash:,.2f})")
+            
+            # Retrieve option chain for this day
+            try:
+                df_day = self.data_manager.get_day_chain(quote_date)
+            except FileNotFoundError as e:
+                logger.error(str(e))
+                # Skip if we can't find data for this year, but keep recording metrics (static)
+                self._record_day_metrics(quote_date)
+                continue
+
+            if df_day.height == 0:
+                logger.warning(f"No option contracts found in database on {quote_date}. Skipping.")
+                self._record_day_metrics(quote_date)
+                continue
+
+            # ----------------------------------------------------
+            # Step 1: Update & Evaluate Exits/Rolls on Active Trades
+            # ----------------------------------------------------
+            # Iterate on a copy of the list since we mutate the original list during exit_trade/roll_trade
+            for trade in list(self.portfolio.active_trades):
+                # Check for physical expiration (contracts expire at EOD)
+                if trade.get_dte(quote_date) <= 0:
+                    spot_price = df_day["underlying_last"][0] if df_day.height > 0 else trade.underlying_last
+                    for leg in trade.legs:
+                        # Set to intrinsic value at expiration
+                        if leg.option_type == "C":
+                            leg.current_price = max(0.0, spot_price - leg.strike)
+                        else:
+                            leg.current_price = max(0.0, leg.strike - spot_price)
+                    logger.info(f"Settle expired trade {trade.id} on {quote_date} at expiration (underlying: {spot_price})")
+                    self.portfolio.exit_trade(trade, quote_date, slippage=0.0, reason="Expiration")
+                    continue
+
+                trade.update_state(quote_date, df_day)
+                
+                # Check roll rules first
+                triggered_roll_rule = self._check_roll_rules(trade, quote_date, df_day)
+                
+                if triggered_roll_rule is not None:
+                    # Execute roll!
+                    spot_price = df_day["underlying_last"][0] if df_day.height > 0 else 0.0
+                    rolled_legs = self._construct_rolled_legs(trade, triggered_roll_rule, quote_date, df_day, spot_price)
+                    
+                    if rolled_legs is not None:
+                        # Enforce min_roll_premium for all roll types at execution level
+                        if triggered_roll_rule.min_roll_premium is not None:
+                            exit_val = 0.0
+                            for leg in trade.legs:
+                                if leg.action == "BUY":
+                                    exit_val += max(0.0, leg.current_price - self.config.slippage)
+                                else:
+                                    exit_val -= max(0.0, leg.current_price + self.config.slippage)
+                                    
+                            entry_val = 0.0
+                            for leg in rolled_legs:
+                                if leg.action == "BUY":
+                                    entry_val -= (leg.entry_price + self.config.slippage)
+                                else:
+                                    entry_val += max(0.0, leg.entry_price - self.config.slippage)
+                                    
+                            net_roll_credit = entry_val + exit_val
+                            if net_roll_credit < triggered_roll_rule.min_roll_premium:
+                                logger.info(
+                                    f"Skipping roll of trade {trade.id} on {quote_date} due to minimum roll premium constraint: "
+                                    f"Roll Credit {net_roll_credit:.2f} < Min {triggered_roll_rule.min_roll_premium:.2f}"
+                                )
+                                rolled_legs = None
+                                
+                    if rolled_legs is not None:
+                        # Estimate margin of the rolled trade
+                        trade_idx = len(self.portfolio.active_trades) + len(self.portfolio.closed_trades) + 1
+                        new_trade_id = f"T_{quote_date.strftime('%Y%m%d')}_{trade_idx}"
+                        temp_trade = Trade(new_trade_id, quote_date, rolled_legs, underlying_last=spot_price)
+                        proposed_margin = temp_trade.get_margin_requirement(self.config.margin_mode, spot_price)
+                        
+                        # Check margin: subtract current trade margin and add proposed margin
+                        current_trade_margin = trade.get_margin_requirement(self.config.margin_mode, spot_price)
+                        other_margin = self.portfolio.get_total_margin(self.config.margin_mode) - current_trade_margin
+                        current_equity = self.portfolio.get_total_equity()
+                        
+                        if other_margin + proposed_margin <= current_equity * self.config.max_margin_usage_pct:
+                            reason = f"Rolled ({triggered_roll_rule.trigger_event} -> {triggered_roll_rule.roll_action})"
+                            logger.info(f"Rolling trade {trade.id} on {quote_date} to {new_trade_id} due to roll rule: {triggered_roll_rule.trigger_event}.")
+                            self.portfolio.roll_trade(
+                                trade=trade,
+                                quote_date=quote_date,
+                                slippage=self.config.slippage,
+                                reason=reason,
+                                new_legs=rolled_legs,
+                                new_trade_id=new_trade_id,
+                                underlying_last=spot_price,
+                                allocation_exceeded=trade.allocation_exceeded
+                            )
+                            # Skip standard exits since we rolled!
+                            continue
+                        else:
+                            logger.warning(
+                                f"Skipping roll of trade {trade.id} on {quote_date} due to margin limit: "
+                                f"Other Margin: ${other_margin:,.2f}, Proposed: ${proposed_margin:,.2f}, "
+                                f"Limit: ${current_equity * self.config.max_margin_usage_pct:,.2f}"
+                            )
+                    else:
+                        logger.warning(f"Roll rule {triggered_roll_rule.trigger_event} triggered for trade {trade.id} on {quote_date}, but could not find suitable options chain legs to roll.")
+
+                # If no roll occurred, check standard exit conditions
+                triggered = trade.check_exit_conditions(
+                    quote_date=quote_date,
+                    profit_target_pct=self.config.exit_rules.profit_target_pct,
+                    stop_loss_pct=self.config.exit_rules.stop_loss_pct,
+                    dte_limit=self.config.exit_rules.dte_limit
+                )
+                
+                if not triggered and self.parsed_exit_rules:
+                    # Build local namespace for evaluation
+                    namespace = {}
+                    # 1. Fetch indicators for today
+                    day_indicators = indicator_lookup.get(quote_date, {})
+                    for k, v in day_indicators.items():
+                        if k != "quote_date":
+                            namespace[k] = v
+                    # 2. Add price/close aliases
+                    if "underlying_last" in namespace:
+                        namespace["price"] = namespace["underlying_last"]
+                        namespace["close"] = namespace["underlying_last"]
+                    else:
+                        namespace["underlying_last"] = trade.underlying_last
+                        namespace["price"] = trade.underlying_last
+                        namespace["close"] = trade.underlying_last
+
+                    # 3. Add trade variables
+                    pnl = trade.get_m2m_pnl()
+                    initial_premium = trade.initial_net_premium
+                    namespace["pnl"] = pnl
+                    namespace["dte"] = trade.get_dte(quote_date)
+                    namespace["initial_premium"] = initial_premium
+                    
+                    short_delta = 0.0
+                    for leg in trade.legs:
+                        if leg.action == "SELL":
+                            short_delta = abs(leg.delta)
+                            break
+                    namespace["short_delta"] = short_delta
+                    namespace["delta"] = short_delta
+                    
+                    loss_ratio = -pnl / initial_premium if initial_premium > 0 else 0.0
+                    namespace["loss_ratio"] = loss_ratio
+                    namespace["loss_pct"] = loss_ratio * 100.0
+
+                    # 4. Evaluate each parsed custom exit rule
+                    for original_rule, py_expr_str in self.parsed_exit_rules:
+                        try:
+                            val = eval(py_expr_str, {"abs": abs, "min": min, "max": max}, namespace)
+                            if isinstance(val, tuple):
+                                logger.error(f"Custom exit rule '{original_rule}' evaluated to a tuple: {val}. Skipping exit trigger.")
+                                continue
+                            if val:
+                                triggered = True
+                                trade.exit_reason = f"Custom Rule: {original_rule}"
+                                break
+                        except Exception as e:
+                            logger.error(f"Error evaluating custom exit rule '{original_rule}' for trade {trade.id} on {quote_date}: {e}")
+
+                if triggered:
+                    logger.info(f"Closing trade {trade.id} on {quote_date} due to: {trade.exit_reason}")
+                    self.portfolio.exit_trade(trade, quote_date, self.config.slippage)
+
+            # ----------------------------------------------------
+            # Step 2: Evaluate New Entries
+            # ----------------------------------------------------
+            if quote_date in signal_dates:
+                spot_price = df_day["underlying_last"][0] if df_day.height > 0 else 0.0
+                selected_legs, allocation_exceeded = self._select_legs_for_entry(
+                    quote_date, df_day, spot_price, self.config.legs
+                )
+                if selected_legs is not None:
+                    # Minimum Entry Premium check (points per contract after slippage)
+                    if self.config.entry_filters.min_entry_premium is not None:
+                        net_prem_after_slippage = 0.0
+                        for leg in selected_legs:
+                            if leg.action == "BUY":
+                                net_prem_after_slippage -= (leg.entry_price + self.config.slippage)
+                            else:
+                                net_prem_after_slippage += max(0.0, leg.entry_price - self.config.slippage)
+                        
+                        if net_prem_after_slippage < self.config.entry_filters.min_entry_premium:
+                            logger.info(
+                                f"Skipping trade on {quote_date} due to minimum premium constraint: "
+                                f"Premium {net_prem_after_slippage:.2f} < Min {self.config.entry_filters.min_entry_premium:.2f}"
+                            )
+                            continue
+
+                    # Estimate proposed margin of this trade
+                    trade_idx = len(self.portfolio.active_trades) + len(self.portfolio.closed_trades) + 1
+                    trade_id = f"T_{quote_date.strftime('%Y%m%d')}_{trade_idx}"
+                    temp_trade = Trade(trade_id, quote_date, selected_legs, underlying_last=spot_price, allocation_exceeded=allocation_exceeded)
+                    proposed_margin = temp_trade.get_margin_requirement(self.config.margin_mode, spot_price)
+                    
+                    # Margin Enforcement Check
+                    current_margin = self.portfolio.get_total_margin(self.config.margin_mode)
+                    current_equity = self.portfolio.get_total_equity()
+                    
+                    if current_margin + proposed_margin <= current_equity * self.config.max_margin_usage_pct:
+                        # Enter trade
+                        logger.info(f"Opening trade {trade_id} on {quote_date} with {len(selected_legs)} legs (contracts={selected_legs[0].contracts}).")
+                        self.portfolio.enter_trade(trade_id, quote_date, selected_legs, self.config.slippage, underlying_last=spot_price, allocation_exceeded=allocation_exceeded)
+                    else:
+                        logger.warning(
+                            f"Skipping trade {trade_id} on {quote_date} due to margin limit: "
+                            f"Current Margin: ${current_margin:,.2f}, Proposed: ${proposed_margin:,.2f}, "
+                            f"Limit: ${current_equity * self.config.max_margin_usage_pct:,.2f}"
+                        )
+                else:
+                    logger.debug(f"Entry signal on {quote_date} but leg selection failed or is incomplete.")
+ 
+            # ----------------------------------------------------
+            # Step 3: Record Daily Portfolio Metrics
+            # ----------------------------------------------------
+            self._record_day_metrics(quote_date)
+            prev_date = quote_date
+ 
+        logger.info("Backtest engine execution completed successfully.")
+        return self.daily_records, self.portfolio.closed_trades
+ 
+    def _select_legs_for_entry(self, quote_date: date, df_day: pl.DataFrame, spot_price: float, legs_cfg: List[LegConfig], force_contracts: Optional[int] = None, force_expiration: Optional[date] = None) -> Tuple[Optional[List[Leg]], bool]:
+        """
+        Filters and selects the option legs for entry.
+        Returns a tuple of (selected_legs, allocation_exceeded).
+        """
+        selected_legs_data = []
+        leg_matching_failed = False
+        
+        for leg_cfg in legs_cfg:
+            # Filter by option type
+            df_leg = df_day.filter(pl.col("option_type").str.to_uppercase().str.slice(0, 1) == leg_cfg.option_type)
+            if df_leg.height == 0:
+                leg_matching_failed = True
+                break
+                
+            # Find unique expirations
+            expirations = df_leg["expire_date"].unique().to_list()
+            if not expirations:
+                leg_matching_failed = True
+                break
+                
+            # Find closest expiration date to target DTE
+            if leg_cfg.strike_offset is not None:
+                if not selected_legs_data:
+                    leg_matching_failed = True
+                    break
+                # Find closest expiration to previous leg's expiration (same expiration)
+                closest_expire = selected_legs_data[-1]["row"]["expire_date"]
+                
+                # Filter by selected expiration
+                df_exp = df_leg.filter(pl.col("expire_date") == closest_expire)
+                # Filter out zero-price options (data errors)
+                df_exp = df_exp.filter((pl.col("bid") > 0.0) | (pl.col("ask") > 0.0) | (pl.col("last") > 0.0))
+                
+                if df_exp.height == 0:
+                    leg_matching_failed = True
+                    break
+                    
+                # Calculate target strike relative to previous leg's strike
+                target_strike = selected_legs_data[-1]["row"]["strike"] + leg_cfg.strike_offset
+                
+                # Find contract closest to target strike
+                best_row = df_exp.with_columns(
+                    (pl.col("strike") - target_strike).abs().alias("strike_diff")
+                ).sort("strike_diff").head(1)
+            else:
+                # Find closest expiration date to target DTE (or use forced expiration)
+                if force_expiration is not None:
+                    closest_expire = force_expiration
+                else:
+                    closest_expire = min(expirations, key=lambda d: abs((d - quote_date).days - leg_cfg.target_dte))
+                
+                # Filter by selected expiration
+                df_exp = df_leg.filter(pl.col("expire_date") == closest_expire)
+                # Filter out zero-price options (data errors)
+                df_exp = df_exp.filter((pl.col("bid") > 0.0) | (pl.col("ask") > 0.0) | (pl.col("last") > 0.0))
+                
+                # Enforce strike ordering constraints relative to previously selected legs
+                if leg_cfg.target_delta is not None:
+                    for prev_leg in selected_legs_data:
+                        prev_cfg = prev_leg["cfg"]
+                        prev_row = prev_leg["row"]
+                        if prev_cfg.target_delta is not None and prev_cfg.option_type == leg_cfg.option_type:
+                            j_delta = prev_cfg.target_delta
+                            i_delta = leg_cfg.target_delta
+                            j_strike = prev_row["strike"]
+                            
+                            if leg_cfg.option_type == "P":
+                                if j_delta > i_delta:
+                                    # Leg j has higher absolute delta, so it must have higher strike
+                                    df_exp = df_exp.filter(pl.col("strike") < j_strike)
+                                elif j_delta < i_delta:
+                                    df_exp = df_exp.filter(pl.col("strike") > j_strike)
+                            else:  # Call
+                                if j_delta > i_delta:
+                                    # Leg j has higher absolute delta, so it must have lower strike
+                                    df_exp = df_exp.filter(pl.col("strike") > j_strike)
+                                elif j_delta < i_delta:
+                                    df_exp = df_exp.filter(pl.col("strike") < j_strike)
+                
+                # Filter out null/nan deltas
+                df_exp_valid = df_exp.filter(pl.col("delta").is_not_null() & pl.col("delta").is_not_nan())
+                if df_exp_valid.height == 0:
+                    df_exp_valid = df_exp  # Fallback
+                    
+                if df_exp_valid.height == 0:
+                    leg_matching_failed = True
+                    break
+                    
+                # Find contract closest to target_delta
+                best_row = df_exp_valid.with_columns(
+                    (pl.col("delta").abs() - leg_cfg.target_delta).abs().alias("delta_diff")
+                ).sort("delta_diff").head(1)
+            
+            if best_row.height == 0:
+                leg_matching_failed = True
+                break
+                
+            row_dict = best_row.row(0, named=True)
+            
+            # Get mid price
+            bid = row_dict.get("bid")
+            ask = row_dict.get("ask")
+            mid = 0.0
+            if bid is not None and ask is not None and bid >= 0 and ask >= 0:
+                mid = (bid + ask) / 2.0
+            elif row_dict.get("last") is not None:
+                mid = row_dict.get("last")
+            else:
+                leg_matching_failed = True
+                break
+                
+            selected_legs_data.append({
+                "cfg": leg_cfg,
+                "row": row_dict,
+                "mid": mid
+            })
+            
+        if leg_matching_failed or len(selected_legs_data) != len(legs_cfg):
+            return None, False
+
+        # Resolve contracts count
+        allocation_exceeded = False
+        if force_contracts is not None:
+            contracts = force_contracts
+        elif self.config.sizing_mode == "RISK_PCT":
+            is_vertical = False
+            if len(selected_legs_data) == 2:
+                leg0 = selected_legs_data[0]
+                leg1 = selected_legs_data[1]
+                if (leg0["row"]["expire_date"] == leg1["row"]["expire_date"] and
+                    leg0["cfg"].option_type == leg1["cfg"].option_type and
+                    leg0["cfg"].action != leg1["cfg"].action):
+                    is_vertical = True
+                    
+            if is_vertical:
+                spread_width = abs(selected_legs_data[0]["row"]["strike"] - selected_legs_data[1]["row"]["strike"])
+                risk_per_contract = spread_width * 100.0
+            else:
+                # Estimate margin for 1 contract as the risk per contract
+                risk_per_contract = 0.0
+                for leg_data in selected_legs_data:
+                    cfg = leg_data["cfg"]
+                    row = leg_data["row"]
+                    mid = leg_data["mid"]
+                    strike = row["strike"]
+                    if cfg.action == "BUY":
+                        risk_per_contract += mid * 100.0
+                    else:  # SELL
+                        if self.config.margin_mode == "CASH_SECURED" and cfg.option_type == "P":
+                            risk_per_contract += strike * 100.0
+                        else:  # REG_T short or short call in CASH_SECURED
+                            if cfg.option_type == "P":
+                                otm = max(0.0, strike - spot_price)
+                                naked = max(0.10 * strike, mid + 0.20 * spot_price - otm, mid + 0.10 * strike)
+                                risk_per_contract += naked * 100.0
+                            else:  # C
+                                otm = max(0.0, spot_price - strike)
+                                naked = max(0.10 * strike, mid + 0.20 * spot_price - otm, mid + 0.10 * spot_price)
+                                risk_per_contract += naked * 100.0
+                                
+            if risk_per_contract > 0.0:
+                raw_contracts = self.portfolio.get_total_equity() * self.config.risk_pct / risk_per_contract
+                contracts = int(raw_contracts)
+                if contracts < 1:
+                    allocation_exceeded = True
+                contracts = max(1, contracts)
+            else:
+                contracts = 1
+        else:
+            contracts = None  # Use each leg's static contracts count
+            
+        # Create actual Leg objects
+        selected_legs = []
+        for leg_data in selected_legs_data:
+            cfg = leg_data["cfg"]
+            row = leg_data["row"]
+            mid = leg_data["mid"]
+            leg_contracts = contracts if contracts is not None else cfg.contracts
+            
+            leg = Leg(
+                action=cfg.action,
+                option_type=cfg.option_type,
+                strike=row["strike"],
+                expire_date=row["expire_date"],
+                entry_price=mid,
+                contracts=leg_contracts
+            )
+            leg.delta = row.get("delta") or 0.0
+            leg.gamma = row.get("gamma") or 0.0
+            leg.theta = row.get("theta") or 0.0
+            leg.vega = row.get("vega") or 0.0
+            leg.implied_volatility = row.get("implied_volatility") or 0.0
+            selected_legs.append(leg)
+
+        return selected_legs, allocation_exceeded
+
+    def _check_roll_rules(self, trade: Trade, quote_date: date, df_day: pl.DataFrame) -> Optional[Any]:
+        """
+        Evaluates roll rules for a trade. Returns the triggered RollRule, or None.
+        """
+        roll_rules = getattr(self.config, "roll_rules", [])
+        if not roll_rules:
+            return None
+
+        spot_price = df_day["underlying_last"][0] if df_day.height > 0 else 0.0
+        pnl = trade.get_m2m_pnl()
+        premium_mag = abs(trade.initial_net_premium)
+
+        for rule in roll_rules:
+            triggered = False
+            
+            if rule.trigger_event == "DTE":
+                dte = trade.get_dte(quote_date)
+                if dte <= rule.trigger_value:
+                    triggered = True
+            elif rule.trigger_event == "PROFIT":
+                if premium_mag > 0 and pnl >= rule.trigger_value * premium_mag:
+                    triggered = True
+            elif rule.trigger_event == "LOSS":
+                if premium_mag > 0 and pnl <= -rule.trigger_value * premium_mag:
+                    triggered = True
+            elif rule.trigger_event == "DELTA":
+                # Check absolute delta of any short leg
+                for leg in trade.legs:
+                    if leg.action == "SELL" and abs(leg.delta) >= rule.trigger_value:
+                        triggered = True
+                        break
+            elif rule.trigger_event == "UNDERLYING_TOUCH":
+                # Spot price touches or breaches short strikes
+                for leg in trade.legs:
+                    if leg.action == "SELL":
+                        if leg.option_type == "P" and spot_price <= leg.strike:
+                            triggered = True
+                            break
+                        elif leg.option_type == "C" and spot_price >= leg.strike:
+                            triggered = True
+                            break
+            elif rule.trigger_event == "CUSTOM":
+                # Evaluate custom roll rule
+                # Build namespace
+                namespace = {}
+                day_indicators = self.indicator_lookup.get(quote_date, {})
+                for k, v in day_indicators.items():
+                    if k != "quote_date":
+                        namespace[k] = v
+                if "underlying_last" in namespace:
+                    namespace["price"] = namespace["underlying_last"]
+                    namespace["close"] = namespace["underlying_last"]
+                else:
+                    namespace["underlying_last"] = trade.underlying_last
+                    namespace["price"] = trade.underlying_last
+                    namespace["close"] = trade.underlying_last
+
+                namespace["pnl"] = pnl
+                namespace["dte"] = trade.get_dte(quote_date)
+                namespace["initial_premium"] = trade.initial_net_premium
+                
+                short_delta = 0.0
+                for leg in trade.legs:
+                    if leg.action == "SELL":
+                        short_delta = abs(leg.delta)
+                        break
+                namespace["short_delta"] = short_delta
+                namespace["delta"] = short_delta
+                
+                loss_ratio = -pnl / trade.initial_net_premium if trade.initial_net_premium > 0 else 0.0
+                namespace["loss_ratio"] = loss_ratio
+                namespace["loss_pct"] = loss_ratio * 100.0
+
+                # Find the py_expr_str in parsed_roll_rules
+                for orig_rule, py_expr_str, r_obj in self.parsed_roll_rules:
+                    if r_obj == rule:
+                        try:
+                            val = eval(py_expr_str, {"abs": abs, "min": min, "max": max}, namespace)
+                            if val and not isinstance(val, tuple):
+                                triggered = True
+                        except Exception as e:
+                            logger.error(f"Error evaluating custom roll rule '{orig_rule}': {e}")
+                        break
+
+            if triggered:
+                # If triggered, check max_roll_delta guardrail
+                if rule.max_roll_delta is not None:
+                    # Find short leg
+                    short_leg = None
+                    for leg in trade.legs:
+                        if leg.action == "SELL":
+                            short_leg = leg
+                            break
+                    if short_leg is not None:
+                        if abs(short_leg.delta) >= rule.max_roll_delta:
+                            logger.info(f"Roll rule {rule.trigger_event} triggered for trade {trade.id} on {quote_date}, but skipped due to guardrail (short leg delta {abs(short_leg.delta):.3f} >= max {rule.max_roll_delta:.3f})")
+                            continue  # Skip this rule, check other rules
+                return rule
+
+        return None
+
+    def _construct_rolled_legs(self, trade: Trade, rule: Any, quote_date: date, df_day: pl.DataFrame, spot_price: float) -> Optional[List[Leg]]:
+        """
+        Constructs the new legs for the rolled trade based on the roll action.
+        """
+        # Determine target DTE: default to the original target_dte of the first leg or config if not specified
+        target_dte = rule.target_dte if rule.target_dte is not None else self.config.legs[0].target_dte
+        
+        if rule.roll_action == "RECENTER":
+            # Recenter: use original strategy config but override target_dte and/or target_delta/strike_offset if specified in the rule.
+            modified_legs_cfg = []
+            
+            # Find the anchor leg's original target delta
+            anchor_orig_delta = None
+            for leg_cfg in self.config.legs:
+                if leg_cfg.target_delta is not None:
+                    anchor_orig_delta = leg_cfg.target_delta
+                    break
+            
+            is_first_delta_leg = True
+            for leg_cfg in self.config.legs:
+                new_kwargs = leg_cfg.model_dump()
+                if rule.target_dte is not None:
+                    new_kwargs["target_dte"] = rule.target_dte
+                if rule.target_delta is not None and leg_cfg.target_delta is not None:
+                    if is_first_delta_leg:
+                        new_kwargs["target_delta"] = rule.target_delta
+                        is_first_delta_leg = False
+                    else:
+                        # For subsequent legs with target_delta, maintain the original delta difference
+                        if anchor_orig_delta is not None:
+                            diff = abs(anchor_orig_delta) - abs(leg_cfg.target_delta)
+                            new_kwargs["target_delta"] = max(0.01, abs(rule.target_delta) - diff)
+                        else:
+                            new_kwargs["target_delta"] = rule.target_delta
+                modified_legs_cfg.append(LegConfig(**new_kwargs))
+            
+            # Select new legs using our helper, forcing the exact contract size of the original trade's first leg to keep position size consistent
+            force_sz = trade.legs[0].contracts if trade.legs else 1
+            force_exp = trade.legs[0].expire_date if getattr(rule, "keep_expiration", False) and trade.legs else None
+            new_legs, _ = self._select_legs_for_entry(quote_date, df_day, spot_price, modified_legs_cfg, force_contracts=force_sz, force_expiration=force_exp)
+            return new_legs
+
+        elif rule.roll_action == "ROLL_OUT":
+            # ROLL_OUT: keep the exact same strikes, but roll out to the target DTE expiration.
+            # 1. Find the new expiration date closest to quote_date + target_dte
+            expirations = df_day["expire_date"].unique().to_list()
+            if not expirations:
+                return None
+            closest_expire = min(expirations, key=lambda d: abs((d - quote_date).days - target_dte))
+            
+            # 2. For each leg in the current trade, find the contract on closest_expire with the same strike and option type
+            new_legs = []
+            for leg in trade.legs:
+                df_match = df_day.filter(
+                    (pl.col("expire_date") == closest_expire) & 
+                    (pl.col("strike") == leg.strike) & 
+                    (pl.col("option_type").str.to_uppercase().str.slice(0, 1) == leg.option_type)
+                )
+                if df_match.height == 0:
+                    logger.warning(f"Could not find matching contract for ROLL_OUT: {leg.option_type} strike {leg.strike} exp {closest_expire}")
+                    return None
+                    
+                row_dict = df_match.row(0, named=True)
+                bid = row_dict.get("bid")
+                ask = row_dict.get("ask")
+                mid = 0.0
+                if bid is not None and ask is not None and bid >= 0 and ask >= 0:
+                    mid = (bid + ask) / 2.0
+                elif row_dict.get("last") is not None:
+                    mid = row_dict.get("last")
+                else:
+                    return None
+                    
+                new_leg = Leg(
+                    action=leg.action,
+                    option_type=leg.option_type,
+                    strike=leg.strike,
+                    expire_date=closest_expire,
+                    entry_price=mid,
+                    contracts=leg.contracts
+                )
+                new_leg.delta = row_dict.get("delta") or 0.0
+                new_leg.gamma = row_dict.get("gamma") or 0.0
+                new_leg.theta = row_dict.get("theta") or 0.0
+                new_leg.vega = row_dict.get("vega") or 0.0
+                new_leg.implied_volatility = row_dict.get("implied_volatility") or 0.0
+                new_legs.append(new_leg)
+            return new_legs
+
+        elif rule.roll_action == "ROLL_CREDIT":
+            # ROLL_CREDIT (Roll for a Credit):
+            expirations = df_day["expire_date"].unique().to_list()
+            if not expirations:
+                return None
+            
+            # Find the short leg and long leg (if spread)
+            short_leg = None
+            long_leg = None
+            for leg in trade.legs:
+                if leg.action == "SELL":
+                    short_leg = leg
+                elif leg.action == "BUY":
+                    long_leg = leg
+            
+            if short_leg is None:
+                logger.warning("ROLL_CREDIT requires at least one short leg in the trade.")
+                return None
+                
+            # Exit cost of current position (exit cost = buy back short, sell long)
+            exit_cost_per_contract = 0.0
+            for leg in trade.legs:
+                if leg.action == "BUY":
+                    exit_cost_per_contract -= max(0.0, leg.current_price - self.config.slippage)
+                else:  # SELL
+                    exit_cost_per_contract += max(0.0, leg.current_price + self.config.slippage)
+            
+            # Determine candidate expirations to scan
+            if rule.max_target_dte is not None:
+                candidate_expirations = [
+                    d for d in expirations 
+                    if target_dte <= (d - quote_date).days <= rule.max_target_dte
+                ]
+                candidate_expirations.sort(key=lambda d: (d - quote_date).days)
+            else:
+                closest_expire = min(expirations, key=lambda d: abs((d - quote_date).days - target_dte))
+                candidate_expirations = [closest_expire]
+                
+            # Resolve roll target delta
+            roll_target_delta = rule.target_delta
+            if roll_target_delta is None:
+                for leg_cfg in self.config.legs:
+                    if leg_cfg.action == "SELL" and leg_cfg.target_delta is not None:
+                        roll_target_delta = leg_cfg.target_delta
+                        break
+            if roll_target_delta is None:
+                roll_target_delta = 0.15
+                
+            # ----------------------------------------------------
+            # Phase 1: Search within the target delta corridor (DTE ascending)
+            # ----------------------------------------------------
+            max_corridor_delta = roll_target_delta + 0.05
+            
+            for expire in candidate_expirations:
+                df_opt = df_day.filter(
+                    (pl.col("expire_date") == expire) & 
+                    (pl.col("option_type").str.to_uppercase().str.slice(0, 1) == short_leg.option_type)
+                )
+                if df_opt.height == 0:
+                    continue
+                    
+                df_valid_delta = df_opt.filter(pl.col("delta").is_not_null() & pl.col("delta").is_not_nan())
+                if df_valid_delta.height == 0:
+                    df_valid_delta = df_opt
+                    
+                best_row = df_valid_delta.with_columns(
+                    (pl.col("delta").abs() - roll_target_delta).abs().alias("delta_diff")
+                ).sort("delta_diff").head(1)
+                
+                if best_row.height > 0:
+                    best_row_dict = best_row.row(0, named=True)
+                    best_delta = best_row_dict.get("delta") or 0.0
+                    if abs(best_delta) <= max_corridor_delta:
+                        strike_target = best_row_dict["strike"]
+                        available_strikes = df_opt["strike"].unique().sort().to_list()
+                        
+                        if short_leg.option_type == "P":
+                            candidate_strikes = [s for s in available_strikes if s <= strike_target]
+                            candidate_strikes.sort(reverse=True)
+                        else:  # Call
+                            candidate_strikes = [s for s in available_strikes if s >= strike_target]
+                            candidate_strikes.sort()
+                            
+                        best_candidate_legs = None
+                        for target_short_strike in candidate_strikes:
+                            df_short_match = df_opt.filter(pl.col("strike") == target_short_strike)
+                            if df_short_match.height == 0:
+                                continue
+                            short_row = df_short_match.row(0, named=True)
+
+                            if long_leg is not None:
+                                # Check if the long leg was originally defined by target_delta
+                                if len(self.config.legs) > 1 and self.config.legs[1].target_delta is not None:
+                                    anchor_orig = abs(self.config.legs[0].target_delta)
+                                    long_orig = abs(self.config.legs[1].target_delta)
+                                    delta_diff = anchor_orig - long_orig
+                                    
+                                    short_delta_val = abs(short_row.get("delta") or 0.0)
+                                    target_long_delta = max(0.01, short_delta_val - delta_diff)
+                                    
+                                    # Find the strike in df_opt with delta closest to target_long_delta
+                                    df_valid_long = df_opt.filter(pl.col("delta").is_not_null() & pl.col("delta").is_not_nan())
+                                    if short_leg.option_type == "P":
+                                        df_valid_long = df_valid_long.filter(pl.col("strike") < target_short_strike)
+                                    else:
+                                        df_valid_long = df_valid_long.filter(pl.col("strike") > target_short_strike)
+                                        
+                                    if df_valid_long.height > 0:
+                                        best_long_row = df_valid_long.with_columns(
+                                            (pl.col("delta").abs() - target_long_delta).abs().alias("delta_diff")
+                                        ).sort("delta_diff").head(1)
+                                        target_long_strike = best_long_row.row(0, named=True)["strike"]
+                                    else:
+                                        # Fallback to strike width if no delta data available
+                                        width = long_leg.strike - short_leg.strike
+                                        target_long_strike = target_short_strike + width
+                                else:
+                                    # Default to keeping the strike width constant (in points)
+                                    width = long_leg.strike - short_leg.strike
+                                    target_long_strike = target_short_strike + width
+                            else:
+                                target_long_strike = None
+                                
+                            df_long_match = None
+                            if target_long_strike is not None:
+                                df_long_match = df_opt.filter(pl.col("strike") == target_long_strike)
+                                if df_long_match.height == 0:
+                                    continue
+                            short_bid, short_ask = short_row.get("bid"), short_row.get("ask")
+                            short_mid = (short_bid + short_ask) / 2.0 if (short_bid is not None and short_ask is not None and short_bid >= 0) else short_row.get("last")
+                            if short_mid is None:
+                                continue
+                                
+                            long_mid = 0.0
+                            long_row = None
+                            if df_long_match is not None:
+                                long_row = df_long_match.row(0, named=True)
+                                long_bid, long_ask = long_row.get("bid"), long_row.get("ask")
+                                long_mid = (long_bid + long_ask) / 2.0 if (long_bid is not None and long_ask is not None and long_bid >= 0) else long_row.get("last")
+                                if long_mid is None:
+                                    continue
+                            
+                            new_premium = (short_mid - self.config.slippage)
+                            if target_long_strike is not None:
+                                new_premium -= (long_mid + self.config.slippage)
+                                
+                            net_roll_credit = new_premium - exit_cost_per_contract
+                            min_credit = rule.min_roll_premium if rule.min_roll_premium is not None else 0.0
+                            if net_roll_credit >= min_credit:
+                                candidate_legs = [
+                                    Leg(short_leg.action, short_leg.option_type, target_short_strike, expire, short_mid, short_leg.contracts),
+                                ]
+                                candidate_legs[0].delta = short_row.get("delta") or 0.0
+                                candidate_legs[0].gamma = short_row.get("gamma") or 0.0
+                                candidate_legs[0].theta = short_row.get("theta") or 0.0
+                                candidate_legs[0].vega = short_row.get("vega") or 0.0
+                                candidate_legs[0].implied_volatility = short_row.get("implied_volatility") or 0.0
+                                
+                                if long_row is not None:
+                                    l_leg = Leg(long_leg.action, long_leg.option_type, target_long_strike, expire, long_mid, long_leg.contracts)
+                                    l_leg.delta = long_row.get("delta") or 0.0
+                                    l_leg.gamma = long_row.get("gamma") or 0.0
+                                    l_leg.theta = long_row.get("theta") or 0.0
+                                    l_leg.vega = long_row.get("vega") or 0.0
+                                    l_leg.implied_volatility = long_row.get("implied_volatility") or 0.0
+                                    candidate_legs.append(l_leg)
+                                    
+                                best_candidate_legs = candidate_legs
+                            else:
+                                break
+                                
+                        if best_candidate_legs is not None:
+                            return best_candidate_legs
+                            
+            # ----------------------------------------------------
+            # Phase 2: Gradual delta expansion up to max_roll_delta (prefer lowest delta first)
+            # ----------------------------------------------------
+            limit_delta = rule.max_roll_delta if rule.max_roll_delta is not None else 0.35
+            possible_rolls = []
+            
+            for expire in candidate_expirations:
+                df_opt = df_day.filter(
+                    (pl.col("expire_date") == expire) & 
+                    (pl.col("option_type").str.to_uppercase().str.slice(0, 1) == short_leg.option_type)
+                )
+                if df_opt.height == 0:
+                    continue
+                    
+                available_strikes = df_opt["strike"].unique().sort().to_list()
+                if short_leg.option_type == "P":
+                    candidate_strikes = sorted(available_strikes)
+                else:
+                    candidate_strikes = sorted(available_strikes, reverse=True)
+                    
+                for target_short_strike in candidate_strikes:
+                    df_short_match = df_opt.filter(pl.col("strike") == target_short_strike)
+                    if df_short_match.height == 0:
+                        continue
+                    short_row = df_short_match.row(0, named=True)
+                    s_delta = abs(short_row.get("delta") or 0.0)
+                    
+                    if s_delta > limit_delta:
+                        continue
+                        
+                    if long_leg is not None:
+                        width = long_leg.strike - short_leg.strike
+                        target_long_strike = target_short_strike + width
+                        df_long_match = df_opt.filter(pl.col("strike") == target_long_strike)
+                        if df_long_match.height == 0:
+                            continue
+                        long_row = df_long_match.row(0, named=True)
+                    else:
+                        target_long_strike = None
+                        long_row = None
+                        
+                    short_bid, short_ask = short_row.get("bid"), short_row.get("ask")
+                    short_mid = (short_bid + short_ask) / 2.0 if (short_bid is not None and short_ask is not None and short_bid >= 0) else short_row.get("last")
+                    if short_mid is None:
+                        continue
+                        
+                    long_mid = 0.0
+                    if long_row is not None:
+                        long_bid, long_ask = long_row.get("bid"), long_row.get("ask")
+                        long_mid = (long_bid + long_ask) / 2.0 if (long_bid is not None and long_ask is not None and long_bid >= 0) else long_row.get("last")
+                        if long_mid is None:
+                            continue
+                            
+                    new_premium = (short_mid - self.config.slippage)
+                    if target_long_strike is not None:
+                        new_premium -= (long_mid + self.config.slippage)
+                        
+                    net_roll_credit = new_premium - exit_cost_per_contract
+                    min_credit = rule.min_roll_premium if rule.min_roll_premium is not None else 0.0
+                    if net_roll_credit >= min_credit:
+                        candidate_legs = [
+                            Leg(short_leg.action, short_leg.option_type, target_short_strike, expire, short_mid, short_leg.contracts),
+                        ]
+                        candidate_legs[0].delta = short_row.get("delta") or 0.0
+                        candidate_legs[0].gamma = short_row.get("gamma") or 0.0
+                        candidate_legs[0].theta = short_row.get("theta") or 0.0
+                        candidate_legs[0].vega = short_row.get("vega") or 0.0
+                        candidate_legs[0].implied_volatility = short_row.get("implied_volatility") or 0.0
+                        
+                        if long_row is not None:
+                            l_leg = Leg(long_leg.action, long_leg.option_type, target_long_strike, expire, long_mid, long_leg.contracts)
+                            l_leg.delta = long_row.get("delta") or 0.0
+                            l_leg.gamma = long_row.get("gamma") or 0.0
+                            l_leg.theta = long_row.get("theta") or 0.0
+                            l_leg.vega = long_row.get("vega") or 0.0
+                            l_leg.implied_volatility = long_row.get("implied_volatility") or 0.0
+                            candidate_legs.append(l_leg)
+                            
+                        possible_rolls.append((expire, candidate_legs, s_delta))
+                        break
+                        
+            if possible_rolls:
+                # Sort by absolute short delta ascending (lowest delta first), then DTE ascending (shortest DTE first)
+                possible_rolls.sort(key=lambda x: (x[2], (x[0] - quote_date).days))
+                return possible_rolls[0][1]
+
+        return None
+
+    def _record_day_metrics(self, quote_date: date) -> None:
+        """
+        Computes and records portfolio values and Greeks for the daily timeseries.
+        """
+        equity = self.portfolio.get_total_equity()
+        open_pnl = sum(trade.get_m2m_pnl() for trade in self.portfolio.active_trades)
+        realized_pnl = self.portfolio.cash - self.portfolio.initial_capital - sum(trade.initial_net_premium for trade in self.portfolio.active_trades)
+        
+        net_delta = sum(trade.get_net_delta() for trade in self.portfolio.active_trades)
+        net_gamma = sum(trade.get_net_gamma() for trade in self.portfolio.active_trades)
+        net_theta = sum(trade.get_net_theta() for trade in self.portfolio.active_trades)
+        net_vega = sum(trade.get_net_vega() for trade in self.portfolio.active_trades)
+        
+        total_margin = self.portfolio.get_total_margin(self.config.margin_mode)
+        margin_utilization = (total_margin / equity * 100.0) if equity > 0 else 0.0
+        
+        underlying_last = None
+        rfr = 0.0
+        if hasattr(self, "indicator_lookup") and quote_date in self.indicator_lookup:
+            underlying_last = self.indicator_lookup[quote_date].get("underlying_last")
+            rfr = self.indicator_lookup[quote_date].get("rfr", 0.0)
+
+        self.daily_records.append({
+            "date": quote_date,
+            "cash": self.portfolio.cash,
+            "equity": equity,
+            "unrealized_pnl": open_pnl,
+            "realized_pnl": realized_pnl,
+            "net_delta": net_delta,
+            "net_gamma": net_gamma,
+            "net_theta": net_theta,
+            "net_vega": net_vega,
+            "active_trades_count": len(self.portfolio.active_trades),
+            "total_margin": total_margin,
+            "margin_utilization_pct": margin_utilization,
+            "underlying_last": underlying_last,
+            "rfr": rfr
+        })

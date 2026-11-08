@@ -1,0 +1,165 @@
+{
+    "LEAP": {
+        "symbol": "QQQ",
+        "start_date": "2018-01-13",
+        "end_date": "2024-12-31",
+        "initial_capital": 100000.0,
+        "slippage": 0.05,
+        "sizing_mode": "RISK_PCT",
+        "risk_pct": 0.1,
+        "margin_mode": "REG_T",
+        "max_margin_usage_pct": 0.1,
+        "earn_interest": true,
+        "sharpe_frequency": "DAILY",
+        "legs": [
+            {
+                "action": "BUY",
+                "option_type": "C",
+                "target_dte": 200,
+                "contracts": 1,
+                "target_delta": 0.75,
+                "strike_offset": null
+            }
+        ],
+        "entry_filters": {
+            "weekdays": [
+                0,
+                2,
+                4
+            ],
+            "min_underlying_price": null,
+            "sma_period": 200,
+            "atr_period": 14,
+            "distance_to_sma_atr_min": -20.0,
+            "distance_to_sma_atr_max": 13.0,
+            "custom_entry_rules": [
+                "price>sma(100)"
+            ]
+        },
+        "exit_rules": {
+            "profit_target_pct": null,
+            "stop_loss_pct": null,
+            "dte_limit": 100,
+            "custom_exit_rules": [
+                "price<sma(200)"
+            ]
+        }
+    },
+    "Credit Spreads 20 13": {
+        "symbol": "SPX",
+        "start_date": "2016-01-01",
+        "end_date": "2026-12-17",
+        "initial_capital": 1000000.0,
+        "slippage": 0.05,
+        "sizing_mode": "RISK_PCT",
+        "risk_pct": 0.1,
+        "margin_mode": "REG_T",
+        "max_margin_usage_pct": 0.6,
+        "earn_interest": false,
+        "sharpe_frequency": "DAILY",
+        "legs": [
+            {
+                "action": "SELL",
+                "option_type": "P",
+                "target_dte": 56,
+                "contracts": 1,
+                "target_delta": 0.2,
+                "strike_offset": null
+            },
+            {
+                "action": "BUY",
+                "option_type": "P",
+                "target_dte": 56,
+                "contracts": 1,
+                "target_delta": 0.13,
+                "strike_offset": null
+            }
+        ],
+        "entry_filters": {
+            "weekdays": [
+                0,
+                2,
+                4
+            ],
+            "min_underlying_price": null,
+            "sma_period": 50,
+            "atr_period": 14,
+            "distance_to_sma_atr_min": null,
+            "distance_to_sma_atr_max": null,
+            "custom_entry_rules": [
+                "(price-sma(200))/atr(14)<13",
+                "(price-ema(21))/atr(14)<3"
+            ]
+        },
+        "exit_rules": {
+            "profit_target_pct": 0.85,
+            "stop_loss_pct": 1.0,
+            "dte_limit": 21,
+            "custom_exit_rules": []
+        }
+    },
+    "Credit Spreads 20 13 mit roll": {
+        "symbol": "SPX",
+        "start_date": "2016-10-01",
+        "end_date": "2026-12-04",
+        "initial_capital": 1000000.0,
+        "slippage": 0.05,
+        "sizing_mode": "RISK_PCT",
+        "risk_pct": 0.1,
+        "margin_mode": "REG_T",
+        "max_margin_usage_pct": 0.6,
+        "earn_interest": false,
+        "sharpe_frequency": "DAILY",
+        "legs": [
+            {
+                "action": "SELL",
+                "option_type": "P",
+                "target_dte": 56,
+                "contracts": 1,
+                "target_delta": 0.2,
+                "strike_offset": null
+            },
+            {
+                "action": "BUY",
+                "option_type": "P",
+                "target_dte": 56,
+                "contracts": 1,
+                "target_delta": 0.13,
+                "strike_offset": null
+            }
+        ],
+        "entry_filters": {
+            "weekdays": [
+                0,
+                2,
+                4
+            ],
+            "min_underlying_price": null,
+            "sma_period": 50,
+            "atr_period": 14,
+            "distance_to_sma_atr_min": null,
+            "distance_to_sma_atr_max": null,
+            "custom_entry_rules": [
+                "(price-sma(200))/atr(14)<13",
+                "(price-ema(21))/atr(14)<3"
+            ],
+            "min_entry_premium": null
+        },
+        "exit_rules": {
+            "profit_target_pct": 0.85,
+            "stop_loss_pct": 1.0,
+            "dte_limit": 21,
+            "custom_exit_rules": [
+                "pnl/initial_premium>0.5 and close<sma(200)"
+            ]
+        },
+        "roll_rules": [
+            {
+                "trigger_event": "CUSTOM",
+                "roll_action": "RECENTER",
+                "trigger_rule": "pnl/initial_premium>0.5 and (price-sma(200))/atr(14)<13 and (price-ema(21))/atr(14)<3 and price>sma(50)",
+                "keep_expiration": true
+            }
+        ]
+    }
+}
