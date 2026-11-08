@@ -66,6 +66,13 @@
 	]);
 	let chatInput = $state('');
 	let isChatLoading = $state(false);
+	let chatScrollArea = $state<HTMLDivElement | null>(null);
+
+	$effect(() => {
+		if (chatMessages.length && chatScrollArea) {
+			chatScrollArea.scrollTop = chatScrollArea.scrollHeight;
+		}
+	});
 
 	// Backtest Results State
 	let isRunningBacktest = $state(false);
@@ -343,9 +350,9 @@
 					<!-- Left Column: Strategy Co-Pilot Chat -->
 					<div
 						style="width: {chatWidth}px; min-width: 280px; max-width: 70vw;"
-						class="flex h-full flex-shrink-0 flex-col rounded-xl border border-slate-800 bg-slate-900/70 p-4 shadow-xl transition-[width] {isDragging ? 'transition-none select-none' : 'duration-150'}"
+						class="flex h-full min-h-0 flex-shrink-0 flex-col rounded-xl border border-slate-800 bg-slate-900/70 p-4 shadow-xl transition-[width] {isDragging ? 'transition-none select-none' : 'duration-150'}"
 					>
-						<div class="mb-3 flex items-center justify-between border-b border-slate-800 pb-3">
+						<div class="mb-3 flex flex-shrink-0 items-center justify-between border-b border-slate-800 pb-3">
 							<div class="flex items-center gap-2">
 								<Bot class="h-4 w-4 text-sky-400" />
 								<h2 class="text-xs font-semibold uppercase tracking-wider text-slate-300">
@@ -365,7 +372,7 @@
 						</div>
 
 						<!-- Chat Messages Scroll Area -->
-						<div class="flex-1 space-y-3 overflow-y-auto pr-1 text-xs">
+						<div bind:this={chatScrollArea} class="flex-1 min-h-0 space-y-3 overflow-y-auto pr-1.5 text-xs">
 							{#each chatMessages as msg}
 								<div class="flex flex-col {msg.role === 'user' ? 'items-end' : 'items-start'}">
 									<div
@@ -396,7 +403,7 @@
 						</div>
 
 						<!-- Quick Prompt Buttons -->
-						<div class="my-2 flex flex-wrap gap-1.5">
+						<div class="my-2 flex flex-shrink-0 flex-wrap gap-1.5">
 							<button
 								onclick={() =>
 									(chatInput = 'Rolle den Short Put bei 0.30 Delta auf 30 DTE, wenn mindestens 0.20$ Credit entsteht.')}
@@ -413,7 +420,7 @@
 						</div>
 
 						<!-- Chat Input Bar -->
-						<div class="flex items-center gap-2 pt-2 border-t border-slate-800">
+						<div class="flex flex-shrink-0 items-center gap-2 pt-2 border-t border-slate-800">
 							<input
 								type="text"
 								bind:value={chatInput}
@@ -438,13 +445,13 @@
 						aria-orientation="vertical"
 						tabindex="0"
 						title="Breite anpassen durch Ziehen"
-						class="group relative flex w-3 cursor-col-resize items-center justify-center transition hover:bg-sky-500/10 {isDragging ? 'bg-sky-500/20' : ''}"
+						class="group relative flex h-full w-3 flex-shrink-0 cursor-col-resize items-center justify-center transition hover:bg-sky-500/10 {isDragging ? 'bg-sky-500/20' : ''}"
 					>
 						<div class="h-8 w-1 rounded-full bg-slate-700 transition group-hover:bg-sky-400 {isDragging ? 'bg-sky-400' : ''}"></div>
 					</div>
 				{:else}
 					<!-- Collapsed Expand Button -->
-					<div class="mr-3 flex flex-col justify-start">
+					<div class="mr-3 flex flex-shrink-0 flex-col justify-start">
 						<button
 							onclick={() => (isChatOpen = true)}
 							title="Agent Chat einblenden"
@@ -458,7 +465,7 @@
 				{/if}
 
 				<!-- Right Column: Strategy Inspector & Analytics -->
-				<div class="flex-1 flex h-full min-w-0 flex-col space-y-4 overflow-y-auto pr-1">
+				<div class="flex-1 flex h-full min-w-0 min-h-0 flex-col space-y-4 overflow-y-auto pr-1">
 					<!-- Strategy Parameter Controls Card -->
 					<div class="rounded-xl border border-slate-800 bg-slate-900/70 p-4 shadow-xl">
 						<div class="mb-3 flex items-center justify-between border-b border-slate-800 pb-2">
