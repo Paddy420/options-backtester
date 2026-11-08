@@ -1,18 +1,78 @@
 import unittest
+import base64
 from fastapi.testclient import TestClient
 from server.main import app
+from server.auth import (
+    BASIC_AUTH_USER,
+    BASIC_AUTH_PASSWORD,
+    COOKIE_NAME,
+    get_auth_token,
+)
+
 
 class TestServerEndpoints(unittest.TestCase):
 
     def setUp(self):
-        self.client = TestClient(app)
+        self.raw_client = TestClient(app)
+        auth_b64 = base64.b64encode(f"{BASIC_AUTH_USER}:{BASIC_AUTH_PASSWORD}".encode()).decode()
+        self.auth_headers = {"Authorization": f"Basic {auth_b64}"}
+        self.auth_client = TestClient(app, headers=self.auth_headers)
 
-    def test_health_check(self):
-        response = self.client.get("/api/health")
+    def test_health_check_exempt_from_auth(self):
+        # Health check should always return 200 without credentials
+        response = self.raw_client.get("/api/health")
         self.assertEqual(response.status_code, 200)
         data = response.json()
         self.assertEqual(data.get("status"), "healthy")
         self.assertIn("agent_live", data)
+
+    def test_unauthenticated_request_rejected(self):
+        # Unauthenticated request to protected endpoint must return 401 with WWW-Authenticate header
+        response = self.raw_client.get("/api/experiments/top")
+        self.assertEqual(response.status_code, 401)
+        self.assertIn("WWW-Authenticate", response.headers)
+        self.assertIn('Basic realm="Options Backtester"', response.headers["WWW-Authenticate"])
+
+    def test_invalid_credentials_rejected(self):
+        bad_auth_b64 = base64.b64encode(b"admin:invalid_password").decode()
+        bad_client = TestClient(app, headers={"Authorization": f"Basic {bad_auth_b64}"})
+        response = bad_client.get("/api/experiments/top")
+        self.assertEqual(response.status_code, 401)
+
+    def test_authenticated_request_succeeds_and_sets_cookie(self):
+        response = self.auth_client.get("/api/experiments/top")
+        self.assertEqual(response.status_code, 200)
+        self.assertIsInstance(response.json(), list)
+        # Verify Set-Cookie header contains session cookie
+        self.assertIn("set-cookie", response.headers)
+        self.assertIn(COOKIE_NAME, response.headers["set-cookie"])
+
+    def test_cookie_authenticated_request_succeeds(self):
+        token = get_auth_token()
+        cookie_client = TestClient(app, cookies={COOKIE_NAME: token})
+        response = cookie_client.get("/api/experiments/top")
+        self.assertEqual(response.status_code, 200)
+        self.assertIsInstance(response.json(), list)
+
+    def test_websocket_unauthenticated_rejected(self):
+        # WebSocket connection without auth should be disconnected / rejected
+        from starlette.websockets import WebSocketDisconnect
+        with self.assertRaises(WebSocketDisconnect):
+            with self.raw_client.websocket_connect("/ws/agent/chat") as ws:
+                ws.receive_text()
+
+    def test_websocket_authenticated_accepted(self):
+        # WebSocket connection with Basic Auth header should connect cleanly
+        with self.auth_client.websocket_connect("/ws/agent/chat") as ws:
+            # Successfully connected
+            pass
+
+    def test_websocket_cookie_authenticated_accepted(self):
+        # WebSocket connection with session cookie should connect cleanly
+        token = get_auth_token()
+        cookie_client = TestClient(app, cookies={COOKIE_NAME: token})
+        with cookie_client.websocket_connect("/ws/agent/chat") as ws:
+            pass
 
     def test_policy_validation_endpoint(self):
         valid_policy = """
@@ -20,19 +80,20 @@ class SimpleExit:
     def evaluate(self, trade, quote_date, chain, market_data):
         return []
 """
-        resp = self.client.post("/api/policies/validate", json={"policy_code": valid_policy})
+        resp = self.auth_client.post("/api/policies/validate", json={"policy_code": valid_policy})
         self.assertEqual(resp.status_code, 200)
         self.assertTrue(resp.json().get("valid"))
 
         bad_policy = "import os\n"
-        resp_bad = self.client.post("/api/policies/validate", json={"policy_code": bad_policy})
+        resp_bad = self.auth_client.post("/api/policies/validate", json={"policy_code": bad_policy})
         self.assertEqual(resp_bad.status_code, 200)
         self.assertFalse(resp_bad.json().get("valid"))
 
     def test_top_experiments_endpoint(self):
-        response = self.client.get("/api/experiments/top")
+        response = self.auth_client.get("/api/experiments/top")
         self.assertEqual(response.status_code, 200)
         self.assertIsInstance(response.json(), list)
+
 
 if __name__ == "__main__":
     unittest.main()

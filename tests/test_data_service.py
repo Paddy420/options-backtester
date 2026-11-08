@@ -173,7 +173,9 @@ def test_api_upload_endpoint(temp_data_dir, monkeypatch):
     df.write_parquet(buf)
     buf.seek(0)
 
-    client = TestClient(app)
+    import base64
+    auth_b64 = base64.b64encode(b"admin:options2026").decode("utf-8")
+    client = TestClient(app, headers={"Authorization": f"Basic {auth_b64}"})
     res = client.post(
         "/api/data/upload",
         files={"files": ("test_options_2023.parquet", buf, "application/octet-stream")},

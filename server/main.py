@@ -17,6 +17,7 @@ from backtester.experiment_store import ExperimentStore
 from backtester.stress_tester import ShockStressTester
 from backtester.agent.orchestrator import StrategyAgentOrchestrator
 from backtester.data_service import DataService
+from server.auth import BasicAuthASGIMiddleware
 
 
 app = FastAPI(
@@ -25,6 +26,7 @@ app = FastAPI(
     description="Deterministic options engine, cognitive agent layer, and WebSocket streaming server."
 )
 
+app.add_middleware(BasicAuthASGIMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
