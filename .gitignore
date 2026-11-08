@@ -1,2 +1,11 @@
 .env
 /historical_data
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+experiments.db
+node_modules/
+build/
+.svelte-kit/
+dist/
