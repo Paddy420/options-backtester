@@ -552,9 +552,51 @@
 	let topExperiments = $state<any[]>([]);
 	let selectedSort = $state('sharpe_ratio');
 
+	function switchTab(tab: 'studio' | 'lab' | 'experiments' | 'data') {
+		activeTab = tab;
+		if (typeof window !== 'undefined') {
+			try {
+				localStorage.setItem('antigravity_active_tab', tab);
+				history.replaceState(null, '', `#${tab}`);
+			} catch (_) {}
+		}
+		if (tab === 'data') {
+			loadDataStatus();
+		} else if (tab === 'experiments') {
+			loadTopExperiments();
+		}
+	}
+
+	function onSymbolChange(newSym: string) {
+		dataSymbol = newSym;
+		if (typeof window !== 'undefined') {
+			try {
+				localStorage.setItem('antigravity_data_symbol', newSym);
+			} catch (_) {}
+		}
+		loadDataStatus(newSym);
+	}
+
 	onMount(() => {
+		if (typeof window !== 'undefined') {
+			try {
+				const hashTab = window.location.hash.replace('#', '');
+				const savedTab = localStorage.getItem('antigravity_active_tab');
+				const initialTab = ['studio', 'lab', 'experiments', 'data'].includes(hashTab)
+					? (hashTab as any)
+					: ['studio', 'lab', 'experiments', 'data'].includes(savedTab || '')
+					? (savedTab as any)
+					: 'studio';
+				activeTab = initialTab;
+
+				const savedSymbol = localStorage.getItem('antigravity_data_symbol');
+				if (savedSymbol && ['SPX', 'QQQ', 'SPY', 'NDX', 'RUT'].includes(savedSymbol)) {
+					dataSymbol = savedSymbol;
+				}
+			} catch (_) {}
+		}
 		loadTopExperiments();
-		loadDataStatus();
+		loadDataStatus(dataSymbol);
 	});
 
 
@@ -609,7 +651,7 @@
 			}
 		};
 
-		activeTab = 'studio';
+		switchTab('studio');
 	}
 
 	// Historical Data & Parquet Management State
@@ -756,7 +798,7 @@
 		<!-- Main Workspace Tabs -->
 		<div class="flex items-center gap-1 rounded-lg bg-slate-950/70 p-1 border border-slate-800 overflow-x-auto max-w-full">
 			<button
-				onclick={() => (activeTab = 'studio')}
+				onclick={() => switchTab('studio')}
 				class="flex items-center gap-2 rounded-md px-3.5 py-1.5 text-xs font-medium transition {activeTab ===
 				'studio'
 					? 'bg-sky-600 text-white shadow-sm'
@@ -766,7 +808,7 @@
 				Strategy Studio
 			</button>
 			<button
-				onclick={() => (activeTab = 'lab')}
+				onclick={() => switchTab('lab')}
 				class="flex items-center gap-2 rounded-md px-3.5 py-1.5 text-xs font-medium transition {activeTab ===
 				'lab'
 					? 'bg-sky-600 text-white shadow-sm'
@@ -776,10 +818,7 @@
 				Research Lab
 			</button>
 			<button
-				onclick={() => {
-					activeTab = 'experiments';
-					loadTopExperiments();
-				}}
+				onclick={() => switchTab('experiments')}
 				class="flex items-center gap-2 rounded-md px-3.5 py-1.5 text-xs font-medium transition {activeTab ===
 				'experiments'
 					? 'bg-sky-600 text-white shadow-sm'
@@ -789,10 +828,7 @@
 				Leaderboard
 			</button>
 			<button
-				onclick={() => {
-					activeTab = 'data';
-					loadDataStatus();
-				}}
+				onclick={() => switchTab('data')}
 				class="flex items-center gap-2 rounded-md px-3.5 py-1.5 text-xs font-medium transition {activeTab ===
 				'data'
 					? 'bg-sky-600 text-white shadow-sm'
@@ -1901,7 +1937,7 @@
 							<span class="text-xs font-semibold text-slate-400">Symbol:</span>
 							<select
 								bind:value={dataSymbol}
-								onchange={() => loadDataStatus(dataSymbol)}
+								onchange={(e) => onSymbolChange((e.target as HTMLSelectElement).value)}
 								class="bg-transparent text-xs font-bold text-sky-400 focus:outline-none"
 							>
 								<option value="SPX" class="bg-slate-900 text-white">SPX (S&P 500 Index)</option>

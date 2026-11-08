@@ -176,8 +176,8 @@ async def upload_parquet_files(
             # Read into temporary file
             suffix = os.path.splitext(filename)[1] or ".parquet"
             with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-                content = await file.read()
-                tmp.write(content)
+                while chunk := await file.read(1024 * 1024):
+                    tmp.write(chunk)
                 tmp_path = tmp.name
 
             try:
