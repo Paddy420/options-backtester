@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 
 from backtester.config import BacktestConfig
 from backtester.engine import BacktestEngine
-from backtester.metrics import calculate_portfolio_metrics
+from backtester.metrics import calculate_portfolio_metrics, calculate_trade_metrics
 from backtester.policies.sandbox import PreFlightValidator
 from backtester.experiment_store import ExperimentStore
 from backtester.stress_tester import ShockStressTester
@@ -73,7 +73,16 @@ def run_backtest(config: BacktestConfig):
         if not daily_records:
             return {"status": "EMPTY", "message": "No trading days found", "metrics": {}}
 
-        metrics = calculate_portfolio_metrics(daily_records, config.initial_capital)
+        p_metrics = calculate_portfolio_metrics(
+            daily_records, 
+            config.initial_capital,
+            config.sharpe_frequency,
+            config.max_margin_usage_pct
+        )
+        t_metrics = calculate_trade_metrics(closed_trades)
+        metrics = {**p_metrics, **t_metrics}
+        if "cagr" not in metrics and "annualized_return_pct" in metrics:
+            metrics["cagr"] = metrics["annualized_return_pct"]
         trades_summary = []
         for t in closed_trades:
             trades_summary.append({
@@ -110,7 +119,14 @@ def discuss_strategy(req: DiscussRequest):
 
 @app.get("/api/experiments/top")
 def get_top_experiments(metric: str = "sharpe_ratio", limit: int = 10):
-    return store.get_top_hypotheses(metric=metric, limit=limit)
+    rows = store.get_top_hypotheses(metric=metric, limit=limit)
+    for r in rows:
+        if "config_json" in r and isinstance(r["config_json"], str):
+            try:
+                r["config"] = json.loads(r["config_json"])
+            except Exception:
+                r["config"] = {}
+    return rows
 
 @app.get("/api/experiments/lineage/{hypothesis_id}")
 def get_lineage(hypothesis_id: str):

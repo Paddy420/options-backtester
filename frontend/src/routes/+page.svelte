@@ -15,15 +15,23 @@
 		TrendingUp,
 		Layers,
 		ChevronLeft,
-		ChevronRight
+		ChevronRight,
+		Plus,
+		Trash2,
+		Check,
+		CircleAlert,
+		Calendar,
+		DollarSign,
+		X,
+		Undo2
 	} from 'lucide-svelte';
 
-	// State
-	let activeTab = $state<'copilot' | 'lab' | 'experiments'>('copilot');
+	// Navigation Tabs
+	let activeTab = $state<'studio' | 'lab' | 'experiments'>('studio');
 
-	// Resizable & Collapsible Agent Panel State
+	// Resizable & Collapsible Agent Co-Pilot Panel
 	let isChatOpen = $state(true);
-	let chatWidth = $state(440); // default width in pixels
+	let chatWidth = $state(440);
 	let isDragging = $state(false);
 
 	function startResizing(e: PointerEvent | MouseEvent) {
@@ -47,21 +55,203 @@
 		window.addEventListener('pointerup', onPointerUp);
 	}
 
-	// Active Strategy Parameters
+	// Strategy Presets
+	type PresetKey = 'BULL_PUT_SPREAD' | 'BEAR_CALL_SPREAD' | 'IRON_CONDOR' | 'STRANGLE' | 'NAKED_PUT' | 'CUSTOM';
+	let selectedPreset = $state<PresetKey>('BULL_PUT_SPREAD');
+
+	// Option Legs Definition
+	interface OptionLeg {
+		action: 'BUY' | 'SELL';
+		option_type: 'C' | 'P';
+		target_delta: number;
+		target_dte: number;
+		contracts: number;
+	}
+
+	let legs = $state<OptionLeg[]>([
+		{ action: 'SELL', option_type: 'P', target_delta: 0.20, target_dte: 30, contracts: 1 },
+		{ action: 'BUY', option_type: 'P', target_delta: 0.10, target_dte: 30, contracts: 1 }
+	]);
+
+	function applyPreset(preset: PresetKey) {
+		selectedPreset = preset;
+		if (preset === 'BULL_PUT_SPREAD') {
+			legs = [
+				{ action: 'SELL', option_type: 'P', target_delta: 0.20, target_dte: 30, contracts: 1 },
+				{ action: 'BUY', option_type: 'P', target_delta: 0.10, target_dte: 30, contracts: 1 }
+			];
+			profitTargetPct = 0.50;
+			stopLossPct = 2.00;
+		} else if (preset === 'BEAR_CALL_SPREAD') {
+			legs = [
+				{ action: 'SELL', option_type: 'C', target_delta: 0.20, target_dte: 30, contracts: 1 },
+				{ action: 'BUY', option_type: 'C', target_delta: 0.10, target_dte: 30, contracts: 1 }
+			];
+			profitTargetPct = 0.50;
+			stopLossPct = 2.00;
+		} else if (preset === 'IRON_CONDOR') {
+			legs = [
+				{ action: 'SELL', option_type: 'P', target_delta: 0.15, target_dte: 45, contracts: 1 },
+				{ action: 'BUY', option_type: 'P', target_delta: 0.05, target_dte: 45, contracts: 1 },
+				{ action: 'SELL', option_type: 'C', target_delta: 0.15, target_dte: 45, contracts: 1 },
+				{ action: 'BUY', option_type: 'C', target_delta: 0.05, target_dte: 45, contracts: 1 }
+			];
+			profitTargetPct = 0.50;
+			stopLossPct = 2.00;
+		} else if (preset === 'STRANGLE') {
+			legs = [
+				{ action: 'SELL', option_type: 'P', target_delta: 0.16, target_dte: 45, contracts: 1 },
+				{ action: 'SELL', option_type: 'C', target_delta: 0.16, target_dte: 45, contracts: 1 }
+			];
+			profitTargetPct = 0.50;
+			stopLossPct = 2.50;
+		} else if (preset === 'NAKED_PUT') {
+			legs = [
+				{ action: 'SELL', option_type: 'P', target_delta: 0.20, target_dte: 30, contracts: 1 }
+			];
+			profitTargetPct = 0.50;
+			stopLossPct = 2.50;
+		}
+	}
+
+	function addLeg() {
+		legs.push({
+			action: 'BUY',
+			option_type: 'P',
+			target_delta: 0.05,
+			target_dte: legs[0]?.target_dte || 30,
+			contracts: 1
+		});
+		selectedPreset = 'CUSTOM';
+	}
+
+	function removeLeg(index: number) {
+		if (legs.length <= 1) return;
+		legs.splice(index, 1);
+		selectedPreset = 'CUSTOM';
+	}
+
+	// Strategy Horizon & Capital
+	let startDate = $state('2023-01-01');
+	let endDate = $state('2023-12-31');
 	let initialCapital = $state(100000);
-	let targetDte = $state(30);
-	let targetDelta = $state(0.20);
+	let slippage = $state(0.05);
+	let sizingMode = $state<'RISK_PCT' | 'STATIC'>('RISK_PCT');
 	let riskPct = $state(0.015);
-	let weekdays = $state<number[]>([0, 2, 4]);
+	let fixedContracts = $state(1);
+	let marginMode = $state<'REG_T' | 'CASH_SECURED'>('REG_T');
+
+	// Entry Filters & Timing
+	let weekdays = $state<number[]>([0, 2, 4]); // 0=Mo, 1=Di, 2=Mi, 3=Do, 4=Fr
+	const weekdayLabels = [
+		{ id: 0, label: 'Mo' },
+		{ id: 1, label: 'Di' },
+		{ id: 2, label: 'Mi' },
+		{ id: 3, label: 'Do' },
+		{ id: 4, label: 'Fr' }
+	];
+
+	function toggleWeekday(dayId: number) {
+		if (weekdays.includes(dayId)) {
+			if (weekdays.length > 1) {
+				weekdays = weekdays.filter((d) => d !== dayId);
+			}
+		} else {
+			weekdays = [...weekdays, dayId].sort();
+		}
+	}
+
+	// Exit Rules & Risk Management
 	let profitTargetPct = $state(0.50);
 	let stopLossPct = $state(2.00);
-	let policyCode = $state<string>('');
+	let dteLimit = $state(2);
 
-	// Chat State
-	let chatMessages = $state<Array<{ role: 'user' | 'agent'; text: string; code?: string }>>([
+	// Composable Python Policy & Editor
+	let showPolicyEditor = $state(false);
+	let policyCode = $state<string>('');
+	let policyValidationStatus = $state<{ valid: boolean; message: string } | null>(null);
+	let isValidatingPolicy = $state(false);
+
+	async function validatePolicyCode() {
+		if (!policyCode.trim()) {
+			policyValidationStatus = { valid: true, message: 'Keine Policy aktiv (Standard-Engine-Logik).' };
+			return;
+		}
+		isValidatingPolicy = true;
+		try {
+			const res = await fetch('/api/policies/validate', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ policy_code: policyCode })
+			});
+			if (res.ok) {
+				policyValidationStatus = await res.json();
+			} else {
+				policyValidationStatus = { valid: false, message: 'Validierungs-Endpoint nicht erreichbar.' };
+			}
+		} catch (e) {
+			policyValidationStatus = { valid: false, message: `Netzwerkfehler: ${e}` };
+		} finally {
+			isValidatingPolicy = false;
+		}
+	}
+
+	function loadPolicyTemplate(type: 'DELTA_ROLL' | 'VIX_SIZING' | 'DTE_DEFENSE' | 'NONE') {
+		if (type === 'NONE') {
+			policyCode = '';
+			policyValidationStatus = null;
+		} else if (type === 'DELTA_ROLL') {
+			policyCode = `class DeltaRollAdjustmentPolicy:
+    """Verteidigt Short Legs sobald Delta über 0.30 steigt durch Rollen auf 35 DTE."""
+    def evaluate(self, trade, quote_date, chain, market_data):
+        for leg in trade.legs:
+            if leg.action == "SELL" and abs(leg.delta) >= 0.30:
+                return [RollTradeAction(action_type="RECENTER", target_dte=35, target_delta=0.20, min_roll_premium=0.15)]
+        return []`;
+			validatePolicyCode();
+		} else if (type === 'VIX_SIZING') {
+			policyCode = `class DynamicVixSizingPolicy:
+    """Halbiert das Positionsbudget wenn der VIX über 25 steigt."""
+    def compute_size(self, current_capital, quote_date, market_data):
+        vix = market_data.get("VIX", 18.0)
+        base_budget = current_capital * 0.02
+        if vix > 25.0:
+            return max(1, int(base_budget * 0.5 / 1000))
+        return max(1, int(base_budget / 1000))`;
+			validatePolicyCode();
+		} else if (type === 'DTE_DEFENSE') {
+			policyCode = `class DteDefenseExitPolicy:
+    """Schließt alle Positionen strikt bei 5 DTE um Gamma-Explosionen zu verhindern."""
+    def evaluate(self, trade, quote_date, chain, market_data):
+        min_dte = min([leg.dte for leg in trade.legs]) if trade.legs else 999
+        if min_dte <= 5:
+            return [CloseTradeAction(reason="DTE_DEFENSE_EXIT")]
+        return []`;
+			validatePolicyCode();
+		}
+	}
+
+	// Tracking Parameters Set by Agent
+	let agentModifiedFields = $state<Record<string, { oldValue: any; newValue: any }>>({});
+	let hasAgentModifications = $derived(Object.keys(agentModifiedFields).length > 0);
+
+	function clearAgentModifications() {
+		agentModifiedFields = {};
+	}
+
+	// Chat Messages & State
+	interface ChatMessage {
+		role: 'user' | 'agent';
+		text: string;
+		code?: string;
+		suggestedConfig?: Record<string, any>;
+		changedFields?: string[];
+	}
+
+	let chatMessages = $state<ChatMessage[]>([
 		{
 			role: 'agent',
-			text: 'Hallo Patrick! Ich bin dein agentischer Options-Co-Pilot. Du kannst mit mir Strategien diskutieren (z.B. "Wie verteidigen wir Short Puts am besten?"), mich anweisen neue Roll- oder Sizing-Regeln zu schreiben, oder mich im Research Lab autonome Hypothesen-Zyklen durchlaufen lassen.'
+			text: 'Willkommen Patrick! Ich bin dein quantitativer Options-Co-Pilot.\n\nDu kannst Strategien frei im Editor konfigurieren oder sie mit mir diskutieren (z.B. "Rolle Puts bei 0.30 Delta" oder "Passe Parameter für geringeren Drawdown an"). Sobald ich Parameter oder Policies anpasse, siehst du sie hier transparent aufgeführt und kannst sie mit einem Klick in deinen Editor übernehmen.'
 		}
 	]);
 	let chatInput = $state('');
@@ -74,37 +264,64 @@
 		}
 	});
 
-	// Backtest Results State
-	let isRunningBacktest = $state(false);
-	let backtestMetrics = $state<any>(null);
-	let equityCurve = $state<Array<{ quote_date: string; total_equity: number }>>([]);
-	let trades = $state<any[]>([]);
+	function applyAgentConfig(suggested: Record<string, any>, customPolicy?: string) {
+		const newModified: Record<string, { oldValue: any; newValue: any }> = {};
 
-	// Autonomous Lab State
-	let researchGoal = $state('Optimiere SPX 20-Delta Put Spreads für Sharpe > 1.3 und MaxDD < 10%');
-	let maxIterations = $state(3);
-	let isSweeping = $state(false);
-	let sweepStatus = $state('Bereit');
-	let sweepLogs = $state<any[]>([]);
-	let sweepResults = $state<any[]>([]);
-
-	// Experiments Leaderboard State
-	let topExperiments = $state<any[]>([]);
-	let selectedSort = $state('sharpe_ratio');
-
-	onMount(() => {
-		loadTopExperiments();
-	});
-
-	async function loadTopExperiments() {
-		try {
-			const res = await fetch(`/api/experiments/top?metric=${selectedSort}&limit=10`);
-			if (res.ok) {
-				topExperiments = await res.json();
-			}
-		} catch (e) {
-			console.warn('Backend not yet reachable on static build:', e);
+		if (suggested.start_date !== undefined) {
+			newModified['Startdatum'] = { oldValue: startDate, newValue: suggested.start_date };
+			startDate = suggested.start_date;
 		}
+		if (suggested.end_date !== undefined) {
+			newModified['Enddatum'] = { oldValue: endDate, newValue: suggested.end_date };
+			endDate = suggested.end_date;
+		}
+		if (suggested.initial_capital !== undefined) {
+			newModified['Startkapital'] = { oldValue: initialCapital, newValue: suggested.initial_capital };
+			initialCapital = suggested.initial_capital;
+		}
+		if (suggested.risk_pct !== undefined) {
+			newModified['Risiko %'] = { oldValue: `${(riskPct * 100).toFixed(1)}%`, newValue: `${(suggested.risk_pct * 100).toFixed(1)}%` };
+			riskPct = suggested.risk_pct;
+		}
+		if (suggested.profit_target_pct !== undefined) {
+			newModified['Profit Target'] = { oldValue: `${(profitTargetPct * 100).toFixed(0)}%`, newValue: `${(suggested.profit_target_pct * 100).toFixed(0)}%` };
+			profitTargetPct = suggested.profit_target_pct;
+		}
+		if (suggested.stop_loss_pct !== undefined) {
+			newModified['Stop Loss'] = { oldValue: `${(stopLossPct * 100).toFixed(0)}%`, newValue: `${(suggested.stop_loss_pct * 100).toFixed(0)}%` };
+			stopLossPct = suggested.stop_loss_pct;
+		}
+		if (suggested.dte_limit !== undefined) {
+			newModified['DTE Limit'] = { oldValue: `${dteLimit}d`, newValue: `${suggested.dte_limit}d` };
+			dteLimit = suggested.dte_limit;
+		}
+		if (suggested.weekdays !== undefined && Array.isArray(suggested.weekdays)) {
+			newModified['Wochentage'] = { oldValue: weekdays.join(','), newValue: suggested.weekdays.join(',') };
+			weekdays = suggested.weekdays;
+		}
+		if (suggested.legs && Array.isArray(suggested.legs)) {
+			newModified['Options-Legs'] = { oldValue: `${legs.length} Legs`, newValue: `${suggested.legs.length} Legs` };
+			legs = suggested.legs;
+			selectedPreset = 'CUSTOM';
+		} else {
+			if (suggested.target_dte !== undefined) {
+				newModified['Target DTE'] = { oldValue: legs[0]?.target_dte, newValue: suggested.target_dte };
+				legs = legs.map((l) => ({ ...l, target_dte: suggested.target_dte }));
+			}
+			if (suggested.target_delta !== undefined) {
+				newModified['Target Delta'] = { oldValue: legs[0]?.target_delta, newValue: suggested.target_delta };
+				legs = legs.map((l, i) => (i === 0 ? { ...l, target_delta: suggested.target_delta } : l));
+			}
+		}
+
+		if (customPolicy) {
+			newModified['Composable Policy'] = { oldValue: policyCode ? 'Bisherige Policy' : 'Keine', newValue: 'Neue synthetisierte Policy' };
+			policyCode = customPolicy;
+			showPolicyEditor = true;
+			validatePolicyCode();
+		}
+
+		agentModifiedFields = { ...agentModifiedFields, ...newModified };
 	}
 
 	async function sendMessage() {
@@ -115,12 +332,17 @@
 		isChatLoading = true;
 
 		const currentCfg = {
+			start_date: startDate,
+			end_date: endDate,
 			initial_capital: initialCapital,
-			target_dte: targetDte,
-			target_delta: targetDelta,
-			risk_pct: riskPct,
+			slippage: slippage,
+			legs: legs,
+			weekdays: weekdays,
 			profit_target_pct: profitTargetPct,
 			stop_loss_pct: stopLossPct,
+			dte_limit: dteLimit,
+			sizing_mode: sizingMode,
+			risk_pct: riskPct,
 			policy_code: policyCode || undefined
 		};
 
@@ -136,13 +358,18 @@
 			});
 			if (res.ok) {
 				const data = await res.json();
-				chatMessages.push({
+				const msgObj: ChatMessage = {
 					role: 'agent',
 					text: data.reply,
-					code: data.policy_code
-				});
-				if (data.policy_code) {
-					policyCode = data.policy_code;
+					code: data.policy_code || undefined,
+					suggestedConfig: data.suggested_config || undefined,
+					changedFields: data.changed_fields || []
+				};
+				chatMessages.push(msgObj);
+
+				// If suggested config or policy code is present, auto-apply it cleanly
+				if (data.suggested_config || data.policy_code) {
+					applyAgentConfig(data.suggested_config || {}, data.policy_code || undefined);
 				}
 			} else {
 				chatMessages.push({
@@ -160,41 +387,74 @@
 		}
 	}
 
+	// Backtest Execution & Results State
+	let isRunningBacktest = $state(false);
+	let backtestMetrics = $state<any>(null);
+	let equityCurve = $state<Array<{ quote_date: string; total_equity: number }>>([]);
+	let trades = $state<any[]>([]);
+	let tradesFilter = $state<'ALL' | 'WINS' | 'LOSSES'>('ALL');
+	let filteredTrades = $derived(
+		trades.filter((t) => {
+			if (tradesFilter === 'WINS') return t.pnl > 0;
+			if (tradesFilter === 'LOSSES') return t.pnl <= 0;
+			return true;
+		})
+	);
+
+	// Interactive SVG Chart Tooltip
+	let hoveredIndex = $state<number | null>(null);
+
+	let minEq = $derived(equityCurve.length ? Math.min(...equityCurve.map((d) => d.total_equity)) * 0.98 : 0);
+	let maxEq = $derived(equityCurve.length ? Math.max(...equityCurve.map((d) => d.total_equity)) * 1.02 : 100000);
+	let eqRange = $derived(maxEq - minEq || 1);
+	const svgWidth = 800;
+	const svgHeight = 220;
+	let chartPoints = $derived(
+		equityCurve.map((d, i) => {
+			const x = equityCurve.length > 1 ? (i / (equityCurve.length - 1)) * svgWidth : 0;
+			const y = svgHeight - ((d.total_equity - minEq) / eqRange) * (svgHeight - 30) - 15;
+			return { x, y, ...d };
+		})
+	);
+	let pathString = $derived(
+		chartPoints.reduce((acc, p, i) => `${acc} ${i === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`, '')
+	);
+	let areaString = $derived(
+		pathString ? `${pathString} L ${svgWidth} ${svgHeight} L 0 ${svgHeight} Z` : ''
+	);
+	let baselineY = $derived(
+		svgHeight - ((initialCapital - minEq) / eqRange) * (svgHeight - 30) - 15
+	);
+
 	async function runActiveBacktest() {
 		isRunningBacktest = true;
 		try {
 			const payload = {
-				start_date: '2023-01-01',
-				end_date: '2023-12-31',
+				start_date: startDate,
+				end_date: endDate,
 				initial_capital: initialCapital,
-				slippage: 0.05,
+				slippage: slippage,
 				index_file_path: 'historical_data/SPX/spx_index_history.parquet',
 				options_dir: 'historical_data/SPX/parquet',
-				legs: [
-					{
-						action: 'SELL',
-						option_type: 'P',
-						target_delta: targetDelta,
-						target_dte: targetDte,
-						contracts: 1
-					},
-					{
-						action: 'BUY',
-						option_type: 'P',
-						target_delta: Math.max(0.05, targetDelta - 0.10),
-						target_dte: targetDte,
-						contracts: 1
-					}
-				],
-				entry_filters: { weekdays: weekdays },
+				legs: legs.map((leg) => ({
+					action: leg.action,
+					option_type: leg.option_type,
+					target_delta: leg.target_delta,
+					target_dte: leg.target_dte,
+					contracts: leg.contracts
+				})),
+				entry_filters: {
+					weekdays: weekdays
+				},
 				exit_rules: {
 					profit_target_pct: profitTargetPct,
 					stop_loss_pct: stopLossPct,
-					dte_limit: 2
+					dte_limit: dteLimit
 				},
-				sizing_mode: 'RISK_PCT',
+				sizing_mode: sizingMode,
 				risk_pct: riskPct,
-				policy_code: policyCode || undefined
+				margin_mode: marginMode,
+				policy_code: policyCode.trim() ? policyCode.trim() : undefined
 			};
 
 			const res = await fetch('/api/backtest/run', {
@@ -207,8 +467,8 @@
 				backtestMetrics = data.metrics;
 				trades = data.trades || [];
 				equityCurve = (data.daily_records || []).map((r: any) => ({
-					quote_date: r.quote_date,
-					total_equity: r.total_equity
+					quote_date: r.quote_date || r.date,
+					total_equity: r.total_equity || r.equity || initialCapital
 				}));
 			} else {
 				const err = await res.json();
@@ -220,6 +480,14 @@
 			isRunningBacktest = false;
 		}
 	}
+
+	// Autonomous Lab State
+	let researchGoal = $state('Optimiere SPX 20-Delta Put Spreads für Sharpe > 1.3 und MaxDD < 10%');
+	let maxIterations = $state(3);
+	let isSweeping = $state(false);
+	let sweepStatus = $state('Bereit');
+	let sweepLogs = $state<any[]>([]);
+	let sweepResults = $state<any[]>([]);
 
 	function startSweepWebSocket() {
 		isSweeping = true;
@@ -238,21 +506,13 @@
 					goal_prompt: researchGoal,
 					max_iterations: maxIterations,
 					base_config: {
-						start_date: '2020-01-01',
-						end_date: '2023-12-31',
+						start_date: startDate,
+						end_date: endDate,
 						initial_capital: initialCapital,
-						slippage: 0.05,
+						slippage: slippage,
 						index_file_path: 'historical_data/SPX/spx_index_history.parquet',
 						options_dir: 'historical_data/SPX/parquet',
-						legs: [
-							{
-								action: 'SELL',
-								option_type: 'P',
-								target_delta: targetDelta,
-								target_dte: targetDte,
-								contracts: 1
-							}
-						],
+						legs: legs,
 						risk_pct: riskPct
 					}
 				})
@@ -277,44 +537,109 @@
 			}
 		};
 
-		ws.onerror = (e) => {
+		ws.onerror = () => {
 			sweepStatus = `WebSocket Fehler.`;
 			isSweeping = false;
 		};
 	}
+
+	// Experiments Leaderboard State
+	let topExperiments = $state<any[]>([]);
+	let selectedSort = $state('sharpe_ratio');
+
+	onMount(() => {
+		loadTopExperiments();
+	});
+
+	async function loadTopExperiments() {
+		try {
+			const res = await fetch(`/api/experiments/top?metric=${selectedSort}&limit=10`);
+			if (res.ok) {
+				topExperiments = await res.json();
+			}
+		} catch (e) {
+			console.warn('Backend not yet reachable on static build:', e);
+		}
+	}
+
+	function loadExperimentIntoStudio(exp: any) {
+		const cfg = exp.config || {};
+		if (cfg.start_date) startDate = cfg.start_date;
+		if (cfg.end_date) endDate = cfg.end_date;
+		if (cfg.initial_capital) initialCapital = cfg.initial_capital;
+		if (cfg.slippage) slippage = cfg.slippage;
+		if (cfg.sizing_mode) sizingMode = cfg.sizing_mode;
+		if (cfg.risk_pct) riskPct = cfg.risk_pct;
+		if (cfg.legs && Array.isArray(cfg.legs) && cfg.legs.length > 0) {
+			legs = cfg.legs;
+			selectedPreset = 'CUSTOM';
+		}
+		if (cfg.entry_filters?.weekdays) {
+			weekdays = cfg.entry_filters.weekdays;
+		}
+		if (cfg.exit_rules?.profit_target_pct) {
+			profitTargetPct = cfg.exit_rules.profit_target_pct;
+		}
+		if (cfg.exit_rules?.stop_loss_pct) {
+			stopLossPct = cfg.exit_rules.stop_loss_pct;
+		}
+		if (cfg.exit_rules?.dte_limit !== undefined) {
+			dteLimit = cfg.exit_rules.dte_limit;
+		}
+		if (exp.policy_code || cfg.policy_code) {
+			policyCode = exp.policy_code || cfg.policy_code;
+			showPolicyEditor = true;
+			validatePolicyCode();
+		} else {
+			policyCode = '';
+			policyValidationStatus = null;
+		}
+
+		agentModifiedFields = {
+			'Geladene Strategie': {
+				oldValue: 'Vorheriges Setup',
+				newValue: exp.hypothesis_text || `Experiment #${exp.hypothesis_id?.substring(0, 8)}`
+			}
+		};
+
+		activeTab = 'studio';
+	}
 </script>
 
-<div class="flex h-screen w-full flex-col bg-slate-950 font-sans text-slate-100 antialiased">
-	<!-- Top Navigation Bar -->
-	<header class="flex h-14 items-center justify-between border-b border-slate-800 bg-slate-900 px-6">
+<div class="flex h-screen w-full flex-col bg-slate-950 font-sans text-slate-100 antialiased selection:bg-sky-500/30 selection:text-white">
+	<!-- Top App Header -->
+	<header class="flex h-14 flex-shrink-0 items-center justify-between border-b border-slate-800 bg-slate-900 px-5">
 		<div class="flex items-center gap-3">
 			<div class="flex h-8 w-8 items-center justify-center rounded-lg bg-sky-500/20 text-sky-400">
 				<TrendingUp class="h-5 w-5" />
 			</div>
 			<div>
-				<h1 class="text-sm font-bold tracking-tight text-white">Options Backtester & Lab</h1>
-				<p class="text-[11px] text-slate-400">Vectorized Polars Engine & Gemini 3.8 Flash</p>
+				<div class="flex items-center gap-2">
+					<h1 class="text-sm font-bold tracking-tight text-white">Options Backtester & Lab</h1>
+					<span class="rounded bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-sky-400 border border-sky-500/20">Studio v2</span>
+				</div>
+				<p class="text-[11px] text-slate-400">Polars Vector Engine &bull; Gemini 3.8 Flash Co-Pilot</p>
 			</div>
 		</div>
 
-		<!-- Navigation Tabs -->
-		<div class="flex items-center gap-1 rounded-lg bg-slate-950/60 p-1 border border-slate-800">
+		<!-- Main Workspace Tabs -->
+		<div class="flex items-center gap-1 rounded-lg bg-slate-950/70 p-1 border border-slate-800">
 			<button
-				onclick={() => (activeTab = 'copilot')}
-				class="flex items-center gap-2 rounded-md px-3 py-1.5 text-xs font-medium transition {activeTab ===
-				'copilot'
+				onclick={() => (activeTab = 'studio')}
+				class="flex items-center gap-2 rounded-md px-3.5 py-1.5 text-xs font-medium transition {activeTab ===
+				'studio'
 					? 'bg-sky-600 text-white shadow-sm'
-					: 'text-slate-400 hover:text-white'}"
+					: 'text-slate-400 hover:text-white hover:bg-slate-800/50'}"
 			>
-				<Bot class="h-3.5 w-3.5" />
-				Strategy Co-Pilot
+				<Sliders class="h-3.5 w-3.5" />
+				Strategy Studio
 			</button>
 			<button
 				onclick={() => (activeTab = 'lab')}
-				class="flex items-center gap-2 rounded-md px-3 py-1.5 text-xs font-medium transition {activeTab ===
+				class="flex items-center gap-2 rounded-md px-3.5 py-1.5 text-xs font-medium transition {activeTab ===
 				'lab'
 					? 'bg-sky-600 text-white shadow-sm'
-					: 'text-slate-400 hover:text-white'}"
+					: 'text-slate-400 hover:text-white hover:bg-slate-800/50'}"
 			>
 				<Sparkles class="h-3.5 w-3.5" />
 				Research Lab
@@ -324,16 +649,17 @@
 					activeTab = 'experiments';
 					loadTopExperiments();
 				}}
-				class="flex items-center gap-2 rounded-md px-3 py-1.5 text-xs font-medium transition {activeTab ===
+				class="flex items-center gap-2 rounded-md px-3.5 py-1.5 text-xs font-medium transition {activeTab ===
 				'experiments'
 					? 'bg-sky-600 text-white shadow-sm'
-					: 'text-slate-400 hover:text-white'}"
+					: 'text-slate-400 hover:text-white hover:bg-slate-800/50'}"
 			>
 				<BarChart3 class="h-3.5 w-3.5" />
 				Leaderboard
 			</button>
 		</div>
 
+		<!-- Status & System Indicators -->
 		<div class="flex items-center gap-3">
 			<span class="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-400 border border-emerald-500/20">
 				<span class="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
@@ -342,80 +668,131 @@
 		</div>
 	</header>
 
-	<!-- Main Workspace Area -->
-	<main class="flex-1 overflow-hidden p-4">
-		{#if activeTab === 'copilot'}
+	<!-- Main App Content -->
+	<main class="flex-1 min-h-0 overflow-hidden p-3.5">
+		{#if activeTab === 'studio'}
 			<div class="flex h-full w-full gap-0 overflow-hidden relative">
+				<!-- Left Column: Agent Co-Pilot (Collapsible & Resizable) -->
 				{#if isChatOpen}
-					<!-- Left Column: Strategy Co-Pilot Chat -->
 					<div
-						style="width: {chatWidth}px; min-width: 280px; max-width: 70vw;"
-						class="flex h-full min-h-0 flex-shrink-0 flex-col rounded-xl border border-slate-800 bg-slate-900/70 p-4 shadow-xl transition-[width] {isDragging ? 'transition-none select-none' : 'duration-150'}"
+						style="width: {chatWidth}px; min-width: 300px; max-width: 65vw;"
+						class="flex h-full min-h-0 flex-shrink-0 flex-col rounded-xl border border-slate-800 bg-slate-900/80 p-3.5 shadow-2xl transition-[width] {isDragging ? 'transition-none select-none' : 'duration-150'}"
 					>
-						<div class="mb-3 flex flex-shrink-0 items-center justify-between border-b border-slate-800 pb-3">
+						<!-- Agent Header -->
+						<div class="mb-2.5 flex flex-shrink-0 items-center justify-between border-b border-slate-800 pb-2.5">
 							<div class="flex items-center gap-2">
-								<Bot class="h-4 w-4 text-sky-400" />
-								<h2 class="text-xs font-semibold uppercase tracking-wider text-slate-300">
-									Strategie Co-Pilot
-								</h2>
+								<div class="rounded-md bg-sky-500/20 p-1 text-sky-400">
+									<Bot class="h-4 w-4" />
+								</div>
+								<div>
+									<h2 class="text-xs font-semibold uppercase tracking-wider text-white">
+										Strategy Co-Pilot
+									</h2>
+									<p class="text-[10px] text-slate-400">Gemini 3.8 Flash &bull; Bidirektional synchronisiert</p>
+								</div>
 							</div>
-							<div class="flex items-center gap-2">
-								<span class="text-[11px] text-slate-500">Gemini 3.8 Flash</span>
+							<div class="flex items-center gap-1">
 								<button
 									onclick={() => (isChatOpen = false)}
-									title="Agent Chat einklappen"
-									class="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white transition"
+									title="Agent Co-Pilot einklappen"
+									class="rounded-md p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white transition"
 								>
 									<ChevronLeft class="h-4 w-4" />
 								</button>
 							</div>
 						</div>
 
-						<!-- Chat Messages Scroll Area -->
-						<div bind:this={chatScrollArea} class="flex-1 min-h-0 space-y-3 overflow-y-auto pr-1.5 text-xs">
+						<!-- Agent Messages List -->
+						<div bind:this={chatScrollArea} class="flex-1 min-h-0 space-y-3 overflow-y-auto pr-1 text-xs">
 							{#each chatMessages as msg}
 								<div class="flex flex-col {msg.role === 'user' ? 'items-end' : 'items-start'}">
 									<div
-										class="max-w-[88%] rounded-xl px-3.5 py-2.5 leading-relaxed shadow-sm {msg.role ===
+										class="max-w-[92%] rounded-xl px-3.5 py-2.5 leading-relaxed shadow-sm {msg.role ===
 										'user'
 											? 'bg-sky-600 text-white'
-											: 'bg-slate-800/80 text-slate-200 border border-slate-700/50'}"
+											: 'bg-slate-800/90 text-slate-200 border border-slate-700/60'}"
 									>
-										<p class="whitespace-pre-wrap">{msg.text}</p>
-										{#if msg.code}
-											<div class="mt-2 rounded-lg bg-slate-950 p-2.5 font-mono text-[11px] text-emerald-400 border border-slate-800">
-												<div class="mb-1 flex items-center justify-between text-[10px] text-slate-500 border-b border-slate-800 pb-1">
-													<span>Synthesized Policy</span>
-													<ShieldCheck class="h-3 w-3 text-emerald-400" />
+										<div class="prose prose-invert prose-xs whitespace-pre-wrap max-w-none text-xs">
+											{msg.text}
+										</div>
+
+										<!-- Structured Parameters Notice Card -->
+										{#if msg.suggestedConfig && Object.keys(msg.suggestedConfig).length > 0}
+											<div class="mt-2.5 rounded-lg border border-sky-500/30 bg-sky-950/40 p-2.5 text-slate-200">
+												<div class="flex items-center justify-between text-[11px] font-semibold text-sky-400 mb-1.5 border-b border-sky-500/20 pb-1">
+													<span class="flex items-center gap-1.5">
+														<Sparkles class="h-3 w-3" />
+														Vom Agenten vorgeschlagene Parameter
+													</span>
+													<span class="text-[10px] text-emerald-400 bg-emerald-500/10 px-1.5 py-0.5 rounded">Aktiv im Editor</span>
 												</div>
-												<pre class="overflow-x-auto">{msg.code}</pre>
+												<div class="grid grid-cols-2 gap-1.5 text-[10px] font-mono">
+													{#each Object.entries(msg.suggestedConfig) as [key, val]}
+														<div class="bg-slate-900/60 rounded px-2 py-1 flex items-center justify-between border border-slate-800">
+															<span class="text-slate-400">{key}:</span>
+															<span class="font-bold text-sky-300">
+																{typeof val === 'object' ? JSON.stringify(val).substring(0, 18) : val}
+															</span>
+														</div>
+													{/each}
+												</div>
+											</div>
+										{/if}
+
+										<!-- Synthesized Policy Code Card -->
+										{#if msg.code}
+											<div class="mt-2.5 rounded-lg bg-slate-950 p-2.5 font-mono text-[11px] text-emerald-400 border border-emerald-500/30">
+												<div class="mb-1 flex items-center justify-between text-[10px] text-slate-400 border-b border-slate-800 pb-1">
+													<span class="flex items-center gap-1 text-emerald-400 font-semibold">
+														<ShieldCheck class="h-3 w-3" />
+														Synthetisierte Composable Policy
+													</span>
+													<button
+														onclick={() => {
+															policyCode = msg.code || '';
+															showPolicyEditor = true;
+															validatePolicyCode();
+														}}
+														class="text-sky-400 hover:underline"
+													>
+														Im Editor ansehen
+													</button>
+												</div>
+												<pre class="overflow-x-auto max-h-36 py-1">{msg.code}</pre>
 											</div>
 										{/if}
 									</div>
 								</div>
 							{/each}
+
 							{#if isChatLoading}
-								<div class="flex items-center gap-2 text-slate-400 text-xs italic">
+								<div class="flex items-center gap-2 rounded-lg bg-slate-800/40 p-2.5 text-xs italic text-slate-400">
 									<RefreshCw class="h-3.5 w-3.5 animate-spin text-sky-400" />
-									Agent analysiert und formuliert Logik...
+									Agent analysiert Strategie und formuliert Trading-Logik...
 								</div>
 							{/if}
 						</div>
 
-						<!-- Quick Prompt Buttons -->
-						<div class="my-2 flex flex-shrink-0 flex-wrap gap-1.5">
+						<!-- Quick Discussion Chips -->
+						<div class="my-2 flex flex-shrink-0 flex-wrap gap-1">
 							<button
 								onclick={() =>
-									(chatInput = 'Rolle den Short Put bei 0.30 Delta auf 30 DTE, wenn mindestens 0.20$ Credit entsteht.')}
-								class="rounded-full bg-slate-800/80 px-2.5 py-1 text-[10px] text-slate-400 hover:bg-slate-700 hover:text-white transition"
+									(chatInput = 'Rolle den Short Put bei 0.30 Delta auf 35 DTE, wenn mindestens 0.20$ Credit entsteht.')}
+								class="rounded-full bg-slate-800/80 px-2.5 py-0.5 text-[10px] text-slate-400 hover:bg-slate-700 hover:text-white transition"
 							>
-								+ Delta Roll Regel
+								+ Delta Roll bei 0.30
 							</button>
 							<button
-								onclick={() => (chatInput = 'Halbiere die Kontraktgröße, wenn der VIX über 25 liegt.')}
-								class="rounded-full bg-slate-800/80 px-2.5 py-1 text-[10px] text-slate-400 hover:bg-slate-700 hover:text-white transition"
+								onclick={() => (chatInput = 'Halbiere das Risiko, wenn der VIX über 25 liegt.')}
+								class="rounded-full bg-slate-800/80 px-2.5 py-0.5 text-[10px] text-slate-400 hover:bg-slate-700 hover:text-white transition"
 							>
-								+ VIX Sizing Policy
+								+ VIX Regime Sizing
+							</button>
+							<button
+								onclick={() => (chatInput = 'Konfiguriere einen 45 DTE Iron Condor mit 0.15 Delta Short Strikes.')}
+								class="rounded-full bg-slate-800/80 px-2.5 py-0.5 text-[10px] text-slate-400 hover:bg-slate-700 hover:text-white transition"
+							>
+								+ Iron Condor 45 DTE
 							</button>
 						</div>
 
@@ -425,7 +802,7 @@
 								type="text"
 								bind:value={chatInput}
 								onkeydown={(e) => e.key === 'Enter' && sendMessage()}
-								placeholder="Diskutiere oder gib Instruktionen (z.B. 'in Situation XY rollen')..."
+								placeholder="Diskutiere oder weise Logik an (z.B. 'in Situation XY rollen')..."
 								class="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white placeholder-slate-500 focus:border-sky-500 focus:outline-none"
 							/>
 							<button
@@ -438,184 +815,729 @@
 						</div>
 					</div>
 
-					<!-- Draggable Resizer Handle -->
+					<!-- Resizer Handle -->
 					<div
 						onpointerdown={startResizing}
 						role="separator"
 						aria-orientation="vertical"
-						tabindex="0"
 						title="Breite anpassen durch Ziehen"
 						class="group relative flex h-full w-3 flex-shrink-0 cursor-col-resize items-center justify-center transition hover:bg-sky-500/10 {isDragging ? 'bg-sky-500/20' : ''}"
 					>
 						<div class="h-8 w-1 rounded-full bg-slate-700 transition group-hover:bg-sky-400 {isDragging ? 'bg-sky-400' : ''}"></div>
 					</div>
 				{:else}
-					<!-- Collapsed Expand Button -->
+					<!-- Expand Agent Sidebar Button -->
 					<div class="mr-3 flex flex-shrink-0 flex-col justify-start">
 						<button
 							onclick={() => (isChatOpen = true)}
-							title="Agent Chat einblenden"
-							class="flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-300 shadow hover:bg-slate-800 hover:text-white transition"
+							title="Agent Co-Pilot einblenden"
+							class="flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-900 px-3 py-2.5 text-xs font-semibold text-slate-300 shadow-lg hover:bg-slate-800 hover:text-white transition"
 						>
 							<Bot class="h-4 w-4 text-sky-400" />
-							<span>Agent Chat</span>
+							<span>Agent Co-Pilot</span>
 							<ChevronRight class="h-4 w-4 text-slate-400" />
 						</button>
 					</div>
 				{/if}
 
-				<!-- Right Column: Strategy Inspector & Analytics -->
-				<div class="flex-1 flex h-full min-w-0 min-h-0 flex-col space-y-4 overflow-y-auto pr-1">
-					<!-- Strategy Parameter Controls Card -->
-					<div class="rounded-xl border border-slate-800 bg-slate-900/70 p-4 shadow-xl">
-						<div class="mb-3 flex items-center justify-between border-b border-slate-800 pb-2">
+				<!-- Right Column: Manual Strategy Studio & Analytics Workbench -->
+				<div class="flex-1 flex h-full min-w-0 min-h-0 flex-col space-y-3.5 overflow-y-auto pr-1">
+					<!-- Top Action Bar & Strategy Presets -->
+					<div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-900/90 p-3 shadow-lg">
+						<div class="flex items-center gap-3">
 							<div class="flex items-center gap-2">
-								<Sliders class="h-4 w-4 text-sky-400" />
-								<h2 class="text-xs font-semibold uppercase tracking-wider text-slate-300">
-									Strategie-Parameter
-								</h2>
+								<span class="text-xs font-semibold text-slate-400">Strategie-Preset:</span>
+								<select
+									bind:value={selectedPreset}
+									onchange={() => applyPreset(selectedPreset)}
+									class="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs font-medium text-white focus:border-sky-500 focus:outline-none"
+								>
+									<option value="BULL_PUT_SPREAD">Bull Put Spread (Credit)</option>
+									<option value="BEAR_CALL_SPREAD">Bear Call Spread (Credit)</option>
+									<option value="IRON_CONDOR">Iron Condor (4 Legs)</option>
+									<option value="STRANGLE">Short Strangle (Naked Put & Call)</option>
+									<option value="NAKED_PUT">Naked Short Put</option>
+									<option value="CUSTOM">Benutzerdefiniert (Custom)</option>
+								</select>
 							</div>
+
+							{#if hasAgentModifications}
+								<div class="flex items-center gap-1.5 rounded-full bg-sky-500/10 border border-sky-500/20 px-2.5 py-0.5 text-[11px] text-sky-400">
+									<Sparkles class="h-3 w-3" />
+									<span>Vom Agenten synchronisiert</span>
+									<button
+										onclick={clearAgentModifications}
+										title="Markierung zurücksetzen"
+										class="ml-1 text-slate-400 hover:text-white"
+									>
+										<X class="h-3 w-3" />
+									</button>
+								</div>
+							{/if}
+						</div>
+
+						<div class="flex items-center gap-2">
 							<button
 								onclick={runActiveBacktest}
 								disabled={isRunningBacktest}
-								class="flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50 transition shadow"
+								class="flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-bold text-white shadow-md hover:bg-emerald-500 active:scale-95 disabled:opacity-50 transition"
 							>
 								{#if isRunningBacktest}
-									<RefreshCw class="h-3.5 w-3.5 animate-spin" />
-									Berechne...
+									<RefreshCw class="h-4 w-4 animate-spin" />
+									<span>Berechne Backtest...</span>
 								{:else}
-									<Play class="h-3.5 w-3.5" />
-									Backtest Ausführen
+									<Play class="h-4 w-4 fill-white" />
+									<span>Backtest Starten</span>
 								{/if}
 							</button>
 						</div>
+					</div>
 
-						<div class="grid grid-cols-4 gap-3 text-xs">
-							<div>
-								<label class="block text-[10px] font-medium text-slate-400">Startkapital ($)</label>
-								<input
-									type="number"
-									bind:value={initialCapital}
-									class="mt-1 w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-200"
-								/>
+					<!-- Agent Notification Banner if updated -->
+					{#if hasAgentModifications}
+						<div class="flex items-center justify-between rounded-lg border border-sky-500/30 bg-sky-950/30 px-3.5 py-2 text-xs text-sky-300">
+							<div class="flex items-center gap-2">
+								<Sparkles class="h-4 w-4 text-sky-400" />
+								<span>
+									<strong>Parameter aktualisiert:</strong> Der Agent hat Werte angepasst ({Object.keys(agentModifiedFields).join(', ')}). Du kannst sie jederzeit manuell ändern.
+								</span>
 							</div>
-							<div>
-								<label class="block text-[10px] font-medium text-slate-400">Target DTE</label>
-								<input
-									type="number"
-									bind:value={targetDte}
-									class="mt-1 w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-200"
-								/>
+							<button
+								onclick={clearAgentModifications}
+								class="rounded bg-sky-600/30 px-2 py-0.5 text-[11px] hover:bg-sky-600 hover:text-white transition"
+							>
+								Verstanden
+							</button>
+						</div>
+					{/if}
+
+					<!-- Section 1: Multi-Leg Options Builder -->
+					<div class="rounded-xl border border-slate-800 bg-slate-900/80 p-4 shadow-xl">
+						<div class="mb-3 flex items-center justify-between border-b border-slate-800 pb-2">
+							<div class="flex items-center gap-2">
+								<Layers class="h-4 w-4 text-sky-400" />
+								<h3 class="text-xs font-bold uppercase tracking-wider text-slate-200">
+									Option Legs & Strike Selection ({legs.length} Legs)
+								</h3>
 							</div>
-							<div>
-								<label class="block text-[10px] font-medium text-slate-400">Short Put Delta</label>
-								<input
-									type="number"
-									step="0.05"
-									bind:value={targetDelta}
-									class="mt-1 w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-200"
-								/>
+							<button
+								onclick={addLeg}
+								disabled={legs.length >= 4}
+								class="flex items-center gap-1 rounded bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-300 hover:bg-slate-700 hover:text-white transition disabled:opacity-40"
+							>
+								<Plus class="h-3.5 w-3.5" />
+								Leg Hinzufügen
+							</button>
+						</div>
+
+						<div class="space-y-2.5">
+							{#each legs as leg, idx}
+								<div class="flex flex-wrap items-center gap-3 rounded-lg border border-slate-800 bg-slate-950/70 p-2.5 text-xs">
+									<span class="rounded bg-slate-800 px-2 py-1 font-mono text-[10px] font-bold text-slate-400">
+										#{idx + 1}
+									</span>
+
+									<!-- Action BUY/SELL -->
+									<div class="flex items-center rounded-md border border-slate-700 bg-slate-900 p-0.5">
+										<button
+											type="button"
+											onclick={() => {
+												leg.action = 'SELL';
+												selectedPreset = 'CUSTOM';
+											}}
+											class="rounded px-2.5 py-1 text-[11px] font-bold transition {leg.action === 'SELL'
+												? 'bg-amber-600 text-white'
+												: 'text-slate-400 hover:text-white'}"
+										>
+											SELL
+										</button>
+										<button
+											type="button"
+											onclick={() => {
+												leg.action = 'BUY';
+												selectedPreset = 'CUSTOM';
+											}}
+											class="rounded px-2.5 py-1 text-[11px] font-bold transition {leg.action === 'BUY'
+												? 'bg-emerald-600 text-white'
+												: 'text-slate-400 hover:text-white'}"
+										>
+											BUY
+										</button>
+									</div>
+
+									<!-- Option Type PUT/CALL -->
+									<div class="flex items-center rounded-md border border-slate-700 bg-slate-900 p-0.5">
+										<button
+											type="button"
+											onclick={() => {
+												leg.option_type = 'P';
+												selectedPreset = 'CUSTOM';
+											}}
+											class="rounded px-2.5 py-1 text-[11px] font-bold transition {leg.option_type === 'P'
+												? 'bg-sky-600 text-white'
+												: 'text-slate-400 hover:text-white'}"
+										>
+											PUT (P)
+										</button>
+										<button
+											type="button"
+											onclick={() => {
+												leg.option_type = 'C';
+												selectedPreset = 'CUSTOM';
+											}}
+											class="rounded px-2.5 py-1 text-[11px] font-bold transition {leg.option_type === 'C'
+												? 'bg-indigo-600 text-white'
+												: 'text-slate-400 hover:text-white'}"
+										>
+											CALL (C)
+										</button>
+									</div>
+
+									<!-- Target Delta -->
+									<div class="flex items-center gap-1.5">
+										<label class="text-[10px] font-medium text-slate-400">Target Delta:</label>
+										<input
+											type="number"
+											min="0.01"
+											max="0.95"
+											step="0.01"
+											bind:value={leg.target_delta}
+											class="w-20 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-center font-mono text-xs text-white focus:border-sky-500 focus:outline-none"
+										/>
+									</div>
+
+									<!-- Target DTE -->
+									<div class="flex items-center gap-1.5">
+										<label class="text-[10px] font-medium text-slate-400">Target DTE:</label>
+										<input
+											type="number"
+											min="0"
+											max="120"
+											bind:value={leg.target_dte}
+											class="w-16 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-center font-mono text-xs text-white focus:border-sky-500 focus:outline-none"
+										/>
+									</div>
+
+									<!-- Contracts -->
+									<div class="flex items-center gap-1.5">
+										<label class="text-[10px] font-medium text-slate-400">Ratio:</label>
+										<input
+											type="number"
+											min="1"
+											max="10"
+											bind:value={leg.contracts}
+											class="w-14 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-center font-mono text-xs text-white focus:border-sky-500 focus:outline-none"
+										/>
+									</div>
+
+									<!-- Delete Button -->
+									{#if legs.length > 1}
+										<button
+											onclick={() => removeLeg(idx)}
+											title="Leg entfernen"
+											class="ml-auto rounded p-1 text-slate-400 hover:bg-rose-500/20 hover:text-rose-400 transition"
+										>
+											<Trash2 class="h-4 w-4" />
+										</button>
+									{/if}
+								</div>
+							{/each}
+						</div>
+					</div>
+
+					<!-- Section 2: Horizon, Capital & Risk Management -->
+					<div class="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+						<!-- Time Horizon & Portfolio Capital -->
+						<div class="rounded-xl border border-slate-800 bg-slate-900/80 p-4 shadow-xl">
+							<h3 class="mb-3 text-xs font-bold uppercase tracking-wider text-slate-200 flex items-center gap-1.5">
+								<Calendar class="h-4 w-4 text-sky-400" />
+								Zeitraum & Startkapital
+							</h3>
+
+							<div class="grid grid-cols-2 gap-3 text-xs">
+								<div>
+									<label class="block text-[10px] font-medium text-slate-400">Startdatum</label>
+									<input
+										type="date"
+										bind:value={startDate}
+										class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 focus:border-sky-500 focus:outline-none"
+									/>
+								</div>
+								<div>
+									<label class="block text-[10px] font-medium text-slate-400">Enddatum</label>
+									<input
+										type="date"
+										bind:value={endDate}
+										class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 focus:border-sky-500 focus:outline-none"
+									/>
+								</div>
 							</div>
-							<div>
-								<label class="block text-[10px] font-medium text-slate-400">Risk % Budget</label>
-								<input
-									type="number"
-									step="0.005"
-									bind:value={riskPct}
-									class="mt-1 w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-200"
-								/>
+
+							<!-- Quick Date Preset Buttons -->
+							<div class="mt-2.5 flex flex-wrap gap-1">
+								<button
+									onclick={() => {
+										startDate = '2023-01-01';
+										endDate = '2023-12-31';
+									}}
+									class="rounded bg-slate-800 px-2 py-0.5 text-[10px] text-slate-400 hover:text-white"
+								>
+									2023 (1J)
+								</button>
+								<button
+									onclick={() => {
+										startDate = '2022-01-01';
+										endDate = '2022-12-31';
+									}}
+									class="rounded bg-slate-800 px-2 py-0.5 text-[10px] text-slate-400 hover:text-white"
+								>
+									2022 Bear Market
+								</button>
+								<button
+									onclick={() => {
+										startDate = '2020-01-01';
+										endDate = '2023-12-31';
+									}}
+									class="rounded bg-slate-800 px-2 py-0.5 text-[10px] text-slate-400 hover:text-white"
+								>
+									2020-2023 (4J)
+								</button>
+							</div>
+
+							<div class="grid grid-cols-2 gap-3 mt-3 text-xs border-t border-slate-800/80 pt-3">
+								<div>
+									<label class="block text-[10px] font-medium text-slate-400">Startkapital ($)</label>
+									<input
+										type="number"
+										step="10000"
+										bind:value={initialCapital}
+										class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 focus:border-sky-500 focus:outline-none"
+									/>
+								</div>
+								<div>
+									<label class="block text-[10px] font-medium text-slate-400">Slippage ($/Leg)</label>
+									<input
+										type="number"
+										step="0.01"
+										bind:value={slippage}
+										class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 focus:border-sky-500 focus:outline-none"
+									/>
+								</div>
 							</div>
 						</div>
 
-						<!-- Custom Policy Code Display -->
-						{#if policyCode}
-							<div class="mt-3 rounded-lg border border-slate-800 bg-slate-950 p-2.5">
-								<div class="mb-1 flex items-center justify-between text-[10px] text-slate-400">
-									<span class="font-medium text-sky-400">Aktive Composable Policy:</span>
-									<button
-										onclick={() => (policyCode = '')}
-										class="text-rose-400 hover:underline text-[10px]"
+						<!-- Position Sizing & Entry/Exit Rules -->
+						<div class="rounded-xl border border-slate-800 bg-slate-900/80 p-4 shadow-xl">
+							<h3 class="mb-3 text-xs font-bold uppercase tracking-wider text-slate-200 flex items-center gap-1.5">
+								<DollarSign class="h-4 w-4 text-emerald-400" />
+								Sizing & Entry / Exit Filter
+							</h3>
+
+							<div class="grid grid-cols-2 gap-3 text-xs">
+								<div>
+									<label class="block text-[10px] font-medium text-slate-400">Sizing Modus</label>
+									<select
+										bind:value={sizingMode}
+										class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 focus:border-sky-500 focus:outline-none"
 									>
-										Entfernen
+										<option value="RISK_PCT">Risk % vom Portfolio</option>
+										<option value="STATIC">Feste Kontraktanzahl</option>
+									</select>
+								</div>
+								<div>
+									{#if sizingMode === 'RISK_PCT'}
+										<label class="block text-[10px] font-medium text-slate-400">Risiko % Budget</label>
+										<input
+											type="number"
+											step="0.005"
+											bind:value={riskPct}
+											class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 focus:border-sky-500 focus:outline-none"
+										/>
+									{:else}
+										<label class="block text-[10px] font-medium text-slate-400">Feste Kontrakte</label>
+										<input
+											type="number"
+											min="1"
+											bind:value={fixedContracts}
+											class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 focus:border-sky-500 focus:outline-none"
+										/>
+									{/if}
+								</div>
+							</div>
+
+							<!-- Weekdays Selection -->
+							<div class="mt-3">
+								<label class="block text-[10px] font-medium text-slate-400 mb-1">Einstiegstage (Weekdays):</label>
+								<div class="flex items-center gap-1.5">
+									{#each weekdayLabels as day}
+										<button
+											type="button"
+											onclick={() => toggleWeekday(day.id)}
+											class="h-7 w-9 rounded text-xs font-bold transition {weekdays.includes(day.id)
+												? 'bg-sky-600 text-white shadow-sm'
+												: 'bg-slate-950 text-slate-400 hover:text-white border border-slate-800'}"
+										>
+											{day.label}
+										</button>
+									{/each}
+								</div>
+							</div>
+
+							<!-- Exit Rules: Profit Target & Stop Loss -->
+							<div class="grid grid-cols-3 gap-2 mt-3 border-t border-slate-800/80 pt-3 text-xs">
+								<div>
+									<label class="block text-[10px] font-medium text-slate-400">Profit Target</label>
+									<input
+										type="number"
+										step="0.05"
+										bind:value={profitTargetPct}
+										class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-center font-mono text-xs text-white"
+									/>
+									<span class="text-[9px] text-slate-500 text-center block mt-0.5">{(profitTargetPct * 100).toFixed(0)}%</span>
+								</div>
+								<div>
+									<label class="block text-[10px] font-medium text-slate-400">Stop Loss</label>
+									<input
+										type="number"
+										step="0.25"
+										bind:value={stopLossPct}
+										class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-center font-mono text-xs text-white"
+									/>
+									<span class="text-[9px] text-slate-500 text-center block mt-0.5">{(stopLossPct * 100).toFixed(0)}%</span>
+								</div>
+								<div>
+									<label class="block text-[10px] font-medium text-slate-400">DTE Exit</label>
+									<input
+										type="number"
+										min="0"
+										max="10"
+										bind:value={dteLimit}
+										class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-center font-mono text-xs text-white"
+									/>
+									<span class="text-[9px] text-slate-500 text-center block mt-0.5">&le; {dteLimit} DTE</span>
+								</div>
+							</div>
+						</div>
+					</div>
+
+					<!-- Section 3: Composable Python Policy Drawer -->
+					<div class="rounded-xl border border-slate-800 bg-slate-900/80 p-4 shadow-xl">
+						<div class="flex items-center justify-between">
+							<div class="flex items-center gap-2">
+								<Terminal class="h-4 w-4 text-emerald-400" />
+								<div>
+									<h3 class="text-xs font-bold uppercase tracking-wider text-slate-200">
+										Erweiterte Python Composable Policy {policyCode ? '(Aktiv)' : '(Optional)'}
+									</h3>
+									<p class="text-[10px] text-slate-400">
+										Definiert agentische dynamische Rollen, VIX-Sizing oder Hedging-Regeln.
+									</p>
+								</div>
+							</div>
+							<div class="flex items-center gap-2">
+								<button
+									onclick={() => (showPolicyEditor = !showPolicyEditor)}
+									class="rounded bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-300 hover:bg-slate-700 hover:text-white transition"
+								>
+									{showPolicyEditor ? 'Editor schließen' : 'Editor öffnen'}
+								</button>
+							</div>
+						</div>
+
+						{#if showPolicyEditor}
+							<div class="mt-3 space-y-2.5 border-t border-slate-800 pt-3">
+								<div class="flex flex-wrap items-center justify-between gap-2">
+									<div class="flex items-center gap-1.5">
+										<span class="text-[10px] text-slate-400">Vorlagen:</span>
+										<button
+											onclick={() => loadPolicyTemplate('DELTA_ROLL')}
+											class="rounded bg-slate-800/80 px-2 py-0.5 text-[10px] text-sky-400 hover:bg-slate-700"
+										>
+											+ Delta Roll bei 0.30
+										</button>
+										<button
+											onclick={() => loadPolicyTemplate('VIX_SIZING')}
+											class="rounded bg-slate-800/80 px-2 py-0.5 text-[10px] text-sky-400 hover:bg-slate-700"
+										>
+											+ VIX Regime Sizing
+										</button>
+										<button
+											onclick={() => loadPolicyTemplate('DTE_DEFENSE')}
+											class="rounded bg-slate-800/80 px-2 py-0.5 text-[10px] text-sky-400 hover:bg-slate-700"
+										>
+											+ DTE Defense Exit
+										</button>
+										<button
+											onclick={() => loadPolicyTemplate('NONE')}
+											class="rounded bg-slate-800/80 px-2 py-0.5 text-[10px] text-rose-400 hover:bg-slate-700"
+										>
+											Entfernen
+										</button>
+									</div>
+
+									<button
+										onclick={validatePolicyCode}
+										disabled={isValidatingPolicy}
+										class="flex items-center gap-1.5 rounded bg-emerald-600/30 px-2.5 py-1 text-[11px] font-semibold text-emerald-400 hover:bg-emerald-600 hover:text-white transition"
+									>
+										{#if isValidatingPolicy}
+											<RefreshCw class="h-3 w-3 animate-spin" />
+										{:else}
+											<ShieldCheck class="h-3.5 w-3.5" />
+										{/if}
+										Syntax & Pre-Flight prüfen
 									</button>
 								</div>
-								<pre class="overflow-x-auto text-[11px] font-mono text-emerald-400 max-h-28">{policyCode}</pre>
+
+								<textarea
+									bind:value={policyCode}
+									rows="6"
+									placeholder="# Schreibe eine Composable Policy Klasse (AdjustmentPolicy, SizingPolicy oder FilterPolicy)&#10;class MyDefensePolicy:&#10;    def evaluate(self, trade, quote_date, chain, market_data):&#10;        return []"
+									class="w-full rounded-lg border border-slate-800 bg-slate-950 p-3 font-mono text-[11px] leading-relaxed text-emerald-400 placeholder-slate-600 focus:border-sky-500 focus:outline-none"
+								></textarea>
+
+								{#if policyValidationStatus}
+									<div
+										class="flex items-center gap-2 rounded-md p-2 text-xs {policyValidationStatus.valid
+											? 'bg-emerald-950/40 text-emerald-300 border border-emerald-500/30'
+											: 'bg-rose-950/40 text-rose-300 border border-rose-500/30'}"
+									>
+										{#if policyValidationStatus.valid}
+											<Check class="h-4 w-4 text-emerald-400" />
+										{:else}
+											<CircleAlert class="h-4 w-4 text-rose-400" />
+										{/if}
+										<span>{policyValidationStatus.message}</span>
+									</div>
+								{/if}
 							</div>
 						{/if}
 					</div>
 
-					<!-- Metrics Cards -->
+					<!-- Section 4: KPI Performance Cards -->
 					{#if backtestMetrics}
-						<div class="grid grid-cols-5 gap-3">
-							<div class="rounded-xl border border-slate-800 bg-slate-900/80 p-3 text-center">
-								<div class="text-[10px] uppercase font-medium text-slate-400">Sharpe Ratio</div>
-								<div class="mt-1 text-lg font-bold text-sky-400">
+						<div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2.5">
+							<div class="rounded-xl border border-slate-800 bg-slate-900/90 p-3 text-center shadow-lg">
+								<div class="text-[9px] uppercase font-bold text-slate-400">Sharpe Ratio</div>
+								<div class="mt-1 text-base font-bold text-sky-400">
 									{backtestMetrics.sharpe_ratio?.toFixed(2) || '0.00'}
 								</div>
 							</div>
-							<div class="rounded-xl border border-slate-800 bg-slate-900/80 p-3 text-center">
-								<div class="text-[10px] uppercase font-medium text-slate-400">CAGR</div>
-								<div class="mt-1 text-lg font-bold text-emerald-400">
-									{backtestMetrics.cagr?.toFixed(1) || '0.0'}%
+							<div class="rounded-xl border border-slate-800 bg-slate-900/90 p-3 text-center shadow-lg">
+								<div class="text-[9px] uppercase font-bold text-slate-400">CAGR</div>
+								<div class="mt-1 text-base font-bold text-emerald-400">
+									{(backtestMetrics.cagr ?? backtestMetrics.annualized_return_pct)?.toFixed(1) || '0.0'}%
 								</div>
 							</div>
-							<div class="rounded-xl border border-slate-800 bg-slate-900/80 p-3 text-center">
-								<div class="text-[10px] uppercase font-medium text-slate-400">Max Drawdown</div>
-								<div class="mt-1 text-lg font-bold text-rose-400">
+							<div class="rounded-xl border border-slate-800 bg-slate-900/90 p-3 text-center shadow-lg">
+								<div class="text-[9px] uppercase font-bold text-slate-400">Max Drawdown</div>
+								<div class="mt-1 text-base font-bold text-rose-400">
 									{backtestMetrics.max_drawdown_pct?.toFixed(1) || '0.0'}%
 								</div>
 							</div>
-							<div class="rounded-xl border border-slate-800 bg-slate-900/80 p-3 text-center">
-								<div class="text-[10px] uppercase font-medium text-slate-400">Win Rate</div>
-								<div class="mt-1 text-lg font-bold text-amber-400">
-									{((backtestMetrics.win_rate || 0) * 100).toFixed(0)}%
+							<div class="rounded-xl border border-slate-800 bg-slate-900/90 p-3 text-center shadow-lg">
+								<div class="text-[9px] uppercase font-bold text-slate-400">Win Rate</div>
+								<div class="mt-1 text-base font-bold text-amber-400">
+									{(backtestMetrics.win_rate_pct ?? (backtestMetrics.win_rate ? backtestMetrics.win_rate * 100 : 0))?.toFixed(0)}%
 								</div>
 							</div>
-							<div class="rounded-xl border border-slate-800 bg-slate-900/80 p-3 text-center">
-								<div class="text-[10px] uppercase font-medium text-slate-400">Trades</div>
-								<div class="mt-1 text-lg font-bold text-slate-200">
+							<div class="rounded-xl border border-slate-800 bg-slate-900/90 p-3 text-center shadow-lg">
+								<div class="text-[9px] uppercase font-bold text-slate-400">Profit Factor</div>
+								<div class="mt-1 text-base font-bold text-slate-200">
+									{backtestMetrics.profit_factor ? backtestMetrics.profit_factor.toFixed(2) : '-'}
+								</div>
+							</div>
+							<div class="rounded-xl border border-slate-800 bg-slate-900/90 p-3 text-center shadow-lg">
+								<div class="text-[9px] uppercase font-bold text-slate-400">Trades (W/L)</div>
+								<div class="mt-1 text-base font-bold text-slate-200">
 									{backtestMetrics.total_trades || 0}
+									<span class="text-[10px] text-slate-500 font-normal">
+										({backtestMetrics.wins || 0}/{backtestMetrics.losses || 0})
+									</span>
+								</div>
+							</div>
+							<div class="rounded-xl border border-slate-800 bg-slate-900/90 p-3 text-center shadow-lg">
+								<div class="text-[9px] uppercase font-bold text-slate-400">&Oslash; PnL / Trade</div>
+								<div class="mt-1 text-base font-bold {backtestMetrics.average_trade_pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}">
+									${backtestMetrics.average_trade_pnl?.toFixed(0) || '0'}
+								</div>
+							</div>
+							<div class="rounded-xl border border-slate-800 bg-slate-900/90 p-3 text-center shadow-lg">
+								<div class="text-[9px] uppercase font-bold text-slate-400">&Oslash; Haltezeit</div>
+								<div class="mt-1 text-base font-bold text-slate-300">
+									{backtestMetrics.average_hold_days?.toFixed(1) || '0'}d
 								</div>
 							</div>
 						</div>
 					{/if}
 
-					<!-- Trade Log Table -->
-					<div class="rounded-xl border border-slate-800 bg-slate-900/70 p-4 shadow-xl">
-						<h3 class="mb-2 text-xs font-semibold uppercase tracking-wider text-slate-300">
-							Trade Logs ({trades.length})
-						</h3>
-						<div class="max-h-56 overflow-y-auto">
+					<!-- Section 5: Interactive Equity Curve Chart -->
+					{#if equityCurve.length > 1}
+						<div class="rounded-xl border border-slate-800 bg-slate-900/80 p-4 shadow-xl">
+							<div class="mb-3 flex items-center justify-between border-b border-slate-800 pb-2">
+								<div class="flex items-center gap-2">
+									<TrendingUp class="h-4 w-4 text-emerald-400" />
+									<h3 class="text-xs font-bold uppercase tracking-wider text-slate-200">
+										Portfolio Equity Progression
+									</h3>
+								</div>
+								{#if hoveredIndex !== null && equityCurve[hoveredIndex]}
+									<div class="flex items-center gap-3 font-mono text-xs">
+										<span class="text-slate-400">{equityCurve[hoveredIndex].quote_date}:</span>
+										<span class="font-bold text-emerald-400">
+											${equityCurve[hoveredIndex].total_equity.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+										</span>
+									</div>
+								{:else}
+									<div class="text-[11px] text-slate-500">Bewege den Cursor über die Kurve für Details</div>
+								{/if}
+							</div>
+
+							<div class="relative w-full overflow-hidden">
+								<svg
+									viewBox="0 0 {svgWidth} {svgHeight}"
+									class="w-full h-44 overflow-visible"
+									onmouseleave={() => (hoveredIndex = null)}
+								>
+									<defs>
+										<linearGradient id="equityGrad" x1="0" y1="0" x2="0" y2="1">
+											<stop offset="0%" stop-color="#10b981" stop-opacity="0.25" />
+											<stop offset="100%" stop-color="#10b981" stop-opacity="0.0" />
+										</linearGradient>
+									</defs>
+
+									<!-- Initial Capital Dashed Baseline -->
+									{#if baselineY >= 0 && baselineY <= svgHeight}
+										<line
+											x1="0"
+											y1={baselineY}
+											x2={svgWidth}
+											y2={baselineY}
+											stroke="#475569"
+											stroke-dasharray="4 4"
+											stroke-width="1"
+										/>
+									{/if}
+
+									<!-- Area fill -->
+									<path d={areaString} fill="url(#equityGrad)" />
+
+									<!-- Line stroke -->
+									<path d={pathString} fill="none" stroke="#10b981" stroke-width="2" stroke-linecap="round" />
+
+									<!-- Hover interactive vertical line and point -->
+									{#if hoveredIndex !== null && chartPoints[hoveredIndex]}
+										<line
+											x1={chartPoints[hoveredIndex].x}
+											y1="0"
+											x2={chartPoints[hoveredIndex].x}
+											y2={svgHeight}
+											stroke="#38bdf8"
+											stroke-width="1"
+											stroke-dasharray="2 2"
+										/>
+										<circle
+											cx={chartPoints[hoveredIndex].x}
+											cy={chartPoints[hoveredIndex].y}
+											r="4"
+											fill="#38bdf8"
+											stroke="#0f172a"
+											stroke-width="2"
+										/>
+									{/if}
+
+									<!-- Hover trigger bars across the SVG -->
+									{#each chartPoints as p, i}
+										<rect
+											x={Math.max(0, p.x - svgWidth / chartPoints.length / 2)}
+											y="0"
+											width={svgWidth / chartPoints.length}
+											height={svgHeight}
+											fill="transparent"
+											onmouseenter={() => (hoveredIndex = i)}
+										/>
+									{/each}
+								</svg>
+							</div>
+						</div>
+					{/if}
+
+					<!-- Section 6: Trade Log Table -->
+					<div class="rounded-xl border border-slate-800 bg-slate-900/80 p-4 shadow-xl">
+						<div class="mb-3 flex items-center justify-between border-b border-slate-800 pb-2">
+							<div class="flex items-center gap-2">
+								<h3 class="text-xs font-bold uppercase tracking-wider text-slate-200">
+									Trade Logs ({filteredTrades.length} / {trades.length})
+								</h3>
+							</div>
+
+							<!-- Filter Chips -->
+							<div class="flex items-center gap-1">
+								<button
+									onclick={() => (tradesFilter = 'ALL')}
+									class="rounded px-2.5 py-1 text-[10px] font-semibold transition {tradesFilter ===
+									'ALL'
+										? 'bg-slate-700 text-white'
+										: 'text-slate-400 hover:text-white'}"
+								>
+									Alle
+								</button>
+								<button
+									onclick={() => (tradesFilter = 'WINS')}
+									class="rounded px-2.5 py-1 text-[10px] font-semibold transition {tradesFilter ===
+									'WINS'
+										? 'bg-emerald-600/30 text-emerald-400'
+										: 'text-slate-400 hover:text-white'}"
+								>
+									Gewinner
+								</button>
+								<button
+									onclick={() => (tradesFilter = 'LOSSES')}
+									class="rounded px-2.5 py-1 text-[10px] font-semibold transition {tradesFilter ===
+									'LOSSES'
+										? 'bg-rose-600/30 text-rose-400'
+										: 'text-slate-400 hover:text-white'}"
+								>
+									Verlierer
+								</button>
+							</div>
+						</div>
+
+						<div class="max-h-60 overflow-y-auto">
 							<table class="w-full text-left text-xs">
 								<thead class="sticky top-0 bg-slate-900 text-[10px] uppercase text-slate-400 border-b border-slate-800">
 									<tr>
-										<th class="p-1.5">Trade ID</th>
-										<th class="p-1.5">Entry</th>
-										<th class="p-1.5">Exit</th>
-										<th class="p-1.5">PnL ($)</th>
-										<th class="p-1.5">Return</th>
-										<th class="p-1.5">Grund</th>
+										<th class="p-2">Trade ID</th>
+										<th class="p-2">Einstieg</th>
+										<th class="p-2">Ausstieg</th>
+										<th class="p-2">PnL ($)</th>
+										<th class="p-2">Return (%)</th>
+										<th class="p-2">Ausstiegsgrund</th>
 									</tr>
 								</thead>
 								<tbody class="divide-y divide-slate-800/60 font-mono text-[11px]">
-									{#each trades as t}
+									{#each filteredTrades as t}
 										<tr class="hover:bg-slate-800/40">
-											<td class="p-1.5 text-slate-300">{t.id}</td>
-											<td class="p-1.5 text-slate-400">{t.entry_date}</td>
-											<td class="p-1.5 text-slate-400">{t.exit_date}</td>
-											<td class="p-1.5 font-bold {t.pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}">
+											<td class="p-2 text-slate-300 font-sans">{t.id}</td>
+											<td class="p-2 text-slate-400">{t.entry_date}</td>
+											<td class="p-2 text-slate-400">{t.exit_date}</td>
+											<td class="p-2 font-bold {t.pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}">
 												${t.pnl?.toFixed(2)}
 											</td>
-											<td class="p-1.5 {t.return_pct >= 0 ? 'text-emerald-400' : 'text-rose-400'}">
+											<td class="p-2 {t.return_pct >= 0 ? 'text-emerald-400' : 'text-rose-400'}">
 												{t.return_pct?.toFixed(1)}%
 											</td>
-											<td class="p-1.5 text-slate-400">{t.exit_reason}</td>
+											<td class="p-2 text-slate-400 font-sans">{t.exit_reason}</td>
 										</tr>
 									{/each}
-									{#if trades.length === 0}
+									{#if filteredTrades.length === 0}
 										<tr>
-											<td colspan="6" class="p-4 text-center text-slate-500 italic">
-												Noch keine Trades simuliert. Klicke auf 'Backtest Ausführen'.
+											<td colspan="6" class="p-5 text-center text-slate-500 italic">
+												{#if trades.length === 0}
+													Noch keine Trades simuliert. Klicke auf 'Backtest Starten'.
+												{:else}
+													Keine Trades entsprechen dem Filter.
+												{/if}
 											</td>
 										</tr>
 									{/if}
@@ -634,7 +1556,7 @@
 						<div>
 							<h2 class="text-sm font-bold text-white">Autonomes Forschungs-Labor</h2>
 							<p class="text-xs text-slate-400">
-								Der Agent formuliert Hypothesen, mutiert Parameter/Regeln, läuft durch den Stresstest-Gauntlet und reflektiert.
+								Der Agent formuliert ökonomische Hypothesen, mutiert Parameter/Regeln, läuft durch den Stresstest-Gauntlet und reflektiert.
 							</p>
 						</div>
 					</div>
@@ -703,9 +1625,17 @@
 										</span>
 										<h4 class="text-xs font-semibold text-white">{r.hypothesis}</h4>
 									</div>
-									<span class="rounded px-2 py-0.5 text-[10px] font-bold {r.verdict === 'PROMISING' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-slate-800 text-slate-400'}">
-										{r.verdict}
-									</span>
+									<div class="flex items-center gap-2">
+										<span class="rounded px-2 py-0.5 text-[10px] font-bold {r.verdict === 'PROMISING' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-slate-800 text-slate-400'}">
+											{r.verdict}
+										</span>
+										<button
+											onclick={() => loadExperimentIntoStudio({ hypothesis_text: r.hypothesis, config: r.config, policy_code: r.policy_code })}
+											class="rounded bg-sky-600/30 px-2 py-0.5 text-[10px] text-sky-400 hover:bg-sky-600 hover:text-white transition"
+										>
+											Im Studio öffnen
+										</button>
+									</div>
 								</div>
 								<p class="text-[11px] text-slate-400 italic mb-3">"{r.rationale}"</p>
 								<div class="grid grid-cols-4 gap-2 text-center text-xs border-t border-slate-800/80 pt-2 font-mono">
@@ -737,7 +1667,7 @@
 				</div>
 			</div>
 		{:else if activeTab === 'experiments'}
-			<!-- Tab 3: Leaderboard & Top Picks -->
+			<!-- Tab 3: Leaderboard & SQLite Store -->
 			<div class="h-full flex flex-col space-y-4 max-w-5xl mx-auto">
 				<div class="flex items-center justify-between border-b border-slate-800 pb-3">
 					<div>
@@ -763,33 +1693,30 @@
 					<table class="w-full text-left text-xs">
 						<thead class="sticky top-0 bg-slate-900 text-[10px] uppercase text-slate-400 border-b border-slate-800">
 							<tr>
-								<th class="p-2">Hypothese</th>
-								<th class="p-2">Generation</th>
-								<th class="p-2">Sharpe</th>
-								<th class="p-2">CAGR</th>
-								<th class="p-2">Max DD</th>
-								<th class="p-2">Win Rate</th>
-								<th class="p-2 text-right">Aktion</th>
+								<th class="p-2.5">Hypothese</th>
+								<th class="p-2.5">Generation</th>
+								<th class="p-2.5">Sharpe</th>
+								<th class="p-2.5">CAGR</th>
+								<th class="p-2.5">Max DD</th>
+								<th class="p-2.5">Win Rate</th>
+								<th class="p-2.5 text-right">Aktion</th>
 							</tr>
 						</thead>
 						<tbody class="divide-y divide-slate-800 font-mono text-[11px]">
 							{#each topExperiments as exp}
 								<tr class="hover:bg-slate-800/40">
-									<td class="p-2 font-sans font-medium text-slate-200">{exp.hypothesis_text}</td>
-									<td class="p-2 text-slate-400">Gen {exp.generation}</td>
-									<td class="p-2 font-bold text-sky-400">{exp.sharpe_ratio?.toFixed(2)}</td>
-									<td class="p-2 text-emerald-400">{exp.cagr?.toFixed(1)}%</td>
-									<td class="p-2 text-rose-400">{exp.max_drawdown_pct?.toFixed(1)}%</td>
-									<td class="p-2 text-amber-400">{((exp.win_rate || 0) * 100).toFixed(0)}%</td>
-									<td class="p-2 text-right">
+									<td class="p-2.5 font-sans font-medium text-slate-200">{exp.hypothesis_text}</td>
+									<td class="p-2.5 text-slate-400">Gen {exp.generation}</td>
+									<td class="p-2.5 font-bold text-sky-400">{exp.sharpe_ratio?.toFixed(2)}</td>
+									<td class="p-2.5 text-emerald-400">{exp.cagr?.toFixed(1)}%</td>
+									<td class="p-2.5 text-rose-400">{exp.max_drawdown_pct?.toFixed(1)}%</td>
+									<td class="p-2.5 text-amber-400">{((exp.win_rate || 0) * 100).toFixed(0)}%</td>
+									<td class="p-2.5 text-right">
 										<button
-											onclick={() => {
-												if (exp.policy_code) policyCode = exp.policy_code;
-												activeTab = 'copilot';
-											}}
-											class="rounded bg-sky-600/30 px-2.5 py-1 text-[10px] text-sky-400 hover:bg-sky-600 hover:text-white transition font-sans"
+											onclick={() => loadExperimentIntoStudio(exp)}
+											class="rounded bg-sky-600/30 px-3 py-1 text-[11px] font-semibold text-sky-400 hover:bg-sky-600 hover:text-white transition font-sans"
 										>
-											Laden
+											Im Studio öffnen
 										</button>
 									</td>
 								</tr>

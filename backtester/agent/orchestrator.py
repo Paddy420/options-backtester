@@ -84,7 +84,15 @@ class AgentDeltaDefensePolicy:
 """
             })
         else:
-            return "Strategy analysis complete. I recommend testing a delta roll at 0.30 delta to reduce tail drawdowns in high volatility regimes."
+            return """Strategy analysis complete. I recommend testing a delta roll at 0.30 delta to reduce tail drawdowns in high volatility regimes.
+
+```json:parameters
+{
+  "target_dte": 35,
+  "target_delta": 0.20
+}
+```
+"""
 
     def discuss_strategy(
         self,
@@ -94,6 +102,7 @@ class AgentDeltaDefensePolicy:
     ) -> Dict[str, Any]:
         """
         Conversational entry point for discussing strategies and translating user ideas into logic.
+        Returns markdown reply, optional validated policy code, and structured parameter updates.
         """
         history_str = ""
         if chat_history:
@@ -114,8 +123,14 @@ User Instruction / Question:
 
 Task:
 1. Provide a sharp, quantitative answer addressing the user's trading logic.
-2. If the user suggests rules (e.g. 'roll when delta touches 0.30', 'exit on VIX > 30'), specify the concrete configuration overrides and/or Python Composable Policy.
-Return your response in clear markdown format. If you synthesize a policy, include it in a ```python ``` code block.
+2. If you suggest changing or setting specific strategy parameters (e.g. target_dte, target_delta, initial_capital, risk_pct, sizing_mode, profit_target_pct, stop_loss_pct, dte_limit, weekdays, legs), output a JSON block with tag ```json:parameters
+{{
+  "field_name": new_value
+}}
+```
+Only include fields that are newly set or altered.
+3. If you synthesize or suggest a Composable Policy (AdjustmentPolicy, SizingPolicy, or FilterPolicy), include it in a ```python ``` code block.
+Return your response in clear markdown format.
 """
         response_text = self._call_gemini(prompt)
 
@@ -132,9 +147,30 @@ Return your response in clear markdown format. If you synthesize a policy, inclu
                 else:
                     logger.warning(f"Extracted policy code failed pre-flight: {msg}")
 
+        # Extract structured parameter updates if present
+        suggested_config = None
+        for tag in ["```json:parameters", "```json"]:
+            if tag in response_text:
+                try:
+                    seg = response_text.split(tag)[1].split("```")[0].strip()
+                    parsed = json.loads(seg)
+                    if isinstance(parsed, dict) and any(k in parsed for k in [
+                        "target_dte", "target_delta", "initial_capital", "risk_pct", 
+                        "profit_target_pct", "stop_loss_pct", "dte_limit", "weekdays", 
+                        "legs", "sizing_mode", "start_date", "end_date", "slippage"
+                    ]):
+                        suggested_config = parsed
+                        break
+                except Exception:
+                    pass
+
+        changed_fields = list(suggested_config.keys()) if suggested_config else []
+
         return {
             "reply": response_text,
-            "policy_code": policy_code
+            "policy_code": policy_code,
+            "suggested_config": suggested_config,
+            "changed_fields": changed_fields
         }
 
     def generate_hypothesis(
