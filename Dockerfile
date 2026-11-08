@@ -32,6 +32,8 @@ COPY backtester/ ./backtester/
 COPY server/ ./server/
 COPY saved_strategies.json ./
 
+RUN mkdir -p /app/data /app/historical_data
+
 # Copy built frontend assets from stage 1
 COPY --from=frontend-builder /app/frontend/build ./frontend/build
 

@@ -92,6 +92,15 @@ class TestExperimentStoreAndStress(unittest.TestCase):
         self.assertEqual(lineage[0]["id"], h0)
         self.assertEqual(lineage[1]["id"], h1)
 
+    def test_directory_db_path_fallback(self):
+        # Emulate Docker mounting a non-existent file as a directory
+        fake_dir_path = os.path.join(self.temp_dir, "docker_created_as_dir.db")
+        os.makedirs(fake_dir_path, exist_ok=True)
+        store_in_dir = ExperimentStore(fake_dir_path)
+        s_id = store_in_dir.create_session("Test in dir mount")
+        self.assertTrue(s_id.startswith("sess_"))
+        self.assertTrue(os.path.exists(os.path.join(fake_dir_path, "experiments.sqlite")))
+
     def test_shock_tester_structure(self):
         tester = ShockStressTester()
         self.assertEqual(len(tester.shock_periods), 3)

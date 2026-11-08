@@ -1,3 +1,4 @@
+import os
 import sqlite3
 import json
 from datetime import datetime, date
@@ -9,11 +10,30 @@ class ExperimentStore:
     hypotheses, strategy mutations, backtest KPIs, and stress test benchmarks.
     """
 
-    def __init__(self, db_path: str = "experiments.db"):
-        self.db_path = db_path
+    def __init__(self, db_path: Optional[str] = None):
+        target_path = db_path or os.environ.get("DB_PATH", "data/experiments.db")
+
+        # If Docker mounted a non-existent file as a directory (e.g. /app/experiments.db)
+        if os.path.isdir(target_path):
+            self.db_path = os.path.join(target_path, "experiments.sqlite")
+        else:
+            self.db_path = target_path
+
+        # Ensure parent directory exists
+        parent_dir = os.path.dirname(os.path.abspath(self.db_path))
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
+
         self._init_db()
 
     def _get_connection(self) -> sqlite3.Connection:
+        if os.path.isdir(self.db_path):
+            self.db_path = os.path.join(self.db_path, "experiments.sqlite")
+
+        parent_dir = os.path.dirname(os.path.abspath(self.db_path))
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
+
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
         return conn
