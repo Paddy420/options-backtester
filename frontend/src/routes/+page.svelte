@@ -13,11 +13,39 @@
 		RefreshCw,
 		Sliders,
 		TrendingUp,
-		Layers
+		Layers,
+		ChevronLeft,
+		ChevronRight
 	} from 'lucide-svelte';
 
 	// State
 	let activeTab = $state<'copilot' | 'lab' | 'experiments'>('copilot');
+
+	// Resizable & Collapsible Agent Panel State
+	let isChatOpen = $state(true);
+	let chatWidth = $state(440); // default width in pixels
+	let isDragging = $state(false);
+
+	function startResizing(e: PointerEvent | MouseEvent) {
+		isDragging = true;
+		const startX = e.clientX;
+		const startWidth = chatWidth;
+
+		function onPointerMove(moveEvent: PointerEvent | MouseEvent) {
+			const delta = moveEvent.clientX - startX;
+			const newWidth = Math.max(280, Math.min(window.innerWidth * 0.7, startWidth + delta));
+			chatWidth = newWidth;
+		}
+
+		function onPointerUp() {
+			isDragging = false;
+			window.removeEventListener('pointermove', onPointerMove);
+			window.removeEventListener('pointerup', onPointerUp);
+		}
+
+		window.addEventListener('pointermove', onPointerMove);
+		window.addEventListener('pointerup', onPointerUp);
+	}
 
 	// Active Strategy Parameters
 	let initialCapital = $state(100000);
@@ -310,88 +338,127 @@
 	<!-- Main Workspace Area -->
 	<main class="flex-1 overflow-hidden p-4">
 		{#if activeTab === 'copilot'}
-			<div class="grid h-full grid-cols-12 gap-4">
-				<!-- Left Column: Strategy Co-Pilot Chat -->
-				<div class="col-span-5 flex h-full flex-col rounded-xl border border-slate-800 bg-slate-900/70 p-4 shadow-xl">
-					<div class="mb-3 flex items-center justify-between border-b border-slate-800 pb-3">
-						<div class="flex items-center gap-2">
-							<Bot class="h-4 w-4 text-sky-400" />
-							<h2 class="text-xs font-semibold uppercase tracking-wider text-slate-300">
-								Strategie Co-Pilot
-							</h2>
-						</div>
-						<span class="text-[11px] text-slate-500">Gemini 3.8 Flash</span>
-					</div>
-
-					<!-- Chat Messages Scroll Area -->
-					<div class="flex-1 space-y-3 overflow-y-auto pr-1 text-xs">
-						{#each chatMessages as msg}
-							<div class="flex flex-col {msg.role === 'user' ? 'items-end' : 'items-start'}">
-								<div
-									class="max-w-[88%] rounded-xl px-3.5 py-2.5 leading-relaxed shadow-sm {msg.role ===
-									'user'
-										? 'bg-sky-600 text-white'
-										: 'bg-slate-800/80 text-slate-200 border border-slate-700/50'}"
+			<div class="flex h-full w-full gap-0 overflow-hidden relative">
+				{#if isChatOpen}
+					<!-- Left Column: Strategy Co-Pilot Chat -->
+					<div
+						style="width: {chatWidth}px; min-width: 280px; max-width: 70vw;"
+						class="flex h-full flex-shrink-0 flex-col rounded-xl border border-slate-800 bg-slate-900/70 p-4 shadow-xl transition-[width] {isDragging ? 'transition-none select-none' : 'duration-150'}"
+					>
+						<div class="mb-3 flex items-center justify-between border-b border-slate-800 pb-3">
+							<div class="flex items-center gap-2">
+								<Bot class="h-4 w-4 text-sky-400" />
+								<h2 class="text-xs font-semibold uppercase tracking-wider text-slate-300">
+									Strategie Co-Pilot
+								</h2>
+							</div>
+							<div class="flex items-center gap-2">
+								<span class="text-[11px] text-slate-500">Gemini 3.8 Flash</span>
+								<button
+									onclick={() => (isChatOpen = false)}
+									title="Agent Chat einklappen"
+									class="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white transition"
 								>
-									<p class="whitespace-pre-wrap">{msg.text}</p>
-									{#if msg.code}
-										<div class="mt-2 rounded-lg bg-slate-950 p-2.5 font-mono text-[11px] text-emerald-400 border border-slate-800">
-											<div class="mb-1 flex items-center justify-between text-[10px] text-slate-500 border-b border-slate-800 pb-1">
-												<span>Synthesized Policy</span>
-												<ShieldCheck class="h-3 w-3 text-emerald-400" />
+									<ChevronLeft class="h-4 w-4" />
+								</button>
+							</div>
+						</div>
+
+						<!-- Chat Messages Scroll Area -->
+						<div class="flex-1 space-y-3 overflow-y-auto pr-1 text-xs">
+							{#each chatMessages as msg}
+								<div class="flex flex-col {msg.role === 'user' ? 'items-end' : 'items-start'}">
+									<div
+										class="max-w-[88%] rounded-xl px-3.5 py-2.5 leading-relaxed shadow-sm {msg.role ===
+										'user'
+											? 'bg-sky-600 text-white'
+											: 'bg-slate-800/80 text-slate-200 border border-slate-700/50'}"
+									>
+										<p class="whitespace-pre-wrap">{msg.text}</p>
+										{#if msg.code}
+											<div class="mt-2 rounded-lg bg-slate-950 p-2.5 font-mono text-[11px] text-emerald-400 border border-slate-800">
+												<div class="mb-1 flex items-center justify-between text-[10px] text-slate-500 border-b border-slate-800 pb-1">
+													<span>Synthesized Policy</span>
+													<ShieldCheck class="h-3 w-3 text-emerald-400" />
+												</div>
+												<pre class="overflow-x-auto">{msg.code}</pre>
 											</div>
-											<pre class="overflow-x-auto">{msg.code}</pre>
-										</div>
-									{/if}
+										{/if}
+									</div>
 								</div>
-							</div>
-						{/each}
-						{#if isChatLoading}
-							<div class="flex items-center gap-2 text-slate-400 text-xs italic">
-								<RefreshCw class="h-3.5 w-3.5 animate-spin text-sky-400" />
-								Agent analysiert und formuliert Logik...
-							</div>
-						{/if}
+							{/each}
+							{#if isChatLoading}
+								<div class="flex items-center gap-2 text-slate-400 text-xs italic">
+									<RefreshCw class="h-3.5 w-3.5 animate-spin text-sky-400" />
+									Agent analysiert und formuliert Logik...
+								</div>
+							{/if}
+						</div>
+
+						<!-- Quick Prompt Buttons -->
+						<div class="my-2 flex flex-wrap gap-1.5">
+							<button
+								onclick={() =>
+									(chatInput = 'Rolle den Short Put bei 0.30 Delta auf 30 DTE, wenn mindestens 0.20$ Credit entsteht.')}
+								class="rounded-full bg-slate-800/80 px-2.5 py-1 text-[10px] text-slate-400 hover:bg-slate-700 hover:text-white transition"
+							>
+								+ Delta Roll Regel
+							</button>
+							<button
+								onclick={() => (chatInput = 'Halbiere die Kontraktgröße, wenn der VIX über 25 liegt.')}
+								class="rounded-full bg-slate-800/80 px-2.5 py-1 text-[10px] text-slate-400 hover:bg-slate-700 hover:text-white transition"
+							>
+								+ VIX Sizing Policy
+							</button>
+						</div>
+
+						<!-- Chat Input Bar -->
+						<div class="flex items-center gap-2 pt-2 border-t border-slate-800">
+							<input
+								type="text"
+								bind:value={chatInput}
+								onkeydown={(e) => e.key === 'Enter' && sendMessage()}
+								placeholder="Diskutiere oder gib Instruktionen (z.B. 'in Situation XY rollen')..."
+								class="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white placeholder-slate-500 focus:border-sky-500 focus:outline-none"
+							/>
+							<button
+								onclick={sendMessage}
+								disabled={isChatLoading}
+								class="rounded-lg bg-sky-600 px-3 py-2 text-white hover:bg-sky-500 disabled:opacity-50 transition"
+							>
+								<Send class="h-3.5 w-3.5" />
+							</button>
+						</div>
 					</div>
 
-					<!-- Quick Prompt Buttons -->
-					<div class="my-2 flex flex-wrap gap-1.5">
+					<!-- Draggable Resizer Handle -->
+					<div
+						onpointerdown={startResizing}
+						role="separator"
+						aria-orientation="vertical"
+						tabindex="0"
+						title="Breite anpassen durch Ziehen"
+						class="group relative flex w-3 cursor-col-resize items-center justify-center transition hover:bg-sky-500/10 {isDragging ? 'bg-sky-500/20' : ''}"
+					>
+						<div class="h-8 w-1 rounded-full bg-slate-700 transition group-hover:bg-sky-400 {isDragging ? 'bg-sky-400' : ''}"></div>
+					</div>
+				{:else}
+					<!-- Collapsed Expand Button -->
+					<div class="mr-3 flex flex-col justify-start">
 						<button
-							onclick={() =>
-								(chatInput = 'Rolle den Short Put bei 0.30 Delta auf 30 DTE, wenn mindestens 0.20$ Credit entsteht.')}
-							class="rounded-full bg-slate-800/80 px-2.5 py-1 text-[10px] text-slate-400 hover:bg-slate-700 hover:text-white transition"
+							onclick={() => (isChatOpen = true)}
+							title="Agent Chat einblenden"
+							class="flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-300 shadow hover:bg-slate-800 hover:text-white transition"
 						>
-							+ Delta Roll Regel
-						</button>
-						<button
-							onclick={() => (chatInput = 'Halbiere die Kontraktgröße, wenn der VIX über 25 liegt.')}
-							class="rounded-full bg-slate-800/80 px-2.5 py-1 text-[10px] text-slate-400 hover:bg-slate-700 hover:text-white transition"
-						>
-							+ VIX Sizing Policy
+							<Bot class="h-4 w-4 text-sky-400" />
+							<span>Agent Chat</span>
+							<ChevronRight class="h-4 w-4 text-slate-400" />
 						</button>
 					</div>
-
-					<!-- Chat Input Bar -->
-					<div class="flex items-center gap-2 pt-2 border-t border-slate-800">
-						<input
-							type="text"
-							bind:value={chatInput}
-							onkeydown={(e) => e.key === 'Enter' && sendMessage()}
-							placeholder="Diskutiere oder gib Instruktionen (z.B. 'in Situation XY rollen')..."
-							class="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white placeholder-slate-500 focus:border-sky-500 focus:outline-none"
-						/>
-						<button
-							onclick={sendMessage}
-							disabled={isChatLoading}
-							class="rounded-lg bg-sky-600 px-3 py-2 text-white hover:bg-sky-500 disabled:opacity-50 transition"
-						>
-							<Send class="h-3.5 w-3.5" />
-						</button>
-					</div>
-				</div>
+				{/if}
 
 				<!-- Right Column: Strategy Inspector & Analytics -->
-				<div class="col-span-7 flex h-full flex-col space-y-4 overflow-y-auto pr-1">
+				<div class="flex-1 flex h-full min-w-0 flex-col space-y-4 overflow-y-auto pr-1">
 					<!-- Strategy Parameter Controls Card -->
 					<div class="rounded-xl border border-slate-800 bg-slate-900/70 p-4 shadow-xl">
 						<div class="mb-3 flex items-center justify-between border-b border-slate-800 pb-2">
