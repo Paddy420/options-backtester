@@ -1,0 +1,195 @@
+import os
+import json
+import asyncio
+from typing import Optional, List, Dict, Any
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, BackgroundTasks
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
+
+from backtester.config import BacktestConfig
+from backtester.engine import BacktestEngine
+from backtester.metrics import calculate_portfolio_metrics
+from backtester.policies.sandbox import PreFlightValidator
+from backtester.experiment_store import ExperimentStore
+from backtester.stress_tester import ShockStressTester
+from backtester.agent.orchestrator import StrategyAgentOrchestrator
+
+app = FastAPI(
+    title="Agentic Options Backtester API",
+    version="1.0.0",
+    description="Deterministic options engine, cognitive agent layer, and WebSocket streaming server."
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Global instances
+store = ExperimentStore()
+orchestrator = StrategyAgentOrchestrator()
+stress_tester = ShockStressTester()
+
+# ---------------------------------------------------------------------------
+# Request / Response Schemas
+# ---------------------------------------------------------------------------
+
+class DiscussRequest(BaseModel):
+    user_message: str
+    current_config: Dict[str, Any]
+    chat_history: Optional[List[Dict[str, str]]] = None
+
+class PolicyValidationRequest(BaseModel):
+    policy_code: str
+
+class StartSweepRequest(BaseModel):
+    goal_prompt: str
+    base_config: Dict[str, Any]
+    max_iterations: int = Field(3, ge=1, le=20)
+    session_id: Optional[str] = None
+
+# ---------------------------------------------------------------------------
+# REST Endpoints
+# ---------------------------------------------------------------------------
+
+@app.get("/api/health")
+def health():
+    return {
+        "status": "healthy",
+        "agent_live": orchestrator.is_live(),
+        "model": orchestrator.model
+    }
+
+@app.post("/api/backtest/run")
+def run_backtest(config: BacktestConfig):
+    try:
+        engine = BacktestEngine(config)
+        daily_records, closed_trades = engine.run()
+        if not daily_records:
+            return {"status": "EMPTY", "message": "No trading days found", "metrics": {}}
+
+        metrics = calculate_portfolio_metrics(daily_records, config.initial_capital)
+        trades_summary = []
+        for t in closed_trades:
+            trades_summary.append({
+                "id": getattr(t, "id", ""),
+                "entry_date": str(getattr(t, "entry_date", "")),
+                "exit_date": str(getattr(t, "exit_date", "")),
+                "pnl": getattr(t, "realized_pnl", getattr(t, "pnl", 0.0)),
+                "return_pct": getattr(t, "return_pct", 0.0),
+                "exit_reason": getattr(t, "exit_reason", "")
+            })
+
+        return {
+            "status": "SUCCESS",
+            "metrics": metrics,
+            "daily_records": daily_records,
+            "trades": trades_summary
+        }
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+@app.post("/api/policies/validate")
+def validate_policy(req: PolicyValidationRequest):
+    is_valid, msg, _ = PreFlightValidator.validate(req.policy_code)
+    return {"valid": is_valid, "message": msg}
+
+@app.post("/api/agent/discuss")
+def discuss_strategy(req: DiscussRequest):
+    result = orchestrator.discuss_strategy(
+        user_message=req.user_message,
+        current_config=req.current_config,
+        chat_history=req.chat_history
+    )
+    return result
+
+@app.get("/api/experiments/top")
+def get_top_experiments(metric: str = "sharpe_ratio", limit: int = 10):
+    return store.get_top_hypotheses(metric=metric, limit=limit)
+
+@app.get("/api/experiments/lineage/{hypothesis_id}")
+def get_lineage(hypothesis_id: str):
+    return store.get_hypothesis_lineage(hypothesis_id)
+
+# ---------------------------------------------------------------------------
+# WebSockets: Realtime Agent Streaming & Autonomous Sweep
+# ---------------------------------------------------------------------------
+
+@app.websocket("/ws/agent/chat")
+async def websocket_chat(websocket: WebSocket):
+    await websocket.accept()
+    try:
+        while True:
+            data_raw = await websocket.receive_text()
+            data = json.loads(data_raw)
+            user_msg = data.get("user_message", "")
+            cfg = data.get("current_config", {})
+            history = data.get("chat_history", [])
+
+            # Run in thread pool to not block asyncio event loop
+            loop = asyncio.get_event_loop()
+            res = await loop.run_in_executor(
+                None,
+                lambda: orchestrator.discuss_strategy(user_msg, cfg, history)
+            )
+            await websocket.send_json(res)
+    except WebSocketDisconnect:
+        pass
+    except Exception as e:
+        await websocket.send_json({"error": str(e)})
+
+@app.websocket("/ws/research/sweep")
+async def websocket_sweep(websocket: WebSocket):
+    await websocket.accept()
+    try:
+        init_data_raw = await websocket.receive_text()
+        req = json.loads(init_data_raw)
+        goal = req.get("goal_prompt", "Maximize Sharpe Ratio")
+        base_cfg = req.get("base_config", {})
+        max_iters = min(int(req.get("max_iterations", 3)), 20)
+
+        s_id = store.create_session(goal, model=orchestrator.model)
+        await websocket.send_json({"type": "SESSION_CREATED", "session_id": s_id})
+
+        loop = asyncio.get_event_loop()
+
+        def on_progress(event):
+            # Send live progress update over websocket
+            asyncio.run_coroutine_threadsafe(
+                websocket.send_json({"type": "PROGRESS", "data": event}),
+                loop
+            )
+
+        # Run sweep in executor
+        results = await loop.run_in_executor(
+            None,
+            lambda: orchestrator.run_autonomous_sweep(
+                session_id=s_id,
+                goal=goal,
+                base_config_dict=base_cfg,
+                max_iterations=max_iters,
+                store=store,
+                progress_callback=on_progress
+            )
+        )
+        await websocket.send_json({"type": "COMPLETED", "session_id": s_id, "results": results})
+    except WebSocketDisconnect:
+        pass
+    except Exception as e:
+        try:
+            await websocket.send_json({"type": "ERROR", "error": str(e)})
+        except Exception:
+            pass
+
+# ---------------------------------------------------------------------------
+# Static SPA Frontend Mounting (for Production Dokploy Deployment)
+# ---------------------------------------------------------------------------
+
+frontend_build_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "frontend", "build")
+if os.path.exists(frontend_build_path):
+    app.mount("/", StaticFiles(directory=frontend_build_path, html=True), name="frontend")

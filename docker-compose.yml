@@ -1,0 +1,11 @@
+services:
+  web:
+    build: .
+    expose:
+      - "3000"
+    environment:
+      - GEMINI_API_KEY=${GEMINI_API_KEY}
+    volumes:
+      - ./historical_data:/app/historical_data
+      - ./experiments.db:/app/experiments.db
+    restart: unless-stopped

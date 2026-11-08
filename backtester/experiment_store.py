@@ -28,7 +28,7 @@ class ExperimentStore:
                 id TEXT PRIMARY KEY,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 goal_prompt TEXT NOT NULL,
-                model TEXT DEFAULT 'gemini-2.5-flash',
+                model TEXT DEFAULT 'gemini-3.8-flash',
                 status TEXT DEFAULT 'RUNNING'
             )
             """)
@@ -113,7 +113,7 @@ class ExperimentStore:
 
             conn.commit()
 
-    def create_session(self, goal_prompt: str, model: str = "gemini-2.5-flash", session_id: Optional[str] = None) -> str:
+    def create_session(self, goal_prompt: str, model: str = "gemini-3.8-flash", session_id: Optional[str] = None) -> str:
         s_id = session_id or f"sess_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
         with self._get_connection() as conn:
             conn.execute(
