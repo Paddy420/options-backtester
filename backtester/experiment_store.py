@@ -1,0 +1,268 @@
+import sqlite3
+import json
+from datetime import datetime, date
+from typing import Optional, List, Dict, Any
+
+class ExperimentStore:
+    """
+    SQLite-based persistence store for agentic research sessions,
+    hypotheses, strategy mutations, backtest KPIs, and stress test benchmarks.
+    """
+
+    def __init__(self, db_path: str = "experiments.db"):
+        self.db_path = db_path
+        self._init_db()
+
+    def _get_connection(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_db(self):
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            
+            # Sessions / Campaigns
+            cursor.execute("""
+            CREATE TABLE IF NOT EXISTS sessions (
+                id TEXT PRIMARY KEY,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                goal_prompt TEXT NOT NULL,
+                model TEXT DEFAULT 'gemini-2.5-flash',
+                status TEXT DEFAULT 'RUNNING'
+            )
+            """)
+
+            # Hypotheses & Mutation Lineage
+            cursor.execute("""
+            CREATE TABLE IF NOT EXISTS hypotheses (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                parent_id TEXT,
+                hypothesis_text TEXT NOT NULL,
+                economic_rationale TEXT,
+                generation INTEGER DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (session_id) REFERENCES sessions(id)
+            )
+            """)
+
+            # Strategy Configurations & Synthesized Policies
+            cursor.execute("""
+            CREATE TABLE IF NOT EXISTS strategy_configs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                hypothesis_id TEXT NOT NULL,
+                config_json TEXT NOT NULL,
+                policy_code TEXT,
+                FOREIGN KEY (hypothesis_id) REFERENCES hypotheses(id)
+            )
+            """)
+
+            # Standardized Run Metrics / KPIs
+            cursor.execute("""
+            CREATE TABLE IF NOT EXISTS run_metrics (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                hypothesis_id TEXT NOT NULL,
+                start_date TEXT,
+                end_date TEXT,
+                initial_capital REAL,
+                ending_equity REAL,
+                total_return_pct REAL,
+                cagr REAL,
+                max_drawdown_pct REAL,
+                sharpe_ratio REAL,
+                sortino_ratio REAL,
+                win_rate REAL,
+                total_trades INTEGER,
+                profit_factor REAL,
+                execution_time_seconds REAL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (hypothesis_id) REFERENCES hypotheses(id)
+            )
+            """)
+
+            # Shock Period Stress Results
+            cursor.execute("""
+            CREATE TABLE IF NOT EXISTS shock_stress_results (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id INTEGER NOT NULL,
+                shock_name TEXT NOT NULL,
+                start_date TEXT,
+                end_date TEXT,
+                max_drawdown_pct REAL,
+                return_pct REAL,
+                trades_count INTEGER,
+                FOREIGN KEY (run_id) REFERENCES run_metrics(id)
+            )
+            """)
+
+            # Trade Summaries (for Agent self-reflection & cluster criticism)
+            cursor.execute("""
+            CREATE TABLE IF NOT EXISTS trade_summaries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id INTEGER NOT NULL,
+                trade_id TEXT NOT NULL,
+                entry_date TEXT,
+                exit_date TEXT,
+                pnl REAL,
+                return_pct REAL,
+                exit_reason TEXT,
+                FOREIGN KEY (run_id) REFERENCES run_metrics(id)
+            )
+            """)
+
+            conn.commit()
+
+    def create_session(self, goal_prompt: str, model: str = "gemini-2.5-flash", session_id: Optional[str] = None) -> str:
+        s_id = session_id or f"sess_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        with self._get_connection() as conn:
+            conn.execute(
+                "INSERT INTO sessions (id, goal_prompt, model) VALUES (?, ?, ?)",
+                (s_id, goal_prompt, model)
+            )
+            conn.commit()
+        return s_id
+
+    def update_session_status(self, session_id: str, status: str):
+        with self._get_connection() as conn:
+            conn.execute("UPDATE sessions SET status = ? WHERE id = ?", (status, session_id))
+            conn.commit()
+
+    def save_hypothesis(
+        self,
+        session_id: str,
+        hypothesis_text: str,
+        rationale: str = "",
+        parent_id: Optional[str] = None,
+        generation: int = 0,
+        hypo_id: Optional[str] = None
+    ) -> str:
+        h_id = hypo_id or f"hypo_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')[:21]}"
+        with self._get_connection() as conn:
+            conn.execute(
+                """INSERT INTO hypotheses (id, session_id, parent_id, hypothesis_text, economic_rationale, generation)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (h_id, session_id, parent_id, hypothesis_text, rationale, generation)
+            )
+            conn.commit()
+        return h_id
+
+    def save_run_result(
+        self,
+        hypothesis_id: str,
+        config_dict: dict,
+        policy_code: Optional[str],
+        metrics: dict,
+        closed_trades: List[Any],
+        shock_results: Optional[List[dict]] = None
+    ) -> int:
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+
+            # 1. Save Strategy Config
+            cursor.execute(
+                "INSERT INTO strategy_configs (hypothesis_id, config_json, policy_code) VALUES (?, ?, ?)",
+                (hypothesis_id, json.dumps(config_dict, default=str), policy_code)
+            )
+
+            # 2. Save Metrics
+            cursor.execute("""
+                INSERT INTO run_metrics (
+                    hypothesis_id, start_date, end_date, initial_capital, ending_equity,
+                    total_return_pct, cagr, max_drawdown_pct, sharpe_ratio, sortino_ratio,
+                    win_rate, total_trades, profit_factor, execution_time_seconds
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                hypothesis_id,
+                metrics.get("start_date"),
+                metrics.get("end_date"),
+                metrics.get("initial_capital", 0.0),
+                metrics.get("ending_equity", 0.0),
+                metrics.get("total_return_pct", 0.0),
+                metrics.get("cagr", 0.0),
+                metrics.get("max_drawdown_pct", 0.0),
+                metrics.get("sharpe_ratio", 0.0),
+                metrics.get("sortino_ratio", 0.0),
+                metrics.get("win_rate", 0.0),
+                metrics.get("total_trades", len(closed_trades)),
+                metrics.get("profit_factor", 0.0),
+                metrics.get("execution_time_seconds", 0.0)
+            ))
+            run_id = cursor.lastrowid
+
+            # 3. Save Shock Stress Results
+            if shock_results:
+                for sr in shock_results:
+                    cursor.execute("""
+                        INSERT INTO shock_stress_results (
+                            run_id, shock_name, start_date, end_date, max_drawdown_pct, return_pct, trades_count
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """, (
+                        run_id,
+                        sr.get("shock_name"),
+                        sr.get("start_date"),
+                        sr.get("end_date"),
+                        sr.get("max_drawdown_pct", 0.0),
+                        sr.get("return_pct", 0.0),
+                        sr.get("trades_count", 0)
+                    ))
+
+            # 4. Save Trade Summaries
+            for trade in closed_trades:
+                trade_id = getattr(trade, "id", str(trade))
+                entry_date = str(getattr(trade, "entry_date", ""))
+                exit_date = str(getattr(trade, "exit_date", ""))
+                pnl = getattr(trade, "realized_pnl", getattr(trade, "pnl", 0.0))
+                ret_pct = getattr(trade, "return_pct", 0.0)
+                exit_reason = getattr(trade, "exit_reason", "")
+
+                cursor.execute("""
+                    INSERT INTO trade_summaries (
+                        run_id, trade_id, entry_date, exit_date, pnl, return_pct, exit_reason
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, (run_id, trade_id, entry_date, exit_date, pnl, ret_pct, exit_reason))
+
+            conn.commit()
+            return run_id
+
+    def get_top_hypotheses(self, metric: str = "sharpe_ratio", limit: int = 10) -> List[Dict[str, Any]]:
+        valid_metrics = {"sharpe_ratio", "cagr", "total_return_pct", "win_rate", "max_drawdown_pct"}
+        sort_col = metric if metric in valid_metrics else "sharpe_ratio"
+        sort_order = "ASC" if sort_col == "max_drawdown_pct" else "DESC"
+
+        query = f"""
+            SELECT h.id as hypothesis_id, h.session_id, h.hypothesis_text, h.economic_rationale, h.generation,
+                   r.id as run_id, r.sharpe_ratio, r.cagr, r.total_return_pct, r.max_drawdown_pct, r.win_rate, r.total_trades,
+                   sc.config_json, sc.policy_code
+            FROM hypotheses h
+            JOIN run_metrics r ON h.id = r.hypothesis_id
+            LEFT JOIN strategy_configs sc ON h.id = sc.hypothesis_id
+            ORDER BY r.{sort_col} {sort_order}
+            LIMIT ?
+        """
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            rows = cursor.execute(query, (limit,)).fetchall()
+            return [dict(row) for row in rows]
+
+    def get_hypothesis_lineage(self, hypothesis_id: str) -> List[Dict[str, Any]]:
+        """Traverses backwards up the parent chain to inspect mutation history."""
+        lineage = []
+        current_id = hypothesis_id
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            while current_id:
+                row = cursor.execute("""
+                    SELECT h.id, h.parent_id, h.hypothesis_text, h.economic_rationale, h.generation,
+                           r.sharpe_ratio, r.cagr, r.max_drawdown_pct, r.win_rate
+                    FROM hypotheses h
+                    LEFT JOIN run_metrics r ON h.id = r.hypothesis_id
+                    WHERE h.id = ?
+                """, (current_id,)).fetchone()
+                if not row:
+                    break
+                row_dict = dict(row)
+                lineage.append(row_dict)
+                current_id = row_dict.get("parent_id")
+        lineage.reverse()
+        return lineage

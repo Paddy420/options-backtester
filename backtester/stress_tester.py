@@ -1,0 +1,94 @@
+from datetime import date
+from typing import List, Dict, Any, Optional
+import copy
+import logging
+
+from backtester.config import BacktestConfig
+from backtester.engine import BacktestEngine
+from backtester.metrics import calculate_portfolio_metrics
+
+logger = logging.getLogger(__name__)
+
+# Standard historical shock benchmarks for options trading
+STANDARD_SHOCK_PERIODS = [
+    {
+        "shock_name": "Volmageddon 2018",
+        "start_date": date(2018, 1, 26),
+        "end_date": date(2018, 3, 2),
+        "description": "Historic volatility spike (VIX jumped from 11 to 50+ in days)."
+    },
+    {
+        "shock_name": "COVID-19 Crash 2020",
+        "start_date": date(2020, 2, 19),
+        "end_date": date(2020, 4, 30),
+        "description": "Fastest 35% market drop in modern history with high IV expansion."
+    },
+    {
+        "shock_name": "Bear Market 2022",
+        "start_date": date(2022, 1, 3),
+        "end_date": date(2022, 10, 14),
+        "description": "Persistent multi-month downtrend driven by aggressive Fed rate hikes."
+    }
+]
+
+class ShockStressTester:
+    """
+    Evaluates candidate options strategies across historical stress regimes
+    to measure tail-risk resilience, maximum drawdown, and recovery behavior.
+    """
+
+    def __init__(self, shock_periods: Optional[List[Dict[str, Any]]] = None):
+        self.shock_periods = shock_periods or STANDARD_SHOCK_PERIODS
+
+    def evaluate_strategy(self, base_config: BacktestConfig) -> List[Dict[str, Any]]:
+        results = []
+        for period in self.shock_periods:
+            shock_name = period["shock_name"]
+            p_start = period["start_date"]
+            p_end = period["end_date"]
+
+            # Create sliced config
+            cfg_dict = base_config.model_dump()
+            cfg_dict["start_date"] = p_start
+            cfg_dict["end_date"] = p_end
+
+            try:
+                stress_cfg = BacktestConfig(**cfg_dict)
+                engine = BacktestEngine(stress_cfg)
+                daily_records, closed_trades = engine.run()
+
+                if not daily_records:
+                    results.append({
+                        "shock_name": shock_name,
+                        "start_date": str(p_start),
+                        "end_date": str(p_end),
+                        "max_drawdown_pct": 0.0,
+                        "return_pct": 0.0,
+                        "trades_count": 0,
+                        "status": "NO_DATA"
+                    })
+                    continue
+
+                metrics = calculate_portfolio_metrics(daily_records, stress_cfg.initial_capital)
+                results.append({
+                    "shock_name": shock_name,
+                    "start_date": str(p_start),
+                    "end_date": str(p_end),
+                    "max_drawdown_pct": round(metrics.get("max_drawdown_pct", 0.0), 2),
+                    "return_pct": round(metrics.get("total_return_pct", 0.0), 2),
+                    "trades_count": len(closed_trades),
+                    "status": "COMPLETED"
+                })
+            except Exception as e:
+                logger.error(f"Error during stress test '{shock_name}': {e}")
+                results.append({
+                    "shock_name": shock_name,
+                    "start_date": str(p_start),
+                    "end_date": str(p_end),
+                    "max_drawdown_pct": 0.0,
+                    "return_pct": 0.0,
+                    "trades_count": 0,
+                    "status": f"ERROR: {e}"
+                })
+
+        return results
