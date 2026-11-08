@@ -1,0 +1,195 @@
+import os
+import shutil
+import tempfile
+from datetime import date, datetime
+import polars as pl
+import pytest
+from backtester.data_service import DataService
+
+@pytest.fixture
+def temp_data_dir():
+    d = tempfile.mkdtemp()
+    yield d
+    shutil.rmtree(d, ignore_errors=True)
+
+def test_data_service_empty_status(temp_data_dir):
+    service = DataService(base_data_dir=temp_data_dir)
+    status = service.get_status("SPX")
+    assert status["symbol"] == "SPX"
+    assert status["total_files"] == 0
+    assert status["total_rows"] == 0
+    assert status["index_file"]["exists"] is False
+
+def test_process_standard_options_parquet(temp_data_dir):
+    service = DataService(base_data_dir=temp_data_dir)
+    
+    # Create synthetic options dataframe with 2 years
+    df = pl.DataFrame({
+        "quote_date": [datetime(2023, 5, 10), datetime(2024, 6, 12)],
+        "underlying_last": [4100.0, 5200.0],
+        "expire_date": [datetime(2023, 6, 16), datetime(2024, 7, 19)],
+        "dte": [37.0, 37.0],
+        "strike": [4000.0, 5100.0],
+        "bid": [12.0, 15.0],
+        "ask": [12.5, 15.5],
+        "last": [12.2, 15.2],
+        "volume": [100, 200],
+        "implied_volatility": [0.18, 0.15],
+        "delta": [-0.20, -0.20],
+        "gamma": [0.001, 0.001],
+        "vega": [0.05, 0.05],
+        "theta": [-0.10, -0.10],
+        "rho": [-0.02, -0.02],
+        "option_type": ["P", "P"]
+    })
+    
+    buf = tempfile.NamedTemporaryFile(suffix=".parquet", delete=False)
+    df.write_parquet(buf.name)
+    buf.close()
+
+    res = service.process_and_merge_parquet(buf.name, "synthetic_upload.parquet", symbol="SPX", auto_extract_index=True)
+    os.remove(buf.name)
+
+    assert res["status"] == "SUCCESS"
+    assert res["symbol"] == "SPX"
+    assert set(res["years_affected"]) == {2023, 2024}
+    assert res["index_auto_extracted"] is True
+
+    # Check status
+    status = service.get_status("SPX")
+    assert status["total_files"] == 2
+    assert status["total_rows"] == 2
+    assert status["index_file"]["exists"] is True
+    assert status["index_file"]["trading_days"] == 2
+
+def test_process_optionsdx_wide_parquet(temp_data_dir):
+    service = DataService(base_data_dir=temp_data_dir)
+    
+    # Create OptionsDX wide format dataframe
+    df = pl.DataFrame({
+        "[QUOTE_DATE]": ["2023-01-05"],
+        "[UNDERLYING_LAST]": [3800.0],
+        "[EXPIRE_DATE]": ["2023-02-17"],
+        "[DTE]": [43.0],
+        "[STRIKE]": [3750.0],
+        "[C_BID]": [70.0],
+        "[C_ASK]": [72.0],
+        "[C_LAST]": [71.0],
+        "[C_VOLUME]": [50],
+        "[C_IV]": [0.20],
+        "[C_DELTA]": [0.60],
+        "[C_GAMMA]": [0.002],
+        "[C_VEGA]": [0.08],
+        "[C_THETA]": [-0.15],
+        "[C_RHO]": [0.05],
+        "[P_BID]": [25.0],
+        "[P_ASK]": [26.0],
+        "[P_LAST]": [25.5],
+        "[P_VOLUME]": [80],
+        "[P_IV]": [0.22],
+        "[P_DELTA]": [-0.40],
+        "[P_GAMMA]": [0.002],
+        "[P_VEGA]": [0.08],
+        "[P_THETA]": [-0.12],
+        "[P_RHO]": [-0.04],
+    })
+
+    buf = tempfile.NamedTemporaryFile(suffix=".parquet", delete=False)
+    df.write_parquet(buf.name)
+    buf.close()
+
+    res = service.process_and_merge_parquet(buf.name, "optionsdx_2023.parquet", symbol="SPX")
+    os.remove(buf.name)
+
+    assert res["status"] == "SUCCESS"
+    assert res["rows_uploaded"] == 2  # 1 Call + 1 Put
+    assert res["years_affected"] == [2023]
+
+    status = service.get_status("SPX")
+    assert status["total_rows"] == 2
+
+def test_process_index_parquet(temp_data_dir):
+    service = DataService(base_data_dir=temp_data_dir)
+    
+    df = pl.DataFrame({
+        "quote_date": [date(2023, 1, 3), date(2023, 1, 4)],
+        "underlying_last": [3824.14, 3852.97]
+    })
+
+    buf = tempfile.NamedTemporaryFile(suffix=".parquet", delete=False)
+    df.write_parquet(buf.name)
+    buf.close()
+
+    res = service.process_and_merge_parquet(buf.name, "spx_index_history.parquet", symbol="SPX")
+    os.remove(buf.name)
+
+    assert res["status"] == "SUCCESS"
+    assert res["file_type"] == "index"
+    assert res["rows_processed"] == 2
+
+    status = service.get_status("SPX")
+    assert status["index_file"]["exists"] is True
+    assert status["index_file"]["trading_days"] == 2
+
+def test_sync_thetadata_mock(temp_data_dir):
+    service = DataService(base_data_dir=temp_data_dir)
+    res = service.sync_thetadata(symbol="SPX", mock=True)
+    assert res["status"] == "SUCCESS"
+    assert "Mock test complete" in res["log"]
+
+    status = service.get_status("SPX")
+    assert status["total_files"] == 1
+    assert status["total_rows"] == 10
+    assert status["index_file"]["exists"] is True
+    assert status["index_file"]["trading_days"] == 1
+
+def test_api_upload_endpoint(temp_data_dir, monkeypatch):
+    import io
+    from fastapi.testclient import TestClient
+    from server.main import app, data_service
+
+    monkeypatch.setattr(data_service, "base_data_dir", temp_data_dir)
+
+    df = pl.DataFrame({
+        "quote_date": [datetime(2023, 6, 1)],
+        "underlying_last": [4200.0],
+        "expire_date": [datetime(2023, 6, 30)],
+        "dte": [29.0],
+        "strike": [4150.0],
+        "bid": [15.0],
+        "ask": [15.5],
+        "last": [15.2],
+        "volume": [50],
+        "implied_volatility": [0.16],
+        "delta": [-0.20],
+        "gamma": [0.001],
+        "vega": [0.05],
+        "theta": [-0.10],
+        "rho": [-0.02],
+        "option_type": ["P"]
+    })
+
+    buf = io.BytesIO()
+    df.write_parquet(buf)
+    buf.seek(0)
+
+    client = TestClient(app)
+    res = client.post(
+        "/api/data/upload",
+        files={"files": ("test_options_2023.parquet", buf, "application/octet-stream")},
+        data={"symbol": "SPX", "auto_extract_index": "true"}
+    )
+    assert res.status_code == 200
+    data = res.json()
+    assert data["status"] == "SUCCESS"
+    assert data["files_processed"] == 1
+    assert data["years_affected"] == [2023]
+
+    # Verify status
+    status_res = client.get("/api/data/status?symbol=SPX")
+    assert status_res.status_code == 200
+    status = status_res.json()
+    assert status["total_rows"] == 1
+    assert status["index_file"]["exists"] is True
+
+

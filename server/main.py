@@ -1,8 +1,9 @@
 import os
 import json
 import asyncio
+import tempfile
 from typing import Optional, List, Dict, Any
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, BackgroundTasks
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, BackgroundTasks, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
@@ -15,6 +16,8 @@ from backtester.policies.sandbox import PreFlightValidator
 from backtester.experiment_store import ExperimentStore
 from backtester.stress_tester import ShockStressTester
 from backtester.agent.orchestrator import StrategyAgentOrchestrator
+from backtester.data_service import DataService
+
 
 app = FastAPI(
     title="Agentic Options Backtester API",
@@ -34,6 +37,7 @@ app.add_middleware(
 store = ExperimentStore()
 orchestrator = StrategyAgentOrchestrator()
 stress_tester = ShockStressTester()
+data_service = DataService(base_data_dir=os.getenv("HISTORICAL_DATA_DIR", "historical_data"))
 
 # ---------------------------------------------------------------------------
 # Request / Response Schemas
@@ -52,6 +56,16 @@ class StartSweepRequest(BaseModel):
     base_config: Dict[str, Any]
     max_iterations: int = Field(3, ge=1, le=20)
     session_id: Optional[str] = None
+
+class ThetaDataSyncRequest(BaseModel):
+    symbol: str = "SPX"
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
+    mock: bool = False
+
+class ExtractIndexRequest(BaseModel):
+    symbol: str = "SPX"
+
 
 # ---------------------------------------------------------------------------
 # REST Endpoints
@@ -131,6 +145,82 @@ def get_top_experiments(metric: str = "sharpe_ratio", limit: int = 10):
 @app.get("/api/experiments/lineage/{hypothesis_id}")
 def get_lineage(hypothesis_id: str):
     return store.get_hypothesis_lineage(hypothesis_id)
+
+# ---------------------------------------------------------------------------
+# Historical Data Management & ThetaData Merge Endpoints
+# ---------------------------------------------------------------------------
+
+@app.get("/api/data/status")
+def get_data_status(symbol: str = "SPX"):
+    try:
+        return data_service.get_status(symbol)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.post("/api/data/upload")
+async def upload_parquet_files(
+    files: List[UploadFile] = File(...),
+    symbol: str = Form("SPX"),
+    auto_extract_index: bool = Form(True)
+):
+    try:
+        results = []
+        total_rows = 0
+        all_years = set()
+
+        for file in files:
+            filename = file.filename or "unknown.parquet"
+            # Read into temporary file
+            suffix = os.path.splitext(filename)[1] or ".parquet"
+            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+                content = await file.read()
+                tmp.write(content)
+                tmp_path = tmp.name
+
+            try:
+                res = data_service.process_and_merge_parquet(
+                    file_source=tmp_path,
+                    original_filename=filename,
+                    symbol=symbol,
+                    auto_extract_index=auto_extract_index
+                )
+                results.append(res)
+                total_rows += res.get("rows_uploaded", res.get("rows_processed", 0))
+                for y in res.get("years_affected", []):
+                    all_years.add(y)
+            finally:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+
+        return {
+            "status": "SUCCESS",
+            "files_processed": len(files),
+            "total_rows_uploaded": total_rows,
+            "years_affected": sorted(list(all_years)),
+            "details": results
+        }
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+@app.post("/api/data/sync-thetadata")
+def sync_thetadata_endpoint(req: ThetaDataSyncRequest):
+    try:
+        return data_service.sync_thetadata(
+            symbol=req.symbol,
+            start_date=req.start_date,
+            end_date=req.end_date,
+            mock=req.mock
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.post("/api/data/extract-index")
+def extract_index_endpoint(req: ExtractIndexRequest):
+    try:
+        return data_service.extract_underlying_index(symbol=req.symbol)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
 
 # ---------------------------------------------------------------------------
 # WebSockets: Realtime Agent Streaming & Autonomous Sweep

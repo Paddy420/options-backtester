@@ -23,11 +23,16 @@
 		Calendar,
 		DollarSign,
 		X,
-		Undo2
+		Undo2,
+		Database,
+		Upload,
+		HardDrive,
+		FileSpreadsheet
 	} from 'lucide-svelte';
 
 	// Navigation Tabs
-	let activeTab = $state<'studio' | 'lab' | 'experiments'>('studio');
+	let activeTab = $state<'studio' | 'lab' | 'experiments' | 'data'>('studio');
+
 
 	// Resizable & Collapsible Agent Co-Pilot Panel
 	let isChatOpen = $state(true);
@@ -549,7 +554,9 @@
 
 	onMount(() => {
 		loadTopExperiments();
+		loadDataStatus();
 	});
+
 
 	async function loadTopExperiments() {
 		try {
@@ -604,7 +611,125 @@
 
 		activeTab = 'studio';
 	}
+
+	// Historical Data & Parquet Management State
+	let dataSymbol = $state('SPX');
+	let dataStatus = $state<any>(null);
+	let isDataLoading = $state(false);
+	let isUploading = $state(false);
+	let isDraggingFiles = $state(false);
+	let uploadMessage = $state<{ type: 'success' | 'error'; text: string; details?: any } | null>(null);
+	let autoExtractIndex = $state(true);
+	let fileInputElement = $state<HTMLInputElement | null>(null);
+
+	// ThetaData Sync State
+	let thetadataStartDate = $state('');
+	let thetadataEndDate = $state('');
+	let thetadataMock = $state(false);
+	let isThetaSyncing = $state(false);
+	let thetadataLog = $state<string | null>(null);
+	let isExtractingIndex = $state(false);
+
+	async function loadDataStatus(sym = dataSymbol) {
+		isDataLoading = true;
+		try {
+			const res = await fetch(`/api/data/status?symbol=${encodeURIComponent(sym)}`);
+			if (res.ok) {
+				dataStatus = await res.json();
+			}
+		} catch (e) {
+			console.warn('Backend not yet reachable for data status:', e);
+		} finally {
+			isDataLoading = false;
+		}
+	}
+
+	async function handleFileUpload(fileList: FileList | File[] | null) {
+		if (!fileList || fileList.length === 0) return;
+		isUploading = true;
+		uploadMessage = null;
+		const formData = new FormData();
+		for (let i = 0; i < fileList.length; i++) {
+			formData.append('files', fileList[i]);
+		}
+		formData.append('symbol', dataSymbol);
+		formData.append('auto_extract_index', autoExtractIndex ? 'true' : 'false');
+
+		try {
+			const res = await fetch('/api/data/upload', {
+				method: 'POST',
+				body: formData
+			});
+			const data = await res.json();
+			if (res.ok) {
+				uploadMessage = {
+					type: 'success',
+					text: `${data.files_processed} Datei(en) erfolgreich hochgeladen und verarbeitet! ${data.total_rows_uploaded.toLocaleString()} Optionen-Zeilen in die Jahres-Parquets (${data.years_affected?.join(', ') || 'N/A'}) zusammengeführt.`,
+					details: data.details
+				};
+				await loadDataStatus();
+			} else {
+				uploadMessage = {
+					type: 'error',
+					text: data.detail || 'Fehler beim Hochladen der Parquet-Dateien.'
+				};
+			}
+		} catch (e: any) {
+			uploadMessage = {
+				type: 'error',
+				text: e.message || 'Netzwerkfehler beim Upload.'
+			};
+		} finally {
+			isUploading = false;
+			if (fileInputElement) fileInputElement.value = '';
+		}
+	}
+
+	async function runThetaDataSync() {
+		isThetaSyncing = true;
+		thetadataLog = null;
+		try {
+			const res = await fetch('/api/data/sync-thetadata', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({
+					symbol: dataSymbol,
+					start_date: thetadataStartDate || null,
+					end_date: thetadataEndDate || null,
+					mock: thetadataMock
+				})
+			});
+			const data = await res.json();
+			thetadataLog = data.log || (data.status === 'SUCCESS' ? 'Synchronisation erfolgreich abgeschlossen.' : JSON.stringify(data));
+			if (res.ok && data.status === 'SUCCESS') {
+				await loadDataStatus();
+			}
+		} catch (e: any) {
+			thetadataLog = 'Fehler: ' + (e.message || String(e));
+		} finally {
+			isThetaSyncing = false;
+		}
+	}
+
+	async function triggerExtractIndex() {
+		isExtractingIndex = true;
+		try {
+			const res = await fetch('/api/data/extract-index', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ symbol: dataSymbol })
+			});
+			if (res.ok) {
+				await loadDataStatus();
+			}
+		} catch (e) {
+			console.error('Index extract error:', e);
+		} finally {
+			isExtractingIndex = false;
+		}
+	}
 </script>
+
 
 <div class="flex h-screen w-full flex-col bg-slate-950 font-sans text-slate-100 antialiased selection:bg-sky-500/30 selection:text-white">
 	<!-- Top App Header -->
@@ -657,6 +782,20 @@
 				<BarChart3 class="h-3.5 w-3.5" />
 				Leaderboard
 			</button>
+			<button
+				onclick={() => {
+					activeTab = 'data';
+					loadDataStatus();
+				}}
+				class="flex items-center gap-2 rounded-md px-3.5 py-1.5 text-xs font-medium transition {activeTab ===
+				'data'
+					? 'bg-sky-600 text-white shadow-sm'
+					: 'text-slate-400 hover:text-white hover:bg-slate-800/50'}"
+			>
+				<Database class="h-3.5 w-3.5" />
+				Daten & Parquet
+			</button>
+
 		</div>
 
 		<!-- Status & System Indicators -->
@@ -1725,6 +1864,383 @@
 					</table>
 				</div>
 			</div>
+		{:else if activeTab === 'data'}
+			<!-- Data Management & Parquet Upload Studio -->
+			<div class="flex flex-1 flex-col gap-5 overflow-y-auto p-6 max-w-7xl mx-auto w-full">
+				<!-- Header Row -->
+				<div class="flex flex-wrap items-center justify-between gap-4">
+					<div>
+						<div class="flex items-center gap-2.5">
+							<h2 class="text-xl font-bold tracking-tight text-white flex items-center gap-2">
+								<Database class="h-6 w-6 text-sky-400" />
+								Marktdaten & Parquet Speicher
+							</h2>
+							<span class="rounded-full bg-emerald-500/10 px-2.5 py-0.5 text-xs font-medium text-emerald-400 border border-emerald-500/20">
+								Polars Snappy DB
+							</span>
+						</div>
+						<p class="text-xs text-slate-400 mt-1">
+							Lade historische Optionen-Parquets hoch, verwalte deine Datenbestände und synchronisiere aktuelle Markttage via ThetaData.
+						</p>
+					</div>
+
+					<!-- Symbol Selector & Quick Actions -->
+					<div class="flex items-center gap-3">
+						<div class="flex items-center gap-2 bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5">
+							<span class="text-xs font-semibold text-slate-400">Symbol:</span>
+							<select
+								bind:value={dataSymbol}
+								onchange={() => loadDataStatus(dataSymbol)}
+								class="bg-transparent text-xs font-bold text-sky-400 focus:outline-none"
+							>
+								<option value="SPX" class="bg-slate-900 text-white">SPX (S&P 500 Index)</option>
+								<option value="QQQ" class="bg-slate-900 text-white">QQQ (Nasdaq 100)</option>
+								<option value="SPY" class="bg-slate-900 text-white">SPY (S&P 500 ETF)</option>
+								<option value="NDX" class="bg-slate-900 text-white">NDX (Nasdaq 100 Index)</option>
+								<option value="RUT" class="bg-slate-900 text-white">RUT (Russell 2000)</option>
+							</select>
+						</div>
+
+						<button
+							onclick={() => loadDataStatus()}
+							disabled={isDataLoading}
+							class="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 hover:text-white transition"
+						>
+							<RefreshCw class="h-3.5 w-3.5 {isDataLoading ? 'animate-spin' : ''}" />
+							Aktualisieren
+						</button>
+					</div>
+				</div>
+
+				<!-- Status Cards Overview -->
+				<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+					<!-- Parquet Files -->
+					<div class="rounded-xl border border-slate-800 bg-slate-900/80 p-4 shadow-sm flex items-start justify-between">
+						<div>
+							<span class="text-[11px] font-medium text-slate-400 uppercase tracking-wider">Parquet-Dateien</span>
+							<p class="text-xl font-bold text-white mt-1">
+								{dataStatus?.total_files || 0}
+								<span class="text-xs font-normal text-slate-400">Jahresdateien</span>
+							</p>
+							<span class="text-[11px] text-slate-400 mt-0.5 block">
+								Gesamt: {dataStatus?.total_size_mb || 0} MB
+							</span>
+						</div>
+						<div class="rounded-lg bg-sky-500/10 p-2.5 text-sky-400">
+							<HardDrive class="h-5 w-5" />
+						</div>
+					</div>
+
+					<!-- Option Rows -->
+					<div class="rounded-xl border border-slate-800 bg-slate-900/80 p-4 shadow-sm flex items-start justify-between">
+						<div>
+							<span class="text-[11px] font-medium text-slate-400 uppercase tracking-wider">Optionen-Zeilen</span>
+							<p class="text-xl font-bold text-sky-400 mt-1">
+								{(dataStatus?.total_rows || 0).toLocaleString()}
+							</p>
+							<span class="text-[11px] text-slate-400 mt-0.5 block">
+								EOD Optionen & Greeks
+							</span>
+						</div>
+						<div class="rounded-lg bg-indigo-500/10 p-2.5 text-indigo-400">
+							<FileSpreadsheet class="h-5 w-5" />
+						</div>
+					</div>
+
+					<!-- Date Coverage -->
+					<div class="rounded-xl border border-slate-800 bg-slate-900/80 p-4 shadow-sm flex items-start justify-between">
+						<div>
+							<span class="text-[11px] font-medium text-slate-400 uppercase tracking-wider">Historien-Spanne</span>
+							<p class="text-sm font-semibold text-white mt-1">
+								{#if dataStatus?.date_range?.start}
+									{dataStatus.date_range.start} &rarr; {dataStatus.date_range.end}
+								{:else}
+									<span class="text-slate-400">Keine Daten vorhanden</span>
+								{/if}
+							</p>
+							<span class="text-[11px] text-slate-400 mt-0.5 block">
+								{dataStatus?.index_file?.trading_days ? `${dataStatus.index_file.trading_days} Handelstage im Index` : 'Index noch nicht extrahiert'}
+							</span>
+						</div>
+						<div class="rounded-lg bg-emerald-500/10 p-2.5 text-emerald-400">
+							<Calendar class="h-5 w-5" />
+						</div>
+					</div>
+
+					<!-- ThetaData Integration -->
+					<div class="rounded-xl border border-slate-800 bg-slate-900/80 p-4 shadow-sm flex items-start justify-between">
+						<div>
+							<span class="text-[11px] font-medium text-slate-400 uppercase tracking-wider">ThetaData Integration</span>
+							<div class="mt-1 flex items-center gap-1.5">
+								{#if dataStatus?.thetadata?.has_credentials}
+									<span class="inline-flex items-center gap-1 text-xs font-semibold text-emerald-400">
+										<span class="h-2 w-2 rounded-full bg-emerald-400 animate-pulse"></span>
+										Credentials aktiv
+									</span>
+								{:else}
+									<span class="inline-flex items-center gap-1 text-xs font-medium text-amber-400">
+										<span class="h-2 w-2 rounded-full bg-amber-400"></span>
+										Offline / Mock bereit
+									</span>
+								{/if}
+							</div>
+							<span class="text-[11px] text-slate-400 mt-0.5 block">
+								Zusammenführung & Greeks
+							</span>
+						</div>
+						<div class="rounded-lg bg-purple-500/10 p-2.5 text-purple-400">
+							<Bot class="h-5 w-5" />
+						</div>
+					</div>
+				</div>
+
+				<!-- Upload Zone -->
+				<div class="rounded-xl border border-slate-800 bg-slate-900/90 p-5 shadow-sm">
+					<div class="flex items-center justify-between mb-3">
+						<div>
+							<h3 class="text-sm font-bold text-white flex items-center gap-2">
+								<Upload class="h-4 w-4 text-sky-400" />
+								Parquet-Dateien hochladen
+							</h3>
+							<p class="text-xs text-slate-400 mt-0.5">
+								Ziehe .parquet-Dateien direkt hier hinein oder wähle sie aus. Unterstützt Standard-Optionen, OptionsDX Parquets und Index-Historien.
+							</p>
+						</div>
+						<label class="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+							<input type="checkbox" bind:checked={autoExtractIndex} class="rounded border-slate-700 bg-slate-800 text-sky-500" />
+							Index-Historie (`spx_index_history.parquet`) automatisch extrahieren
+						</label>
+					</div>
+
+					<!-- Drag & Drop Area -->
+					<div
+						role="button"
+						tabindex="0"
+						ondragover={(e) => { e.preventDefault(); isDraggingFiles = true; }}
+						ondragleave={(e) => { e.preventDefault(); isDraggingFiles = false; }}
+						ondrop={(e) => {
+							e.preventDefault();
+							isDraggingFiles = false;
+							if (e.dataTransfer?.files) handleFileUpload(e.dataTransfer.files);
+						}}
+						onclick={() => fileInputElement?.click()}
+						onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') fileInputElement?.click(); }}
+						class="flex flex-col items-center justify-center rounded-xl border-2 border-dashed p-8 text-center transition cursor-pointer {isDraggingFiles ? 'border-sky-400 bg-sky-500/10' : 'border-slate-700 hover:border-slate-500 bg-slate-950/50'}"
+					>
+						<input
+							type="file"
+							multiple
+							accept=".parquet,.pqt"
+							bind:this={fileInputElement}
+							onchange={(e) => handleFileUpload(e.currentTarget.files)}
+							class="hidden"
+						/>
+						{#if isUploading}
+							<div class="flex flex-col items-center gap-3">
+								<RefreshCw class="h-8 w-8 text-sky-400 animate-spin" />
+								<p class="text-sm font-semibold text-white">Parquet-Dateien werden verarbeitet und zusammengeführt...</p>
+								<p class="text-xs text-slate-400">Spalten werden normalisiert, Duplikate bereinigt und Snappy-Parquets geschrieben.</p>
+							</div>
+						{:else}
+							<div class="flex flex-col items-center gap-2">
+								<div class="rounded-full bg-sky-500/10 p-3 text-sky-400 mb-1">
+									<Upload class="h-6 w-6" />
+								</div>
+								<p class="text-sm font-semibold text-white">
+									Dateien hierher ziehen oder <span class="text-sky-400 underline underline-offset-2">durchsuchen</span>
+								</p>
+								<p class="text-xs text-slate-400 max-w-lg">
+									Unterstützt einzelne oder mehrere <code class="text-sky-300">.parquet</code> Dateien (z.B. <code class="text-slate-300">spx_eod_2023.parquet</code>). Die Optionen werden nach Kalenderjahren gruppiert und automatisch in den Speicher integriert.
+								</p>
+							</div>
+						{/if}
+					</div>
+
+					<!-- Upload Feedback Alert -->
+					{#if uploadMessage}
+						<div class="mt-4 rounded-lg p-3.5 text-xs flex items-start gap-3 {uploadMessage.type === 'success' ? 'bg-emerald-950/50 text-emerald-300 border border-emerald-800' : 'bg-rose-950/50 text-rose-300 border border-rose-800'}">
+							{#if uploadMessage.type === 'success'}
+								<Check class="h-4 w-4 flex-shrink-0 text-emerald-400 mt-0.5" />
+							{:else}
+								<CircleAlert class="h-4 w-4 flex-shrink-0 text-rose-400 mt-0.5" />
+							{/if}
+							<div class="flex-1">
+								<p class="font-medium">{uploadMessage.text}</p>
+								{#if uploadMessage.details}
+									<ul class="mt-2 space-y-1 list-disc list-inside text-[11px] text-slate-300">
+										{#each uploadMessage.details as d}
+											<li>
+												<strong>{d.filename || d.file_type}:</strong> {d.message || `${d.rows_uploaded || d.rows_processed} Zeilen`}
+											</li>
+										{/each}
+									</ul>
+								{/if}
+							</div>
+							<button onclick={() => (uploadMessage = null)} class="text-slate-400 hover:text-white">
+								<X class="h-4 w-4" />
+							</button>
+						</div>
+					{/if}
+				</div>
+
+				<!-- ThetaData Synchronisation & Merge Studio -->
+				<div class="rounded-xl border border-slate-800 bg-slate-900/90 p-5 shadow-sm">
+					<div class="flex flex-wrap items-center justify-between gap-3 mb-3">
+						<div>
+							<h3 class="text-sm font-bold text-white flex items-center gap-2">
+								<RefreshCw class="h-4 w-4 text-purple-400" />
+								ThetaData Marktdaten-Zusammenführung (EOD & Greeks)
+							</h3>
+							<p class="text-xs text-slate-400 mt-0.5">
+								Ruft neue Marktdaten ab, berechnet Greeks (Delta, Gamma, Vega, Theta, Rho) via SOFR-Zinsen und führt sie nahtlos mit bestehenden Jahres-Parquets zusammen.
+							</p>
+						</div>
+
+						<div class="flex items-center gap-2">
+							<button
+								onclick={triggerExtractIndex}
+								disabled={isExtractingIndex}
+								class="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 hover:text-white transition"
+							>
+								<FileSpreadsheet class="h-3.5 w-3.5 {isExtractingIndex ? 'animate-spin' : ''}" />
+								Index-Historie neu extrahieren
+							</button>
+						</div>
+					</div>
+
+					<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 bg-slate-950/60 p-3.5 rounded-lg border border-slate-800">
+						<div>
+							<label class="text-[11px] font-semibold text-slate-400 block mb-1">Startdatum (optional)</label>
+							<input
+								type="date"
+								bind:value={thetadataStartDate}
+								placeholder="YYYY-MM-DD"
+								class="w-full rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white focus:border-sky-500 focus:outline-none"
+							/>
+						</div>
+						<div>
+							<label class="text-[11px] font-semibold text-slate-400 block mb-1">Enddatum (optional)</label>
+							<input
+								type="date"
+								bind:value={thetadataEndDate}
+								placeholder="YYYY-MM-DD"
+								class="w-full rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white focus:border-sky-500 focus:outline-none"
+							/>
+						</div>
+						<div class="flex flex-col justify-end">
+							<label class="flex items-center gap-2 text-xs text-slate-300 cursor-pointer pb-2">
+								<input type="checkbox" bind:checked={thetadataMock} class="rounded border-slate-700 bg-slate-800 text-sky-500" />
+								Mock-Modus (offline Test)
+							</label>
+						</div>
+						<div class="flex flex-col justify-end">
+							<button
+								onclick={runThetaDataSync}
+								disabled={isThetaSyncing}
+								class="flex items-center justify-center gap-2 rounded-md bg-purple-600 px-4 py-2 text-xs font-semibold text-white hover:bg-purple-500 disabled:opacity-50 transition shadow-sm"
+							>
+								<RefreshCw class="h-3.5 w-3.5 {isThetaSyncing ? 'animate-spin' : ''}" />
+								{isThetaSyncing ? 'Synchronisiere...' : 'ThetaData Sync starten'}
+							</button>
+						</div>
+					</div>
+
+					{#if thetadataLog}
+						<div class="mt-3 rounded-lg border border-slate-800 bg-slate-950 p-3">
+							<div class="flex items-center justify-between mb-1.5">
+								<span class="text-[10px] uppercase font-bold text-slate-400 tracking-wider">Sync Protokoll</span>
+								<button onclick={() => (thetadataLog = null)} class="text-slate-400 hover:text-white text-[11px]">Schließen</button>
+							</div>
+							<pre class="font-mono text-[11px] text-slate-300 overflow-x-auto whitespace-pre-wrap max-h-48">{thetadataLog}</pre>
+						</div>
+					{/if}
+				</div>
+
+				<!-- Parquet File Explorer Table -->
+				<div class="rounded-xl border border-slate-800 bg-slate-900/90 p-5 shadow-sm">
+					<div class="flex items-center justify-between mb-3">
+						<div>
+							<h3 class="text-sm font-bold text-white flex items-center gap-2">
+								<HardDrive class="h-4 w-4 text-emerald-400" />
+								Vorhandene Parquet-Archive ({dataSymbol})
+							</h3>
+							<p class="text-xs text-slate-400 mt-0.5">
+								Übersicht aller partitionierten Jahres-Dateien in <code class="text-sky-300">historical_data/{dataSymbol}/parquet/</code>
+							</p>
+						</div>
+						<span class="text-xs font-mono text-slate-400">
+							{dataStatus?.parquet_files?.length || 0} Dateien
+						</span>
+					</div>
+
+					{#if !dataStatus?.parquet_files || dataStatus.parquet_files.length === 0}
+						<div class="rounded-lg border border-dashed border-slate-800 p-8 text-center text-slate-500">
+							<Database class="h-8 w-8 mx-auto mb-2 text-slate-600" />
+							<p class="text-sm font-medium">Noch keine Parquet-Dateien für {dataSymbol} vorhanden.</p>
+							<p class="text-xs mt-1">Lade oben deine Jahresdateien hoch oder starte die ThetaData Synchronisation.</p>
+						</div>
+					{:else}
+						<div class="overflow-x-auto rounded-lg border border-slate-800">
+							<table class="w-full text-left text-xs">
+								<thead class="bg-slate-950 text-[10px] uppercase text-slate-400 border-b border-slate-800">
+									<tr>
+										<th class="p-3">Dateiname</th>
+										<th class="p-3">Jahr</th>
+										<th class="p-3">Optionen-Zeilen</th>
+										<th class="p-3">Datumsbereich</th>
+										<th class="p-3">Dateigröße</th>
+										<th class="p-3">Zuletzt aktualisiert</th>
+									</tr>
+								</thead>
+								<tbody class="divide-y divide-slate-800 font-mono text-[11px]">
+									{#each dataStatus.parquet_files as f}
+										<tr class="hover:bg-slate-800/40">
+											<td class="p-3 font-sans font-medium text-slate-200 flex items-center gap-2">
+												<FileSpreadsheet class="h-4 w-4 text-sky-400 flex-shrink-0" />
+												<span>{f.filename}</span>
+											</td>
+											<td class="p-3 font-semibold text-white">{f.year || 'N/A'}</td>
+											<td class="p-3 font-bold text-sky-400">{(f.rows || 0).toLocaleString()}</td>
+											<td class="p-3 text-slate-300">
+												{#if f.min_date}
+													{f.min_date} &rarr; {f.max_date}
+												{:else}
+													-
+												{/if}
+											</td>
+											<td class="p-3 text-slate-300">{f.size_mb} MB</td>
+											<td class="p-3 text-slate-400 text-[10px]">{f.modified_at || '-'}</td>
+										</tr>
+									{/each}
+								</tbody>
+							</table>
+						</div>
+					{/if}
+
+					<!-- Underlying Index Info -->
+					{#if dataStatus?.index_file?.exists}
+						<div class="mt-4 rounded-lg border border-slate-800 bg-slate-950/70 p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+							<div class="flex items-center gap-3">
+								<div class="rounded-lg bg-emerald-500/10 p-2 text-emerald-400">
+									<Check class="h-4 w-4" />
+								</div>
+								<div>
+									<p class="font-semibold text-white">
+										Underlying Index Historie: <code class="text-emerald-300">{dataStatus.index_file.filename}</code>
+									</p>
+									<p class="text-[11px] text-slate-400 mt-0.5">
+										{dataStatus.index_file.trading_days} Handelstage ({dataStatus.index_file.min_date} &rarr; {dataStatus.index_file.max_date}) &bull; {dataStatus.index_file.size_mb} MB
+									</p>
+								</div>
+							</div>
+							<span class="text-[11px] text-emerald-400 font-medium bg-emerald-950/60 px-2.5 py-1 rounded border border-emerald-800/50">
+								Bereit für Backtests
+							</span>
+						</div>
+					{/if}
+				</div>
+			</div>
 		{/if}
 	</main>
 </div>
+

@@ -328,6 +328,7 @@ def main():
     parser.add_argument("--end-date", type=str, help="End Date in YYYY-MM-DD or YYYYMMDD format (default: same as start-date)")
     parser.add_argument("--symbol", type=str, default="SPX", help="Underlying ticker (default: SPX)")
     parser.add_argument("--creds-file", type=str, default="creds.txt", help="Path to credentials file (default: creds.txt)")
+    parser.add_argument("--dest-dir", type=str, default=None, help="Destination directory for parquet files (default: historical_data/<symbol>/parquet)")
     parser.add_argument("--div-yield", type=float, default=0.015, help="Annual dividend yield to use in Greeks calculation (default: 0.015 for SPX)")
     parser.add_argument("--mock", action="store_true", help="Run in mock mode to verify calculations and parquet schema offline")
     
@@ -373,7 +374,11 @@ def main():
         sys.exit(1)
         
     base_dir = os.path.dirname(os.path.abspath(__file__))
-    dest_dir = os.path.join(base_dir, "historical_data", args.symbol.upper(), "parquet")
+    if args.dest_dir:
+        dest_dir = os.path.abspath(args.dest_dir)
+    else:
+        dest_dir = os.path.join(base_dir, "historical_data", args.symbol.upper(), "parquet")
+
     
     print(f"=== ThetaData EOD Data Pull & Greeks Engine ===")
     print(f"Symbol:      {args.symbol.upper()}")
