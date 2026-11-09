@@ -116,6 +116,41 @@ def run_backtest(config: BacktestConfig):
                 "exit_reason": getattr(t, "exit_reason", "")
             })
 
+        # Track manual run in ExperimentStore so it permanently appears in the Leaderboard
+        try:
+            session_id = "studio_manual"
+            store.create_session("Studio Manual Runs", session_id=session_id)
+            legs_summary = " / ".join([
+                f"{l.action} {l.option_type} ({'Offset ' + str(int(l.strike_offset) if l.strike_offset.is_integer() else l.strike_offset) if l.strike_offset is not None else 'Delta ' + str(l.target_delta)})"
+                for l in config.legs
+            ])
+            hypo_text = f"{config.symbol} {legs_summary}"
+            rationale_parts = [
+                f"{config.start_date} bis {config.end_date}",
+                f"Sizing: {config.sizing_mode} ({(config.risk_pct*100):.1f}%)",
+                f"Margin: {config.margin_mode} (Max {(config.max_margin_usage_pct*100):.0f}%)"
+            ]
+            if config.entry_filters.custom_entry_rules:
+                rationale_parts.append(f"Entries: {'; '.join(config.entry_filters.custom_entry_rules)}")
+            if config.exit_rules.custom_exit_rules:
+                rationale_parts.append(f"Exits: {'; '.join(config.exit_rules.custom_exit_rules)}")
+
+            h_id = store.save_hypothesis(
+                session_id=session_id,
+                hypothesis_text=hypo_text,
+                rationale=" | ".join(rationale_parts)
+            )
+            store.save_run_result(
+                hypothesis_id=h_id,
+                config_dict=config.model_dump(),
+                policy_code=config.policy_code,
+                metrics=metrics,
+                closed_trades=closed_trades
+            )
+            metrics["hypothesis_id"] = h_id
+        except Exception as e:
+            logger.warning(f"Could not persist manual run to experiment store: {e}")
+
         return {
             "status": "SUCCESS",
             "metrics": metrics,
@@ -124,6 +159,60 @@ def run_backtest(config: BacktestConfig):
         }
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+def _load_saved_strategies_file() -> Dict[str, Any]:
+    paths = [
+        os.path.join(os.getenv("DATA_DIR", "/app/data"), "saved_strategies.json"),
+        "saved_strategies.json"
+    ]
+    for p in paths:
+        if os.path.exists(p):
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception as e:
+                logger.warning(f"Error reading {p}: {e}")
+    return {}
+
+def _save_saved_strategies_file(strategies: Dict[str, Any]):
+    paths = [
+        os.path.join(os.getenv("DATA_DIR", "/app/data"), "saved_strategies.json"),
+        "saved_strategies.json"
+    ]
+    target = None
+    for p in paths:
+        parent = os.path.dirname(os.path.abspath(p))
+        if os.path.exists(parent) and os.access(parent, os.W_OK):
+            target = p
+            break
+    if not target:
+        target = "saved_strategies.json"
+    with open(target, "w", encoding="utf-8") as f:
+        json.dump(strategies, f, indent=2, default=str)
+
+@app.get("/api/strategies/saved")
+def get_saved_strategies():
+    return _load_saved_strategies_file()
+
+class SaveStrategyRequest(BaseModel):
+    name: str
+    config: Dict[str, Any]
+
+@app.post("/api/strategies/saved")
+def save_strategy_endpoint(req: SaveStrategyRequest):
+    strats = _load_saved_strategies_file()
+    strats[req.name] = req.config
+    _save_saved_strategies_file(strats)
+    return {"status": "SUCCESS", "message": f"Strategy '{req.name}' saved.", "strategies": strats}
+
+@app.delete("/api/strategies/saved/{name}")
+def delete_strategy_endpoint(name: str):
+    strats = _load_saved_strategies_file()
+    if name in strats:
+        del strats[name]
+        _save_saved_strategies_file(strats)
+        return {"status": "SUCCESS", "message": f"Strategy '{name}' deleted.", "strategies": strats}
+    raise HTTPException(status_code=404, detail=f"Strategy '{name}' not found.")
 
 @app.post("/api/policies/validate")
 def validate_policy(req: PolicyValidationRequest):

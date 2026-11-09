@@ -220,13 +220,20 @@ class SignalEngine:
             
         # Calculate indicators
         # Pre-compute True Range if ATR is requested
-        if all_indicators["atr"] and "high" in df.columns and "low" in df.columns and "underlying_last" in df.columns:
-            prev_close = pl.col("underlying_last").shift(1)
-            tr_expr = pl.max_horizontal(
-                pl.col("high") - pl.col("low"),
-                (pl.col("high") - prev_close).abs(),
-                (pl.col("low") - prev_close).abs()
-            ).fill_null(pl.col("high") - pl.col("low"))
+        if all_indicators["atr"]:
+            if "high" in df.columns and "low" in df.columns and "underlying_last" in df.columns:
+                prev_close = pl.col("underlying_last").shift(1)
+                tr_expr = pl.max_horizontal(
+                    pl.col("high") - pl.col("low"),
+                    (pl.col("high") - prev_close).abs(),
+                    (pl.col("low") - prev_close).abs()
+                ).fill_null(pl.col("high") - pl.col("low"))
+            elif "underlying_last" in df.columns:
+                prev_close = pl.col("underlying_last").shift(1)
+                # Fallback when only EOD close price is available: absolute day-to-day price change
+                tr_expr = (pl.col("underlying_last") - prev_close).abs().fill_null(0.0)
+            else:
+                tr_expr = None
         else:
             tr_expr = None
             
@@ -243,7 +250,14 @@ class SignalEngine:
         # ATRs
         if tr_expr is not None:
             for p in all_indicators["atr"]:
-                with_cols.append(tr_expr.rolling_mean(window_size=p).alias(f"atr_{p}"))
+                atr_col = (
+                    tr_expr.rolling_mean(window_size=p)
+                    .backward_fill()
+                    .forward_fill()
+                    .fill_null(1.0)
+                )
+                atr_col = pl.when(atr_col <= 1e-6).then(1.0).otherwise(atr_col).alias(f"atr_{p}")
+                with_cols.append(atr_col)
                 
         # VIX indicators
         if "vix" in df.columns:

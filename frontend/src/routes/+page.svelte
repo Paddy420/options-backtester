@@ -28,7 +28,9 @@
 		Upload,
 		HardDrive,
 		FileSpreadsheet,
-		Zap
+		Zap,
+		Bookmark,
+		Save
 	} from 'lucide-svelte';
 
 	// Navigation Tabs
@@ -65,6 +67,14 @@
 	type PresetKey = 'BULL_PUT_SPREAD' | 'BEAR_CALL_SPREAD' | 'IRON_CONDOR' | 'STRANGLE' | 'NAKED_PUT' | 'CUSTOM';
 	let selectedPreset = $state<PresetKey>('BULL_PUT_SPREAD');
 
+	// Custom Saved Strategies
+	let savedStrategies = $state<Record<string, any>>({});
+	let selectedSavedStrategy = $state<string>('');
+	let isSaveModalOpen = $state(false);
+	let newStrategyName = $state('');
+	let isSavingStrategy = $state(false);
+	let saveFeedbackMessage = $state<string | null>(null);
+
 	// Option Legs Definition
 	interface OptionLeg {
 		action: 'BUY' | 'SELL';
@@ -80,6 +90,161 @@
 		{ action: 'SELL', option_type: 'P', mode: 'DELTA', target_delta: 0.20, target_dte: 30, contracts: 1 },
 		{ action: 'BUY', option_type: 'P', mode: 'OFFSET', strike_offset: -25, target_dte: 30, contracts: 1 }
 	]);
+
+	async function loadSavedStrategies() {
+		try {
+			const res = await fetch('/api/strategies/saved');
+			if (res.ok) {
+				const data = await res.json();
+				savedStrategies = data || {};
+			}
+		} catch (e) {
+			console.warn('Could not load saved strategies from backend:', e);
+		}
+	}
+
+	async function saveCurrentStrategy() {
+		if (!newStrategyName.trim() || isSavingStrategy) return;
+		isSavingStrategy = true;
+		const stratName = newStrategyName.trim();
+		const strategyData = {
+			symbol: 'SPX',
+			start_date: startDate,
+			end_date: endDate,
+			initial_capital: initialCapital,
+			slippage: slippage,
+			sizing_mode: sizingMode,
+			risk_pct: riskPct,
+			fixed_contracts: fixedContracts,
+			margin_mode: marginMode,
+			max_margin_usage_pct: maxMarginUsagePct,
+			earn_interest: earnInterest,
+			legs: legs.map((leg, idx) => ({
+				action: leg.action,
+				option_type: leg.option_type,
+				target_dte: leg.target_dte,
+				contracts: leg.contracts,
+				target_delta: (idx === 0 || leg.mode === 'DELTA' || leg.strike_offset === undefined) ? leg.target_delta : null,
+				strike_offset: (idx > 0 && leg.mode === 'OFFSET') ? leg.strike_offset : null
+			})),
+			entry_filters: {
+				weekdays: weekdays,
+				custom_entry_rules: customEntryRulesText.split('\n').map((s) => s.trim()).filter(Boolean)
+			},
+			exit_rules: {
+				profit_target_pct: profitTargetPct,
+				stop_loss_pct: stopLossPct,
+				dte_limit: dteLimit,
+				custom_exit_rules: customExitRulesText.split('\n').map((s) => s.trim()).filter(Boolean)
+			},
+			policy_code: policyCode.trim() ? policyCode.trim() : undefined
+		};
+
+		try {
+			const res = await fetch('/api/strategies/saved', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ name: stratName, config: strategyData })
+			});
+			if (res.ok) {
+				const data = await res.json();
+				savedStrategies = data.strategies || { ...savedStrategies, [stratName]: strategyData };
+				selectedSavedStrategy = stratName;
+				selectedPreset = 'CUSTOM';
+				isSaveModalOpen = false;
+				newStrategyName = '';
+				saveFeedbackMessage = `Strategie "${stratName}" gespeichert!`;
+				setTimeout(() => (saveFeedbackMessage = null), 4000);
+			} else {
+				alert('Fehler beim Speichern der Strategie.');
+			}
+		} catch (e) {
+			savedStrategies = { ...savedStrategies, [stratName]: strategyData };
+			selectedSavedStrategy = stratName;
+			selectedPreset = 'CUSTOM';
+			isSaveModalOpen = false;
+			newStrategyName = '';
+		} finally {
+			isSavingStrategy = false;
+		}
+	}
+
+	async function deleteSavedStrategy(name: string) {
+		if (!confirm(`Strategie "${name}" wirklich löschen?`)) return;
+		try {
+			const res = await fetch(`/api/strategies/saved/${encodeURIComponent(name)}`, {
+				method: 'DELETE'
+			});
+			if (res.ok) {
+				const data = await res.json();
+				savedStrategies = data.strategies;
+				if (selectedSavedStrategy === name) selectedSavedStrategy = '';
+			}
+		} catch (e) {
+			const copy = { ...savedStrategies };
+			delete copy[name];
+			savedStrategies = copy;
+			if (selectedSavedStrategy === name) selectedSavedStrategy = '';
+		}
+	}
+
+	function loadSavedStrategyIntoStudio(name: string) {
+		const strat = savedStrategies[name];
+		if (!strat) return;
+		selectedSavedStrategy = name;
+		selectedPreset = 'CUSTOM';
+
+		if (strat.start_date) startDate = strat.start_date;
+		if (strat.end_date) endDate = strat.end_date;
+		if (strat.initial_capital) initialCapital = strat.initial_capital;
+		if (strat.slippage !== undefined) slippage = strat.slippage;
+		if (strat.sizing_mode) sizingMode = strat.sizing_mode;
+		if (strat.risk_pct !== undefined) riskPct = strat.risk_pct;
+		if (strat.fixed_contracts !== undefined) fixedContracts = strat.fixed_contracts;
+		if (strat.margin_mode) marginMode = strat.margin_mode;
+		if (strat.max_margin_usage_pct !== undefined) maxMarginUsagePct = strat.max_margin_usage_pct;
+		if (strat.earn_interest !== undefined) earnInterest = strat.earn_interest;
+
+		if (strat.legs && Array.isArray(strat.legs) && strat.legs.length > 0) {
+			legs = strat.legs.map((l: any, i: number) => ({
+				action: l.action || 'BUY',
+				option_type: l.option_type || 'P',
+				mode: (i > 0 && l.strike_offset !== undefined && l.strike_offset !== null) ? 'OFFSET' : 'DELTA',
+				target_delta: l.target_delta ?? 0.20,
+				strike_offset: l.strike_offset ?? (l.option_type === 'C' ? 25 : -25),
+				target_dte: l.target_dte ?? 30,
+				contracts: l.contracts ?? 1
+			}));
+		}
+
+		if (strat.entry_filters?.weekdays) weekdays = strat.entry_filters.weekdays;
+		if (strat.entry_filters?.custom_entry_rules) {
+			customEntryRulesText = strat.entry_filters.custom_entry_rules.join('\n');
+		} else {
+			customEntryRulesText = '';
+		}
+
+		if (strat.exit_rules?.profit_target_pct !== undefined) profitTargetPct = strat.exit_rules.profit_target_pct;
+		if (strat.exit_rules?.stop_loss_pct !== undefined) stopLossPct = strat.exit_rules.stop_loss_pct;
+		if (strat.exit_rules?.dte_limit !== undefined) dteLimit = strat.exit_rules.dte_limit;
+		if (strat.exit_rules?.custom_exit_rules) {
+			customExitRulesText = strat.exit_rules.custom_exit_rules.join('\n');
+		} else {
+			customExitRulesText = '';
+		}
+
+		if (strat.policy_code) {
+			policyCode = strat.policy_code;
+			showPolicyEditor = true;
+			validatePolicyCode();
+		} else {
+			policyCode = '';
+			policyValidationStatus = null;
+		}
+
+		saveFeedbackMessage = `Strategie "${name}" geladen!`;
+		setTimeout(() => (saveFeedbackMessage = null), 3000);
+	}
 
 	function applyPreset(preset: PresetKey) {
 		selectedPreset = preset;
@@ -564,6 +729,7 @@
 					quote_date: r.quote_date || r.date,
 					total_equity: r.total_equity || r.equity || initialCapital
 				}));
+				loadTopExperiments();
 			} else {
 				const err = await res.json();
 				alert(`Backtest Fehler: ${err.detail || err.message}`);
@@ -686,6 +852,7 @@
 			} catch (_) {}
 		}
 		loadTopExperiments();
+		loadSavedStrategies();
 		loadDataStatus(dataSymbol);
 	});
 
@@ -1209,19 +1376,64 @@
 					<div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-900/90 p-3 shadow-lg">
 						<div class="flex items-center gap-3">
 							<div class="flex items-center gap-2">
-								<span class="text-xs font-semibold text-slate-400">Strategie-Preset:</span>
+								<span class="text-xs font-semibold text-slate-400">Strategie:</span>
 								<select
-									bind:value={selectedPreset}
-									onchange={() => applyPreset(selectedPreset)}
+									value={selectedSavedStrategy ? `SAVED:${selectedSavedStrategy}` : selectedPreset}
+									onchange={(e) => {
+										const val = (e.target as HTMLSelectElement).value;
+										if (val.startsWith('SAVED:')) {
+											loadSavedStrategyIntoStudio(val.replace('SAVED:', ''));
+										} else {
+											selectedSavedStrategy = '';
+											applyPreset(val as PresetKey);
+										}
+									}}
 									class="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs font-medium text-white focus:border-sky-500 focus:outline-none"
 								>
-									<option value="BULL_PUT_SPREAD">Bull Put Spread (Credit)</option>
-									<option value="BEAR_CALL_SPREAD">Bear Call Spread (Credit)</option>
-									<option value="IRON_CONDOR">Iron Condor (4 Legs)</option>
-									<option value="STRANGLE">Short Strangle (Naked Put & Call)</option>
-									<option value="NAKED_PUT">Naked Short Put</option>
-									<option value="CUSTOM">Benutzerdefiniert (Custom)</option>
+									<optgroup label="Standard-Presets">
+										<option value="BULL_PUT_SPREAD">Bull Put Spread (Credit)</option>
+										<option value="BEAR_CALL_SPREAD">Bear Call Spread (Credit)</option>
+										<option value="IRON_CONDOR">Iron Condor (4 Legs)</option>
+										<option value="STRANGLE">Short Strangle (Naked Put & Call)</option>
+										<option value="NAKED_PUT">Naked Short Put</option>
+										<option value="CUSTOM">Benutzerdefiniert (Custom)</option>
+									</optgroup>
+									{#if Object.keys(savedStrategies).length > 0}
+										<optgroup label="💾 Gespeicherte Strategien">
+											{#each Object.keys(savedStrategies) as name}
+												<option value={`SAVED:${name}`}>{name}</option>
+											{/each}
+										</optgroup>
+									{/if}
 								</select>
+
+								<button
+									onclick={() => {
+										newStrategyName = selectedSavedStrategy || '';
+										isSaveModalOpen = true;
+									}}
+									title="Aktuelle Strategie speichern"
+									class="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-200 transition"
+								>
+									<Bookmark class="h-3.5 w-3.5 text-sky-400" />
+									<span>Strategie speichern</span>
+								</button>
+
+								{#if selectedSavedStrategy}
+									<button
+										onclick={() => deleteSavedStrategy(selectedSavedStrategy)}
+										title={`Gespeicherte Strategie "${selectedSavedStrategy}" löschen`}
+										class="rounded-lg border border-slate-700 bg-slate-800 hover:bg-rose-950 hover:border-rose-700 p-1.5 text-slate-400 hover:text-rose-400 transition"
+									>
+										<Trash2 class="h-3.5 w-3.5" />
+									</button>
+								{/if}
+
+								{#if saveFeedbackMessage}
+									<span class="rounded bg-emerald-500/20 px-2 py-0.5 text-[11px] font-medium text-emerald-300 border border-emerald-500/30 animate-pulse">
+										{saveFeedbackMessage}
+									</span>
+								{/if}
 							</div>
 
 							{#if hasAgentModifications}
@@ -2749,6 +2961,60 @@
 							</span>
 						</div>
 					{/if}
+				</div>
+			</div>
+		{/if}
+
+		{#if isSaveModalOpen}
+			<div class="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
+				<div class="w-full max-w-md rounded-xl border border-slate-700 bg-slate-900 p-5 shadow-2xl">
+					<div class="flex items-center justify-between pb-3 border-b border-slate-800">
+						<div class="flex items-center gap-2">
+							<Bookmark class="h-5 w-5 text-sky-400" />
+							<h3 class="text-sm font-bold text-white">Strategie speichern</h3>
+						</div>
+						<button onclick={() => (isSaveModalOpen = false)} class="text-slate-400 hover:text-white">
+							<X class="h-4 w-4" />
+						</button>
+					</div>
+					<form onsubmit={(e) => { e.preventDefault(); saveCurrentStrategy(); }} class="mt-4 space-y-4">
+						<div>
+							<label class="block text-xs font-medium text-slate-300 mb-1" for="strategy-name-input">
+								Name der Strategie:
+							</label>
+							<input
+								id="strategy-name-input"
+								type="text"
+								bind:value={newStrategyName}
+								placeholder="z.B. Credit Spreads 20 13 mit roll"
+								class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white placeholder-slate-500 focus:border-sky-500 focus:outline-none"
+							/>
+						</div>
+
+						{#if savedStrategies[newStrategyName.trim()]}
+							<p class="text-[11px] text-amber-400 bg-amber-500/10 border border-amber-500/20 rounded-lg p-2.5">
+								⚠️ Eine Strategie mit diesem Namen existiert bereits. Beim Speichern wird sie überschrieben.
+							</p>
+						{/if}
+
+						<div class="flex justify-end gap-2 pt-2">
+							<button
+								type="button"
+								onclick={() => (isSaveModalOpen = false)}
+								class="rounded-lg border border-slate-700 px-3.5 py-1.5 text-xs font-semibold text-slate-300 hover:bg-slate-800"
+							>
+								Abbrechen
+							</button>
+							<button
+								type="submit"
+								disabled={!newStrategyName.trim() || isSavingStrategy}
+								class="flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-1.5 text-xs font-bold text-white hover:bg-sky-500 disabled:opacity-50 transition"
+							>
+								<Save class="h-3.5 w-3.5" />
+								<span>{isSavingStrategy ? 'Speichere...' : 'Speichern'}</span>
+							</button>
+						</div>
+					</form>
 				</div>
 			</div>
 		{/if}

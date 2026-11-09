@@ -137,7 +137,7 @@ class ExperimentStore:
         s_id = session_id or f"sess_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
         with self._get_connection() as conn:
             conn.execute(
-                "INSERT INTO sessions (id, goal_prompt, model) VALUES (?, ?, ?)",
+                "INSERT OR IGNORE INTO sessions (id, goal_prompt, model) VALUES (?, ?, ?)",
                 (s_id, goal_prompt, model)
             )
             conn.commit()
