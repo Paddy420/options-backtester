@@ -10,11 +10,13 @@ from dotenv import load_dotenv
 load_dotenv()
 
 # Try importing thetadatadx. If not present, warn but allow running mock mode
+THETADATA_IMPORT_ERROR = None
 try:
-    from thetadatadx import Credentials, Config, ThetaDataDxClient, all_greeks, Right
+    from thetadatadx import Credentials, Config, ThetaDataDxClient, all_greeks
     THETADATA_AVAILABLE = True
-except ImportError:
+except Exception as e:
     THETADATA_AVAILABLE = False
+    THETADATA_IMPORT_ERROR = str(e)
 
 
 def normalize_date_col(col_name):
@@ -372,7 +374,8 @@ def main():
         
     # Check library availability
     if not THETADATA_AVAILABLE and not args.mock:
-        print("Error: 'thetadatadx' package is not available. Please run with --mock or install the package first.")
+        err_detail = f" ({THETADATA_IMPORT_ERROR})" if THETADATA_IMPORT_ERROR else ""
+        print(f"Error: 'thetadatadx' package is not available{err_detail}. Please run with --mock or install the package first.")
         sys.exit(1)
         
     base_dir = os.path.dirname(os.path.abspath(__file__))
