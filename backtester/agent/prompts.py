@@ -47,12 +47,17 @@ Policy Code Guidelines:
 
 HYPOTHESIS_GENERATION_PROMPT = """Formulate an economic hypothesis to improve the options strategy based on the research objective.
 Objective: {goal}
+Baseline Strategy Configuration:
+{base_config}
+Exploration Focus Areas: {focus_areas}
 Parent Hypothesis (if any): {parent_hypothesis}
 Previous Performance Baseline (if any): {previous_metrics}
 
 Requirements:
 - Ground the hypothesis in economic market mechanisms (e.g. Volatility Risk Premium harvest, IV skew asymmetry, gamma risk mitigation near expiration).
-- Clearly define the rationale and the specific parameter or policy adjustments proposed.
+- Clearly define the rationale and the specific parameter or policy adjustments proposed in `suggested_changes`.
+- Take the baseline strategy into account and propose targeted modifications that advance the objective.
+- If specific focus areas are requested, prioritize mutating those parameters (e.g. strike deltas, dte, profit targets, indicators/filters, sizing).
 """
 
 CRITIQUE_PROMPT = """Analyze the completed backtest run and historical shock results:

@@ -64,24 +64,37 @@ class StrategyAgentOrchestrator:
 
     def _offline_fallback_response(self, prompt: str) -> str:
         """Deterministic offline mock when GEMINI_API_KEY is not set."""
-        if "economic hypothesis" in prompt.lower():
+        lower_p = prompt.lower()
+        if "economic hypothesis" in lower_p:
+            if "drawdown" in lower_p or "crash" in lower_p or "tail" in lower_p:
+                return json.dumps({
+                    "hypothesis_text": "Mitigate tail risk by filtering entries on VIX > 25 and tightening stop loss",
+                    "economic_rationale": "High IV expansion regimes lead to outsized gamma losses on short options.",
+                    "suggested_changes": {
+                        "exit_rules": {"stop_loss_pct": 1.5, "profit_target_pct": 0.5},
+                        "entry_filters": {"custom_entry_rules": ["vix < 25"]}
+                    }
+                })
+            elif "cagr" in lower_p or "rendite" in lower_p or "sharpe" in lower_p:
+                return json.dumps({
+                    "hypothesis_text": "Extend target DTE to 45 and short delta to 0.16 for smoother theta capture",
+                    "economic_rationale": "45 DTE options maximize the sweet spot of volatility premium decay with reduced gamma risk.",
+                    "suggested_changes": {
+                        "target_dte": 45,
+                        "exit_rules": {"profit_target_pct": 0.60, "dte_limit": 14}
+                    }
+                })
+            else:
+                return json.dumps({
+                    "hypothesis_text": "Optimize short delta to 0.16 and take profit at 50% to capture volatility risk premium",
+                    "economic_rationale": "Lower short delta provides a stronger statistical edge and reduces drawdown frequency.",
+                    "suggested_changes": {"profit_target_pct": 0.50, "risk_pct": 0.015}
+                })
+        elif "synthesize" in lower_p or "policy" in lower_p:
             return json.dumps({
-                "hypothesis_text": "Mitigate delta risk by rolling tested short puts down and out at 0.30 delta",
-                "economic_rationale": "Gamma risk explodes as short options move near the money; defending before IV spikes protects equity curve.",
-                "suggested_changes": {"risk_pct": 0.015, "profit_target_pct": 0.50}
-            })
-        elif "synthesize" in prompt.lower() or "policy" in prompt.lower():
-            return json.dumps({
-                "explanation": "Synthesized a DeltaTriggerRollPolicy defending short delta at 0.30 threshold.",
-                "config_overrides": {"risk_pct": 0.015},
-                "policy_code": """
-class AgentDeltaDefensePolicy:
-    def evaluate(self, trade, quote_date, chain, market_data):
-        for leg in trade.legs:
-            if leg.action == "SELL" and abs(leg.delta) >= 0.30:
-                return [RollTradeAction(action_type="RECENTER", target_dte=35, target_delta=0.20, min_roll_premium=0.20)]
-        return []
-"""
+                "explanation": "Synthesized strategy parameter updates aligning with economic hypothesis.",
+                "config_overrides": {"profit_target_pct": 0.50, "risk_pct": 0.015},
+                "policy_code": None
             })
         else:
             return """Strategy analysis complete. I recommend testing a delta roll at 0.30 delta to reduce tail drawdowns in high volatility regimes.
@@ -181,13 +194,17 @@ Return your response in clear markdown format.
         self,
         goal: str,
         parent_hypothesis: Optional[Dict[str, Any]] = None,
-        previous_metrics: Optional[Dict[str, Any]] = None
+        previous_metrics: Optional[Dict[str, Any]] = None,
+        base_config: Optional[Dict[str, Any]] = None,
+        focus_areas: Optional[List[str]] = None
     ) -> HypothesisProposal:
         """
-        Formulates an economic hypothesis based on the research objective and previous run results.
+        Formulates an economic hypothesis based on the research objective, baseline strategy, and previous run results.
         """
         prompt = HYPOTHESIS_GENERATION_PROMPT.format(
             goal=goal,
+            base_config=json.dumps(base_config or {}, default=str),
+            focus_areas=json.dumps(focus_areas or ["all"], default=str),
             parent_hypothesis=json.dumps(parent_hypothesis or {}, default=str),
             previous_metrics=json.dumps(previous_metrics or {}, default=str)
         )
@@ -203,7 +220,7 @@ Return your response in clear markdown format.
             return HypothesisProposal(
                 hypothesis_text=f"Adapt strategy for objective: {goal}",
                 economic_rationale="Empirical optimization of risk-reward ratio across volatility regimes.",
-                suggested_changes={"risk_pct": 0.015}
+                suggested_changes={"risk_pct": 0.015, "profit_target_pct": 0.50}
             )
 
     def synthesize_strategy(
@@ -301,19 +318,92 @@ Output JSON matching:
         base_config_dict: Dict[str, Any],
         max_iterations: int = 3,
         store: Optional[ExperimentStore] = None,
-        progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None
+        progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+        include_baseline: bool = False,
+        focus_areas: Optional[List[str]] = None
     ) -> List[Dict[str, Any]]:
         """
         Executes a closed-loop research cycle:
-        Hypothesize -> Synthesize/Validate -> Backtest & Stress Test -> Critique -> Persist -> Iterate
+        Baseline Run (optional) -> Hypothesize -> Synthesize/Validate -> Backtest & Stress Test -> Critique -> Persist -> Iterate
         """
         exp_store = store or ExperimentStore()
         stress_tester = ShockStressTester()
         history_results = []
 
+        valid_keys = set(BacktestConfig.model_fields.keys())
         current_parent_id = None
         last_metrics = None
         last_hypothesis = None
+        baseline_metrics = None
+
+        # 0. Optional Baseline Benchmark Execution
+        if include_baseline:
+            strat_name = base_config_dict.get("strategy_name") or "Ausgangs-Strategie"
+            if progress_callback:
+                progress_callback({
+                    "iteration": 0,
+                    "status": "BASELINE_RUN",
+                    "hypothesis": f"Ausgangsbasis: {strat_name}"
+                })
+
+            try:
+                clean_base_dict = {k: v for k, v in base_config_dict.items() if k in valid_keys}
+                base_cfg = BacktestConfig(**clean_base_dict)
+                engine = BacktestEngine(base_cfg)
+                daily_records, closed_trades = engine.run()
+                baseline_metrics = calculate_portfolio_metrics(daily_records, base_cfg.initial_capital)
+            except Exception as e:
+                logger.error(f"Baseline backtest run failed: {e}")
+                baseline_metrics = {"sharpe_ratio": 0.0, "total_return_pct": 0.0, "max_drawdown_pct": 100.0, "cagr": 0.0, "win_rate": 0.0}
+                closed_trades = []
+
+            baseline_hypo_id = exp_store.save_hypothesis(
+                session_id=session_id,
+                hypothesis_text=f"Ausgangsbasis: {strat_name}",
+                rationale="Unveränderte Ausgangs-Konfiguration als Performance-Benchmark für alle nachfolgenden Mutationen.",
+                parent_id=None,
+                generation=0
+            )
+            baseline_run_id = exp_store.save_run_result(
+                hypothesis_id=baseline_hypo_id,
+                config_dict=base_config_dict,
+                policy_code=base_config_dict.get("policy_code"),
+                metrics=baseline_metrics,
+                closed_trades=closed_trades,
+                shock_results=[]
+            )
+
+            base_summary = {
+                "iteration": 0,
+                "hypothesis_id": baseline_hypo_id,
+                "run_id": baseline_run_id,
+                "hypothesis": f"Ausgangs-Strategie: {strat_name}",
+                "rationale": "Unveränderte Ausgangskonfiguration als Referenzpunkt für alle Mutationen.",
+                "sharpe_ratio": baseline_metrics.get("sharpe_ratio", 0.0),
+                "cagr": baseline_metrics.get("cagr", 0.0),
+                "max_drawdown_pct": baseline_metrics.get("max_drawdown_pct", 0.0),
+                "win_rate": baseline_metrics.get("win_rate", 0.0),
+                "verdict": "BASELINE",
+                "is_baseline": True,
+                "policy_synthesized": False,
+                "config": base_config_dict,
+                "policy_code": base_config_dict.get("policy_code"),
+                "mutations": {},
+                "delta_vs_baseline": None
+            }
+            history_results.append(base_summary)
+            current_parent_id = baseline_hypo_id
+            last_metrics = baseline_metrics
+
+            if progress_callback:
+                progress_callback({
+                    "iteration": 0,
+                    "status": "BASELINE_COMPLETED",
+                    "hypothesis": f"Ausgangsbasis: {strat_name}",
+                    "sharpe": baseline_metrics.get("sharpe_ratio", 0.0),
+                    "cagr": baseline_metrics.get("cagr", 0.0),
+                    "max_drawdown_pct": baseline_metrics.get("max_drawdown_pct", 0.0)
+                })
 
         for iteration in range(max_iterations):
             step_info = {"iteration": iteration + 1, "status": "HYPOTHESIZING"}
@@ -324,14 +414,16 @@ Output JSON matching:
             hypo = self.generate_hypothesis(
                 goal=goal,
                 parent_hypothesis={"text": last_hypothesis.hypothesis_text} if last_hypothesis else None,
-                previous_metrics=last_metrics
+                previous_metrics=last_metrics,
+                base_config=base_config_dict,
+                focus_areas=focus_areas
             )
             hypo_id = exp_store.save_hypothesis(
                 session_id=session_id,
                 hypothesis_text=hypo.hypothesis_text,
                 rationale=hypo.economic_rationale,
                 parent_id=current_parent_id,
-                generation=iteration
+                generation=iteration + 1
             )
 
             # 2. Synthesize & Pre-Flight Check
@@ -339,9 +431,19 @@ Output JSON matching:
                 progress_callback({"iteration": iteration + 1, "status": "SYNTHESIZING", "hypothesis": hypo.hypothesis_text})
             synthesis = self.synthesize_strategy(hypo, base_config_dict)
 
-            # Merge overrides into config
+            # Merge overrides into config cleanly
             active_cfg_dict = dict(base_config_dict)
-            active_cfg_dict.update(synthesis.config_overrides)
+            for k, v in synthesis.config_overrides.items():
+                if k == "entry_filters" and isinstance(v, dict):
+                    merged_ef = dict(active_cfg_dict.get("entry_filters", {}))
+                    merged_ef.update(v)
+                    active_cfg_dict["entry_filters"] = merged_ef
+                elif k == "exit_rules" and isinstance(v, dict):
+                    merged_er = dict(active_cfg_dict.get("exit_rules", {}))
+                    merged_er.update(v)
+                    active_cfg_dict["exit_rules"] = merged_er
+                else:
+                    active_cfg_dict[k] = v
             if synthesis.policy_code:
                 active_cfg_dict["policy_code"] = synthesis.policy_code
 
@@ -350,13 +452,14 @@ Output JSON matching:
                 progress_callback({"iteration": iteration + 1, "status": "RUNNING_BACKTEST"})
 
             try:
-                cfg = BacktestConfig(**active_cfg_dict)
+                clean_active_dict = {k: v for k, v in active_cfg_dict.items() if k in valid_keys}
+                cfg = BacktestConfig(**clean_active_dict)
                 engine = BacktestEngine(cfg)
                 daily_records, closed_trades = engine.run()
                 metrics = calculate_portfolio_metrics(daily_records, cfg.initial_capital)
             except Exception as e:
                 logger.error(f"Backtest iteration {iteration + 1} failed: {e}")
-                metrics = {"sharpe_ratio": 0.0, "total_return_pct": 0.0, "max_drawdown_pct": 100.0}
+                metrics = {"sharpe_ratio": 0.0, "total_return_pct": 0.0, "max_drawdown_pct": 100.0, "cagr": 0.0, "win_rate": 0.0}
                 closed_trades = []
 
             # 4. Stress Test
@@ -389,6 +492,15 @@ Output JSON matching:
                 loss_trades=loss_trades
             )
 
+            delta_vs_baseline = None
+            if baseline_metrics:
+                delta_vs_baseline = {
+                    "sharpe": round(metrics.get("sharpe_ratio", 0.0) - baseline_metrics.get("sharpe_ratio", 0.0), 3),
+                    "cagr": round(metrics.get("cagr", 0.0) - baseline_metrics.get("cagr", 0.0), 2),
+                    "max_dd": round(metrics.get("max_drawdown_pct", 0.0) - baseline_metrics.get("max_drawdown_pct", 0.0), 2),
+                    "win_rate": round(metrics.get("win_rate", 0.0) - baseline_metrics.get("win_rate", 0.0), 3)
+                }
+
             result_summary = {
                 "iteration": iteration + 1,
                 "hypothesis_id": hypo_id,
@@ -400,7 +512,12 @@ Output JSON matching:
                 "max_drawdown_pct": metrics.get("max_drawdown_pct", 0.0),
                 "win_rate": metrics.get("win_rate", 0.0),
                 "verdict": critique.verdict,
-                "policy_synthesized": synthesis.policy_code is not None
+                "policy_synthesized": synthesis.policy_code is not None,
+                "config": active_cfg_dict,
+                "policy_code": synthesis.policy_code,
+                "mutations": synthesis.config_overrides,
+                "delta_vs_baseline": delta_vs_baseline,
+                "is_baseline": False
             }
             history_results.append(result_summary)
 

@@ -30,7 +30,13 @@
 		FileSpreadsheet,
 		Zap,
 		Bookmark,
-		Save
+		Save,
+		Compass,
+		Target,
+		Settings2,
+		ArrowRight,
+		History,
+		Info
 	} from 'lucide-svelte';
 
 	// Navigation Tabs
@@ -103,11 +109,19 @@
 		}
 	}
 
+	let strategyToSaveOverride = $state<any>(null);
+
+	function openSaveModalForConfig(config: any, defaultName?: string) {
+		strategyToSaveOverride = config;
+		newStrategyName = defaultName || '';
+		isSaveModalOpen = true;
+	}
+
 	async function saveCurrentStrategy() {
 		if (!newStrategyName.trim() || isSavingStrategy) return;
 		isSavingStrategy = true;
 		const stratName = newStrategyName.trim();
-		const strategyData = {
+		const strategyData = strategyToSaveOverride ? { ...strategyToSaveOverride } : {
 			symbol: 'SPX',
 			start_date: startDate,
 			end_date: endDate,
@@ -152,6 +166,7 @@
 				selectedSavedStrategy = stratName;
 				selectedPreset = 'CUSTOM';
 				isSaveModalOpen = false;
+				strategyToSaveOverride = null;
 				newStrategyName = '';
 				saveFeedbackMessage = `Strategie "${stratName}" gespeichert!`;
 				setTimeout(() => (saveFeedbackMessage = null), 4000);
@@ -163,6 +178,7 @@
 			selectedSavedStrategy = stratName;
 			selectedPreset = 'CUSTOM';
 			isSaveModalOpen = false;
+			strategyToSaveOverride = null;
 			newStrategyName = '';
 		} finally {
 			isSavingStrategy = false;
@@ -749,6 +765,261 @@
 	let sweepStatus = $state('Bereit');
 	let sweepLogs = $state<any[]>([]);
 	let sweepResults = $state<any[]>([]);
+	let sweepWs = $state<WebSocket | null>(null);
+	let showSweepLogs = $state(false);
+
+	type LabBaselineSource = 'studio' | 'saved' | 'preset' | 'experiment';
+	let labBaselineSource = $state<LabBaselineSource>('studio');
+	let labSelectedSavedName = $state<string>('');
+	let labSelectedPreset = $state<PresetKey>('BULL_PUT_SPREAD');
+	let labSelectedExpId = $state<number | null>(null);
+	let labIncludeBaseline = $state<boolean>(true);
+	let labFocusAreas = $state<string[]>(['deltas', 'dte', 'exit_rules', 'filters']);
+
+	const researchGoalPresets = [
+		{
+			id: 'sharpe',
+			label: '🎯 Sharpe Maximieren',
+			prompt: 'Optimiere SPX Spreads für maximale Sharpe Ratio (> 1.5) und Glättung der Drawdowns.'
+		},
+		{
+			id: 'drawdown',
+			label: '🛡️ Crash- & Tail-Schutz',
+			prompt: 'Minimiere Max Drawdown (< 8%) und schütze gegen Vol-Spikes bei Marktschocks (COVID/Volmageddon).'
+		},
+		{
+			id: 'cagr',
+			label: '📈 Rendite / CAGR Steigern',
+			prompt: 'Maximiere jährliche Rendite (CAGR > 20%) durch optimierte Delta- und Strike-Wahl.'
+		},
+		{
+			id: 'timing',
+			label: '⏱️ Optimales Exit-Timing',
+			prompt: 'Finde die profitabelste Kombination aus Profit Target %, Stop Loss % und Restlaufzeit (DTE Exit).'
+		},
+		{
+			id: 'filters',
+			label: '🔍 Markt- & VIX-Filter',
+			prompt: 'Finde profitable Entry-Filter mit VIX-Regime (vix < 25), Trend (SMA 50/200) und Volatilität (ATR).'
+		}
+	];
+
+	function applyGoalPreset(prompt: string) {
+		researchGoal = prompt;
+	}
+
+	function toggleFocusArea(area: string) {
+		if (labFocusAreas.includes(area)) {
+			if (labFocusAreas.length > 1) {
+				labFocusAreas = labFocusAreas.filter((a) => a !== area);
+			}
+		} else {
+			labFocusAreas = [...labFocusAreas, area];
+		}
+	}
+
+	function getEffectiveLabBaseline() {
+		if (labBaselineSource === 'saved' && labSelectedSavedName && savedStrategies[labSelectedSavedName]) {
+			const s = savedStrategies[labSelectedSavedName];
+			return {
+				name: labSelectedSavedName,
+				sourceLabel: `Gespeicherte Strategie: ${labSelectedSavedName}`,
+				symbol: s.symbol || dataSymbol,
+				startDate: s.start_date || startDate,
+				endDate: s.end_date || endDate,
+				initialCapital: s.initial_capital ?? initialCapital,
+				slippage: s.slippage ?? slippage,
+				sizingMode: s.sizing_mode ?? sizingMode,
+				riskPct: s.risk_pct ?? riskPct,
+				fixedContracts: s.fixed_contracts ?? fixedContracts,
+				marginMode: s.margin_mode ?? marginMode,
+				maxMarginUsagePct: s.max_margin_usage_pct ?? maxMarginUsagePct,
+				earnInterest: s.earn_interest ?? earnInterest,
+				legs: (s.legs && s.legs.length > 0) ? s.legs : legs,
+				weekdays: s.entry_filters?.weekdays || weekdays,
+				customEntryRules: s.entry_filters?.custom_entry_rules || [],
+				profitTargetPct: s.exit_rules?.profit_target_pct ?? profitTargetPct,
+				stopLossPct: s.exit_rules?.stop_loss_pct ?? stopLossPct,
+				dteLimit: s.exit_rules?.dte_limit ?? dteLimit,
+				customExitRules: s.exit_rules?.custom_exit_rules || [],
+				policyCode: s.policy_code || ''
+			};
+		}
+
+		if (labBaselineSource === 'preset') {
+			let presetLegs: OptionLeg[] = [];
+			let tp = 0.5;
+			let sl = 2.0;
+			if (labSelectedPreset === 'BULL_PUT_SPREAD') {
+				presetLegs = [
+					{ action: 'SELL', option_type: 'P', mode: 'DELTA', target_delta: 0.20, target_dte: 30, contracts: 1 },
+					{ action: 'BUY', option_type: 'P', mode: 'OFFSET', strike_offset: -25, target_dte: 30, contracts: 1 }
+				];
+			} else if (labSelectedPreset === 'BEAR_CALL_SPREAD') {
+				presetLegs = [
+					{ action: 'SELL', option_type: 'C', mode: 'DELTA', target_delta: 0.20, target_dte: 30, contracts: 1 },
+					{ action: 'BUY', option_type: 'C', mode: 'OFFSET', strike_offset: 25, target_dte: 30, contracts: 1 }
+				];
+			} else if (labSelectedPreset === 'IRON_CONDOR') {
+				presetLegs = [
+					{ action: 'SELL', option_type: 'P', mode: 'DELTA', target_delta: 0.15, target_dte: 45, contracts: 1 },
+					{ action: 'BUY', option_type: 'P', mode: 'OFFSET', strike_offset: -25, target_dte: 45, contracts: 1 },
+					{ action: 'SELL', option_type: 'C', mode: 'DELTA', target_delta: 0.15, target_dte: 45, contracts: 1 },
+					{ action: 'BUY', option_type: 'C', mode: 'OFFSET', strike_offset: 25, target_dte: 45, contracts: 1 }
+				];
+			} else if (labSelectedPreset === 'STRANGLE') {
+				presetLegs = [
+					{ action: 'SELL', option_type: 'P', mode: 'DELTA', target_delta: 0.16, target_dte: 45, contracts: 1 },
+					{ action: 'SELL', option_type: 'C', mode: 'DELTA', target_delta: 0.16, target_dte: 45, contracts: 1 }
+				];
+				sl = 2.5;
+			} else if (labSelectedPreset === 'NAKED_PUT') {
+				presetLegs = [
+					{ action: 'SELL', option_type: 'P', mode: 'DELTA', target_delta: 0.20, target_dte: 30, contracts: 1 }
+				];
+				sl = 2.5;
+			}
+			return {
+				name: `Preset: ${labSelectedPreset.replace(/_/g, ' ')}`,
+				sourceLabel: 'Standard-Preset',
+				symbol: dataSymbol,
+				startDate,
+				endDate,
+				initialCapital,
+				slippage,
+				sizingMode,
+				riskPct,
+				fixedContracts,
+				marginMode,
+				maxMarginUsagePct,
+				earnInterest,
+				legs: presetLegs,
+				weekdays,
+				customEntryRules: [],
+				profitTargetPct: tp,
+				stopLossPct: sl,
+				dteLimit: 21,
+				customExitRules: [],
+				policyCode: ''
+			};
+		}
+
+		if (labBaselineSource === 'experiment' && labSelectedExpId) {
+			const exp = topExperiments.find((e) => e.id === labSelectedExpId);
+			if (exp && exp.config) {
+				const c = exp.config;
+				return {
+					name: exp.hypothesis_text?.slice(0, 45) || `Experiment #${exp.id}`,
+					sourceLabel: `Leaderboard (Gen ${exp.generation ?? '?'})`,
+					symbol: dataSymbol,
+					startDate: c.start_date || startDate,
+					endDate: c.end_date || endDate,
+					initialCapital: c.initial_capital ?? initialCapital,
+					slippage: c.slippage ?? slippage,
+					sizingMode: c.sizing_mode ?? sizingMode,
+					riskPct: c.risk_pct ?? riskPct,
+					fixedContracts: c.fixed_contracts ?? fixedContracts,
+					marginMode: c.margin_mode ?? marginMode,
+					maxMarginUsagePct: c.max_margin_usage_pct ?? maxMarginUsagePct,
+					earnInterest: c.earn_interest ?? earnInterest,
+					legs: (c.legs && c.legs.length > 0) ? c.legs : legs,
+					weekdays: c.entry_filters?.weekdays || weekdays,
+					customEntryRules: c.entry_filters?.custom_entry_rules || [],
+					profitTargetPct: c.exit_rules?.profit_target_pct ?? profitTargetPct,
+					stopLossPct: c.exit_rules?.stop_loss_pct ?? stopLossPct,
+					dteLimit: c.exit_rules?.dte_limit ?? dteLimit,
+					customExitRules: c.exit_rules?.custom_exit_rules || [],
+					policyCode: c.policy_code || exp.policy_code || ''
+				};
+			}
+		}
+
+		// Default: Studio
+		return {
+			name: selectedSavedStrategy || (selectedPreset !== 'CUSTOM' ? selectedPreset.replace(/_/g, ' ') : 'Aktuelle Studio-Strategie'),
+			sourceLabel: selectedSavedStrategy ? `Studio (Gespeichert: ${selectedSavedStrategy})` : 'Aktuelle Studio-Konfiguration',
+			symbol: dataSymbol,
+			startDate,
+			endDate,
+			initialCapital,
+			slippage,
+			sizingMode,
+			riskPct,
+			fixedContracts,
+			marginMode,
+			maxMarginUsagePct,
+			earnInterest,
+			legs: $state.snapshot(legs),
+			weekdays: $state.snapshot(weekdays),
+			customEntryRules: customEntryRulesText.split('\n').map((s) => s.trim()).filter(Boolean),
+			profitTargetPct,
+			stopLossPct,
+			dteLimit,
+			customExitRules: customExitRulesText.split('\n').map((s) => s.trim()).filter(Boolean),
+			policyCode
+		};
+	}
+
+	let effectiveBaseline = $derived.by(() => getEffectiveLabBaseline());
+
+	$effect(() => {
+		const keys = Object.keys(savedStrategies);
+		if (keys.length > 0 && (!labSelectedSavedName || !savedStrategies[labSelectedSavedName])) {
+			labSelectedSavedName = keys[0];
+		}
+	});
+
+	$effect(() => {
+		if (topExperiments.length > 0 && labSelectedExpId === null) {
+			labSelectedExpId = topExperiments[0].id;
+		}
+	});
+
+	function loadLabBaselineIntoStudio() {
+		const b = getEffectiveLabBaseline();
+		startDate = b.startDate;
+		endDate = b.endDate;
+		initialCapital = b.initialCapital;
+		slippage = b.slippage;
+		sizingMode = b.sizingMode;
+		riskPct = b.riskPct;
+		fixedContracts = b.fixedContracts;
+		marginMode = b.marginMode;
+		maxMarginUsagePct = b.maxMarginUsagePct;
+		earnInterest = b.earnInterest;
+		legs = b.legs.map((l: any, i: number) => ({
+			action: l.action || 'BUY',
+			option_type: l.option_type || 'P',
+			mode: (i > 0 && l.strike_offset !== undefined && l.strike_offset !== null) ? 'OFFSET' : 'DELTA',
+			target_delta: l.target_delta ?? 0.20,
+			strike_offset: l.strike_offset ?? (l.option_type === 'C' ? 25 : -25),
+			target_dte: l.target_dte ?? 30,
+			contracts: l.contracts ?? 1
+		}));
+		weekdays = [...b.weekdays];
+		customEntryRulesText = (b.customEntryRules || []).join('\n');
+		profitTargetPct = b.profitTargetPct;
+		stopLossPct = b.stopLossPct;
+		dteLimit = b.dteLimit;
+		customExitRulesText = (b.customExitRules || []).join('\n');
+		policyCode = b.policyCode || '';
+		switchTab('studio');
+	}
+
+	function setMutationAsBaseline(r: any) {
+		loadExperimentIntoStudio({ hypothesis_text: r.hypothesis, config: r.config, policy_code: r.policy_code });
+		labBaselineSource = 'studio';
+		sweepStatus = `Mutation aus Gen ${r.iteration} als neue Ausgangsbasis gesetzt!`;
+	}
+
+	function stopSweep() {
+		if (sweepWs) {
+			sweepWs.close();
+			sweepWs = null;
+		}
+		isSweeping = false;
+		sweepStatus = 'Forschung vom Benutzer gestoppt.';
+	}
 
 	function startSweepWebSocket() {
 		isSweeping = true;
@@ -759,23 +1030,46 @@
 		const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
 		const wsUrl = `${protocol}//${window.location.host}/ws/research/sweep`;
 		const ws = new WebSocket(wsUrl);
+		sweepWs = ws;
+
+		const baselineCfg = getEffectiveLabBaseline();
+		const basePayload = {
+			strategy_name: baselineCfg.name,
+			start_date: baselineCfg.startDate,
+			end_date: baselineCfg.endDate,
+			initial_capital: baselineCfg.initialCapital,
+			slippage: baselineCfg.slippage,
+			sizing_mode: baselineCfg.sizingMode,
+			risk_pct: baselineCfg.riskPct,
+			fixed_contracts: baselineCfg.fixedContracts,
+			margin_mode: baselineCfg.marginMode,
+			max_margin_usage_pct: baselineCfg.maxMarginUsagePct,
+			earn_interest: baselineCfg.earnInterest,
+			index_file_path: `historical_data/${baselineCfg.symbol}/spx_index_history.parquet`,
+			options_dir: `historical_data/${baselineCfg.symbol}/parquet`,
+			legs: baselineCfg.legs,
+			entry_filters: {
+				weekdays: baselineCfg.weekdays,
+				custom_entry_rules: baselineCfg.customEntryRules
+			},
+			exit_rules: {
+				profit_target_pct: baselineCfg.profitTargetPct,
+				stop_loss_pct: baselineCfg.stopLossPct,
+				dte_limit: baselineCfg.dteLimit,
+				custom_exit_rules: baselineCfg.customExitRules
+			},
+			policy_code: baselineCfg.policyCode ? baselineCfg.policyCode : undefined
+		};
 
 		ws.onopen = () => {
-			sweepStatus = 'Verbindung hergestellt. Sende Forschungsauftrag...';
+			sweepStatus = 'Verbindung hergestellt. Sende Forschungsauftrag & Ausgangsbasis...';
 			ws.send(
 				JSON.stringify({
 					goal_prompt: researchGoal,
 					max_iterations: maxIterations,
-					base_config: {
-						start_date: startDate,
-						end_date: endDate,
-						initial_capital: initialCapital,
-						slippage: slippage,
-						index_file_path: 'historical_data/SPX/spx_index_history.parquet',
-						options_dir: 'historical_data/SPX/parquet',
-						legs: legs,
-						risk_pct: riskPct
-					}
+					include_baseline: labIncludeBaseline,
+					focus_areas: labFocusAreas,
+					base_config: basePayload
 				})
 			);
 		};
@@ -783,17 +1077,25 @@
 		ws.onmessage = (event) => {
 			const msg = JSON.parse(event.data);
 			if (msg.type === 'PROGRESS') {
-				sweepStatus = `Iteration ${msg.data.iteration || ''}: ${msg.data.status || ''} ${msg.data.hypothesis ? '- ' + msg.data.hypothesis : ''}`;
+				if (msg.data.status === 'BASELINE_RUN') {
+					sweepStatus = `Führe Benchmark der Ausgangs-Strategie aus...`;
+				} else if (msg.data.status === 'BASELINE_COMPLETED') {
+					sweepStatus = `Ausgangs-Benchmark abgeschlossen (Sharpe: ${msg.data.sharpe?.toFixed(2) || '0.00'})! Starte Mutation...`;
+				} else {
+					sweepStatus = `Gen ${msg.data.iteration || ''}: ${msg.data.status || ''} ${msg.data.hypothesis ? '- ' + msg.data.hypothesis : ''}`;
+				}
 				sweepLogs.push(msg.data);
 			} else if (msg.type === 'COMPLETED') {
 				sweepStatus = 'Forschungszyklus erfolgreich abgeschlossen!';
 				sweepResults = msg.results || [];
 				isSweeping = false;
+				sweepWs = null;
 				loadTopExperiments();
 				ws.close();
 			} else if (msg.type === 'ERROR') {
 				sweepStatus = `Fehler: ${msg.error}`;
 				isSweeping = false;
+				sweepWs = null;
 				ws.close();
 			}
 		};
@@ -801,6 +1103,7 @@
 		ws.onerror = () => {
 			sweepStatus = `WebSocket Fehler.`;
 			isSweeping = false;
+			sweepWs = null;
 		};
 	}
 
@@ -2333,54 +2636,348 @@
 			</div>
 		{:else if activeTab === 'lab'}
 			<!-- Tab 2: Autonomous Research Lab -->
-			<div class="w-full flex flex-col space-y-5 max-w-5xl mx-auto pb-16">
-				<div class="rounded-xl border border-slate-800 bg-slate-900/80 p-5 shadow-xl">
-					<div class="flex items-center gap-2 border-b border-slate-800 pb-3 mb-4">
-						<Sparkles class="h-5 w-5 text-sky-400" />
+			<div class="w-full flex flex-col space-y-6 max-w-5xl mx-auto pb-16">
+
+				<!-- Lab Hero / Header Banner -->
+				<div class="rounded-xl border border-slate-800 bg-slate-900/90 p-5 shadow-xl">
+					<div class="flex items-center justify-between border-b border-slate-800 pb-3 mb-5">
+						<div class="flex items-center gap-3">
+							<div class="flex h-10 w-10 items-center justify-center rounded-xl bg-sky-500/10 text-sky-400 border border-sky-500/20 shadow-inner">
+								<Sparkles class="h-5 w-5" />
+							</div>
+							<div>
+								<div class="flex items-center gap-2">
+									<h2 class="text-base font-bold text-white tracking-tight">Autonomes Forschungs-Labor</h2>
+									<span class="rounded bg-sky-500/10 px-2 py-0.5 text-[10px] font-semibold text-sky-400 border border-sky-500/20">
+										Evolutionäre Mutationen
+									</span>
+								</div>
+								<p class="text-xs text-slate-400 mt-0.5">
+									Wähle eine Ausgangsstrategie als Fundament. Der LLM-Agent formuliert ökonomische Hypothesen, mutiert Hebel und validiert jede Generation im Gauntlet-Stresstest.
+								</p>
+							</div>
+						</div>
+					</div>
+
+					<!-- STEP 1: Ausgangsbasis / Starting Strategy Selection -->
+					<div class="rounded-xl border border-slate-800 bg-slate-950/70 p-4 mb-5">
+						<div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+							<div class="flex items-center gap-2">
+								<Compass class="h-4 w-4 text-sky-400" />
+								<span class="text-xs font-bold uppercase tracking-wider text-slate-200">1. Ausgangspunkt / Basis-Strategie festlegen</span>
+							</div>
+
+							<!-- Source Segmented Pills -->
+							<div class="flex items-center gap-1 bg-slate-900 p-1 rounded-lg border border-slate-800 text-[11px]">
+								<button
+									type="button"
+									onclick={() => (labBaselineSource = 'studio')}
+									class="flex items-center gap-1.5 px-2.5 py-1 rounded-md transition {labBaselineSource === 'studio' ? 'bg-sky-600 text-white font-semibold shadow-sm' : 'text-slate-400 hover:text-white'}"
+								>
+									<Sliders class="h-3 w-3" />
+									<span>Aktuelles Studio</span>
+								</button>
+								<button
+									type="button"
+									onclick={() => (labBaselineSource = 'saved')}
+									class="flex items-center gap-1.5 px-2.5 py-1 rounded-md transition {labBaselineSource === 'saved' ? 'bg-sky-600 text-white font-semibold shadow-sm' : 'text-slate-400 hover:text-white'}"
+								>
+									<Bookmark class="h-3 w-3" />
+									<span>Gespeicherte ({Object.keys(savedStrategies).length})</span>
+								</button>
+								<button
+									type="button"
+									onclick={() => (labBaselineSource = 'preset')}
+									class="flex items-center gap-1.5 px-2.5 py-1 rounded-md transition {labBaselineSource === 'preset' ? 'bg-sky-600 text-white font-semibold shadow-sm' : 'text-slate-400 hover:text-white'}"
+								>
+									<Layers class="h-3 w-3" />
+									<span>Standard-Preset</span>
+								</button>
+								<button
+									type="button"
+									onclick={() => (labBaselineSource = 'experiment')}
+									class="flex items-center gap-1.5 px-2.5 py-1 rounded-md transition {labBaselineSource === 'experiment' ? 'bg-sky-600 text-white font-semibold shadow-sm' : 'text-slate-400 hover:text-white'}"
+								>
+									<Flame class="h-3 w-3" />
+									<span>Aus Leaderboard</span>
+								</button>
+							</div>
+						</div>
+
+						<!-- Specific Source Sub-Selection Controls -->
+						{#if labBaselineSource === 'saved'}
+							<div class="mb-3 p-2.5 rounded-lg bg-slate-900/90 border border-slate-800 flex items-center justify-between gap-3">
+								<div class="flex items-center gap-2 flex-1">
+									<label class="text-[11px] font-medium text-slate-300 whitespace-nowrap" for="lab-saved-strategy-select">Strategie wählen:</label>
+									{#if Object.keys(savedStrategies).length > 0}
+										<select
+											id="lab-saved-strategy-select"
+											bind:value={labSelectedSavedName}
+											class="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white focus:border-sky-500 focus:outline-none"
+										>
+											{#each Object.keys(savedStrategies) as name}
+												<option value={name}>{name}</option>
+											{/each}
+										</select>
+									{:else}
+										<span class="text-xs text-amber-400 italic">
+											Noch keine Strategien gespeichert. Speichere im Studio eine Strategie mit 'Strategie speichern' oder wähle ein Preset.
+										</span>
+									{/if}
+								</div>
+							</div>
+						{:else if labBaselineSource === 'preset'}
+							<div class="mb-3 p-2.5 rounded-lg bg-slate-900/90 border border-slate-800 flex flex-wrap items-center gap-2">
+								<span class="text-[11px] font-medium text-slate-300">Preset:</span>
+								{#each [
+									{ id: 'BULL_PUT_SPREAD', label: 'Bull Put Spread' },
+									{ id: 'BEAR_CALL_SPREAD', label: 'Bear Call Spread' },
+									{ id: 'IRON_CONDOR', label: 'Iron Condor' },
+									{ id: 'STRANGLE', label: 'Strangle' },
+									{ id: 'NAKED_PUT', label: 'Naked Put' }
+								] as p}
+									<button
+										type="button"
+										onclick={() => (labSelectedPreset = p.id as any)}
+										class="rounded px-2.5 py-1 text-xs transition {labSelectedPreset === p.id ? 'bg-sky-600 font-semibold text-white shadow-sm' : 'bg-slate-800 text-slate-400 hover:text-white'}"
+									>
+										{p.label}
+									</button>
+								{/each}
+							</div>
+						{:else if labBaselineSource === 'experiment'}
+							<div class="mb-3 p-2.5 rounded-lg bg-slate-900/90 border border-slate-800 flex items-center justify-between gap-3">
+								<div class="flex items-center gap-2 flex-1">
+									<label class="text-[11px] font-medium text-slate-300 whitespace-nowrap" for="lab-experiment-select">Experiment als Ausgangspunkt:</label>
+									{#if topExperiments.length > 0}
+										<select
+											id="lab-experiment-select"
+											bind:value={labSelectedExpId}
+											class="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white focus:border-sky-500 focus:outline-none font-mono"
+										>
+											{#each topExperiments as exp}
+												<option value={exp.id}>
+													#{exp.id} [Sharpe {exp.sharpe_ratio?.toFixed(2)} | CAGR {exp.cagr?.toFixed(1)}%] - {exp.hypothesis_text?.slice(0, 60)}...
+												</option>
+											{/each}
+										</select>
+									{:else}
+										<span class="text-xs text-slate-400 italic">Noch keine Experimente im Leaderboard gefunden.</span>
+									{/if}
+								</div>
+							</div>
+						{/if}
+
+						<!-- Selected Baseline Interactive Card -->
+						<div class="rounded-lg border border-sky-500/20 bg-sky-950/10 p-3.5">
+							<div class="flex items-center justify-between mb-3 border-b border-slate-800/80 pb-2.5">
+								<div class="flex items-center gap-2">
+									<span class="rounded bg-sky-500/20 px-2 py-0.5 text-[10px] font-bold text-sky-400 border border-sky-500/30">
+										{effectiveBaseline.sourceLabel}
+									</span>
+									<h4 class="text-xs font-bold text-white flex items-center gap-1.5">
+										<span>{effectiveBaseline.name}</span>
+									</h4>
+								</div>
+								<div class="flex items-center gap-2">
+									{#if labBaselineSource === 'studio'}
+										<button
+											type="button"
+											onclick={() => { labBaselineSource = 'studio'; }}
+											title="Aktuelle Studio-Werte synchronisieren"
+											class="flex items-center gap-1 rounded bg-slate-800 hover:bg-slate-700 px-2 py-1 text-[11px] text-slate-300 transition"
+										>
+											<RefreshCw class="h-3 w-3 text-sky-400" />
+											<span>Sync Studio</span>
+										</button>
+									{/if}
+									<button
+										type="button"
+										onclick={loadLabBaselineIntoStudio}
+										title="Diese Konfiguration ins Studio laden und dort anpassen / testen"
+										class="flex items-center gap-1 rounded bg-sky-600/30 hover:bg-sky-600 px-2.5 py-1 text-[11px] font-medium text-sky-300 hover:text-white transition"
+									>
+										<Sliders class="h-3 w-3" />
+										<span>Im Studio ansehen & bearbeiten</span>
+									</button>
+								</div>
+							</div>
+
+							<!-- Baseline Legs & Rules Snapshot -->
+							<div class="grid grid-cols-1 md:grid-cols-12 gap-3 text-xs">
+								<!-- Legs (Col 6) -->
+								<div class="md:col-span-6 space-y-1.5">
+									<span class="text-[10px] uppercase font-bold text-slate-400 block tracking-wider">Option Legs:</span>
+									<div class="flex flex-wrap gap-1.5">
+										{#each effectiveBaseline.legs as leg, i}
+											<div class="inline-flex items-center gap-1.5 rounded-md border border-slate-700/80 bg-slate-900/90 px-2 py-1 text-[11px] font-mono">
+												<span class="font-bold {leg.action === 'SELL' ? 'text-amber-400' : 'text-sky-400'}">
+													{leg.action}
+												</span>
+												<span class="rounded px-1 text-[10px] font-semibold {leg.option_type === 'P' ? 'bg-rose-500/20 text-rose-400' : 'bg-emerald-500/20 text-emerald-400'}">
+													{leg.option_type === 'P' ? 'PUT' : 'CALL'}
+												</span>
+												<span class="text-slate-300">
+													{#if i > 0 && leg.mode === 'OFFSET' && leg.strike_offset !== undefined && leg.strike_offset !== null}
+														{leg.strike_offset > 0 ? `+${leg.strike_offset}` : leg.strike_offset} pt
+													{:else}
+														{(leg.target_delta ?? 0.20) * 100}Δ
+													{/if}
+												</span>
+												<span class="text-[10px] text-slate-500">@{leg.target_dte}d</span>
+											</div>
+										{/each}
+									</div>
+								</div>
+
+								<!-- Exit & Entry Rules (Col 6) -->
+								<div class="md:col-span-6 space-y-1.5">
+									<span class="text-[10px] uppercase font-bold text-slate-400 block tracking-wider">Regeln & Filter:</span>
+									<div class="flex flex-wrap gap-1.5 text-[11px]">
+										<span class="rounded bg-slate-900 border border-slate-800 px-2 py-0.5 text-slate-300 font-mono">
+											TP: <strong class="text-emerald-400">{Math.round((effectiveBaseline.profitTargetPct || 0.5) * 100)}%</strong>
+										</span>
+										<span class="rounded bg-slate-900 border border-slate-800 px-2 py-0.5 text-slate-300 font-mono">
+											SL: <strong class="text-rose-400">{Math.round((effectiveBaseline.stopLossPct || 2.0) * 100)}%</strong>
+										</span>
+										<span class="rounded bg-slate-900 border border-slate-800 px-2 py-0.5 text-slate-300 font-mono">
+											DTE Exit: <strong class="text-sky-400">{effectiveBaseline.dteLimit || 21}d</strong>
+										</span>
+										<span class="rounded bg-slate-900 border border-slate-800 px-2 py-0.5 text-slate-300 font-mono">
+											Tage: {effectiveBaseline.weekdays.map(d => weekdayLabels.find(l => l.id === d)?.label).filter(Boolean).join(', ')}
+										</span>
+										<span class="rounded bg-slate-900 border border-slate-800 px-2 py-0.5 text-slate-300 font-mono">
+											Risiko: <strong>{((effectiveBaseline.riskPct || 0.015) * 100).toFixed(1)}%</strong>
+										</span>
+										{#if effectiveBaseline.customEntryRules && effectiveBaseline.customEntryRules.length > 0}
+											<span class="rounded bg-emerald-500/10 border border-emerald-500/20 px-2 py-0.5 text-emerald-400 font-mono">
+												{effectiveBaseline.customEntryRules.length} Entry-Filter
+											</span>
+										{/if}
+										{#if effectiveBaseline.customExitRules && effectiveBaseline.customExitRules.length > 0}
+											<span class="rounded bg-rose-500/10 border border-rose-500/20 px-2 py-0.5 text-rose-400 font-mono">
+												{effectiveBaseline.customExitRules.length} Exit-Filter
+											</span>
+										{/if}
+									</div>
+								</div>
+							</div>
+						</div>
+					</div>
+
+					<!-- STEP 2: Forschungs-Ziel & Hypothesen-Fokus -->
+					<div class="space-y-4">
+						<div class="flex items-center gap-2">
+							<Target class="h-4 w-4 text-sky-400" />
+							<span class="text-xs font-bold uppercase tracking-wider text-slate-200">2. Forschungs-Ziel & Mutations-Fokus definieren</span>
+						</div>
+
+						<!-- Quick Goal Presets -->
 						<div>
-							<h2 class="text-sm font-bold text-white">Autonomes Forschungs-Labor</h2>
-							<p class="text-xs text-slate-400">
-								Der Agent formuliert ökonomische Hypothesen, mutiert Parameter/Regeln, läuft durch den Stresstest-Gauntlet und reflektiert.
-							</p>
+							<span class="block text-[11px] font-medium text-slate-400 mb-1.5">Ziel-Vorlagen zur schnellen Auswahl:</span>
+							<div class="flex flex-wrap gap-1.5">
+								{#each researchGoalPresets as preset}
+									<button
+										type="button"
+										onclick={() => applyGoalPreset(preset.prompt)}
+										class="rounded-lg border border-slate-700/80 bg-slate-950/80 hover:bg-slate-800 px-2.5 py-1 text-xs text-slate-300 hover:text-white transition shadow-sm {researchGoal === preset.prompt ? 'border-sky-500 text-sky-300 bg-sky-950/30 font-semibold' : ''}"
+									>
+										{preset.label}
+									</button>
+								{/each}
+							</div>
 						</div>
-					</div>
 
-					<div class="grid grid-cols-12 gap-4 items-end">
-						<div class="col-span-8">
-							<label class="block text-xs font-medium text-slate-300">Forschungs-Ziel / Hypothesen-Fokus</label>
-							<input
-								type="text"
+						<!-- Goal Input Field -->
+						<div>
+							<label class="block text-xs font-medium text-slate-300" for="research-goal-input">
+								Forschungs-Auftrag / Hypothesen-Fokus (an den Gemini-Agenten):
+							</label>
+							<textarea
+								id="research-goal-input"
 								bind:value={researchGoal}
-								placeholder="z.B. Optimiere SPX Put Spreads für Sharpe > 1.3 und MaxDD < 10%"
-								class="mt-1.5 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
-							/>
+								rows="2"
+								placeholder="z.B. Optimiere SPX Put Spreads für Sharpe > 1.3 und MaxDD < 10% unter Berücksichtigung von VIX-Regimen."
+								class="mt-1.5 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white focus:border-sky-500 focus:outline-none resize-none font-sans"
+							></textarea>
 						</div>
-						<div class="col-span-2">
-							<label class="block text-xs font-medium text-slate-300">Max Iterationen</label>
-							<input
-								type="number"
-								min="1"
-								max="10"
-								bind:value={maxIterations}
-								class="mt-1.5 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
-							/>
+
+						<!-- Exploration Focus Areas (Checkboxes/Pills) -->
+						<div>
+							<span class="block text-[11px] font-medium text-slate-400 mb-1.5">
+								Erlaubte Mutations-Hebel (vom Agenten zu explorieren):
+							</span>
+							<div class="flex flex-wrap gap-2">
+								{#each [
+									{ id: 'deltas', label: '🎯 Deltas & Flügelweiten' },
+									{ id: 'dte', label: '⏱️ Laufzeiten & DTE' },
+									{ id: 'exit_rules', label: '💰 Profit- & Stop-Loss-Ziele' },
+									{ id: 'filters', label: '📊 Marktfilter (VIX, Trend, ATR)' },
+									{ id: 'sizing', label: '⚖️ Positionsgröße & Margin' }
+								] as area}
+									<button
+										type="button"
+										onclick={() => toggleFocusArea(area.id)}
+										class="rounded-lg px-2.5 py-1 text-xs font-medium transition border {labFocusAreas.includes(area.id) ? 'bg-sky-600/20 border-sky-500/50 text-sky-300 font-semibold shadow-sm' : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-300'}"
+									>
+										{area.label}
+									</button>
+								{/each}
+							</div>
 						</div>
-						<div class="col-span-2">
-							<button
-								onclick={startSweepWebSocket}
-								disabled={isSweeping}
-								class="w-full rounded-lg bg-sky-600 px-3 py-2 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50 transition shadow"
-							>
+
+						<!-- Controls Row: Max Iterations, Baseline Benchmark Toggle, Start/Stop Button -->
+						<div class="grid grid-cols-12 gap-3 items-end pt-2 border-t border-slate-800/80">
+							<div class="col-span-3">
+								<label class="block text-[11px] font-medium text-slate-400" for="max-iterations-input">
+									Max Generationen
+								</label>
+								<input
+									id="max-iterations-input"
+									type="number"
+									min="1"
+									max="10"
+									bind:value={maxIterations}
+									class="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+								/>
+							</div>
+
+							<div class="col-span-5 flex items-center h-full pb-2">
+								<label class="flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none" for="baseline-checkbox">
+									<input
+										id="baseline-checkbox"
+										type="checkbox"
+										bind:checked={labIncludeBaseline}
+										class="h-4 w-4 rounded border-slate-700 bg-slate-950 text-sky-600 focus:ring-sky-500"
+									/>
+									<span>Ausgangsbasis als Benchmark mit-testen (Gen 0)</span>
+								</label>
+							</div>
+
+							<div class="col-span-4 flex items-center gap-2">
 								{#if isSweeping}
-									<RefreshCw class="h-3.5 w-3.5 animate-spin mx-auto" />
+									<button
+										type="button"
+										onclick={stopSweep}
+										class="w-full rounded-lg bg-rose-600 px-3 py-2 text-xs font-semibold text-white hover:bg-rose-500 transition shadow"
+									>
+										Forschung Abbrechen
+									</button>
 								{:else}
-									Forschung Starten
+									<button
+										type="button"
+										onclick={startSweepWebSocket}
+										class="w-full flex items-center justify-center gap-2 rounded-lg bg-sky-600 px-3 py-2 text-xs font-semibold text-white hover:bg-sky-500 transition shadow"
+									>
+										<Sparkles class="h-3.5 w-3.5" />
+										<span>Forschung Starten</span>
+									</button>
 								{/if}
-							</button>
+							</div>
 						</div>
 					</div>
 
-					<!-- Live WebSocket Progress Bar -->
+					<!-- Live WebSocket Progress Bar & Status -->
 					<div class="mt-4 rounded-lg bg-slate-950 p-3 border border-slate-800">
 						<div class="flex items-center justify-between text-xs mb-1.5">
 							<span class="font-medium text-slate-400">Live Status:</span>
@@ -2389,63 +2986,192 @@
 						<div class="h-1.5 w-full bg-slate-800 rounded-full overflow-hidden">
 							<div class="h-full bg-sky-500 transition-all duration-300 {isSweeping ? 'w-2/3 animate-pulse' : 'w-full'}"></div>
 						</div>
+
+						{#if sweepLogs.length > 0}
+							<div class="mt-2.5 pt-2 border-t border-slate-900 flex items-center justify-between">
+								<button
+									type="button"
+									onclick={() => (showSweepLogs = !showSweepLogs)}
+									class="text-[11px] text-slate-400 hover:text-slate-200 flex items-center gap-1"
+								>
+									<Terminal class="h-3 w-3" />
+									<span>{showSweepLogs ? 'Forschungs-Logs verbergen' : `Forschungs-Logs anzeigen (${sweepLogs.length})`}</span>
+								</button>
+								<span class="text-[10px] text-slate-500 font-mono">WebSocket Live</span>
+							</div>
+
+							{#if showSweepLogs}
+								<div class="mt-2 max-h-40 overflow-y-auto rounded bg-slate-900 p-2 font-mono text-[10px] text-slate-300 space-y-1">
+									{#each sweepLogs as log}
+										<div class="flex items-start gap-1.5">
+											<span class="text-sky-400">[{log.status}]</span>
+											<span class="text-slate-200">{log.hypothesis || log.step || JSON.stringify(log)}</span>
+										</div>
+									{/each}
+								</div>
+							{/if}
+						{/if}
 					</div>
 				</div>
 
-				<!-- Research Results Lineage -->
+				<!-- STEP 3: Research Results & Lineage -->
 				<div class="rounded-xl border border-slate-800 bg-slate-900/80 p-5 shadow-xl">
-					<h3 class="text-xs font-bold uppercase tracking-wider text-slate-300 mb-3 flex items-center gap-2">
-						<GitBranch class="h-4 w-4 text-emerald-400" />
-						Forschungs-Ergebnisse & Mutations-Stammbaum
-					</h3>
+					<div class="flex items-center justify-between mb-4 border-b border-slate-800 pb-3">
+						<h3 class="text-xs font-bold uppercase tracking-wider text-slate-300 flex items-center gap-2">
+							<GitBranch class="h-4 w-4 text-emerald-400" />
+							3. Forschungs-Ergebnisse & Mutations-Stammbaum
+						</h3>
+						{#if sweepResults.length > 0}
+							<span class="text-xs font-mono text-slate-400">
+								{sweepResults.length} Generation(en)
+							</span>
+						{/if}
+					</div>
 
-
-					<div class="space-y-3">
+					<div class="space-y-4">
 						{#each sweepResults as r}
-							<div class="rounded-xl border border-slate-800 bg-slate-950/80 p-4 transition hover:border-slate-700">
-								<div class="flex items-center justify-between mb-2">
-									<div class="flex items-center gap-2">
-										<span class="rounded bg-sky-500/20 px-2 py-0.5 text-[10px] font-bold text-sky-400">
-											Gen {r.iteration}
-										</span>
-										<h4 class="text-xs font-semibold text-white">{r.hypothesis}</h4>
-									</div>
-									<div class="flex items-center gap-2">
-										<span class="rounded px-2 py-0.5 text-[10px] font-bold {r.verdict === 'PROMISING' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-slate-800 text-slate-400'}">
-											{r.verdict}
-										</span>
+							{#if r.is_baseline}
+								<!-- Gen 0 Baseline Benchmark Card -->
+								<div class="rounded-xl border border-sky-500/40 bg-sky-950/20 p-4 transition shadow-md">
+									<div class="flex items-center justify-between mb-2">
+										<div class="flex items-center gap-2">
+											<span class="rounded bg-sky-500/30 px-2.5 py-0.5 text-[10px] font-bold text-sky-300 border border-sky-400/30">
+												Gen 0 • Ausgangs-Referenz
+											</span>
+											<h4 class="text-xs font-bold text-white">{r.hypothesis}</h4>
+										</div>
 										<button
+											type="button"
 											onclick={() => loadExperimentIntoStudio({ hypothesis_text: r.hypothesis, config: r.config, policy_code: r.policy_code })}
-											class="rounded bg-sky-600/30 px-2 py-0.5 text-[10px] text-sky-400 hover:bg-sky-600 hover:text-white transition"
+											class="rounded bg-sky-600/30 hover:bg-sky-600 px-2.5 py-1 text-[11px] text-sky-300 hover:text-white transition font-medium"
 										>
 											Im Studio öffnen
 										</button>
 									</div>
+
+									<p class="text-[11px] text-slate-400 italic mb-3">"{r.rationale}"</p>
+
+									<div class="grid grid-cols-4 gap-2 text-center text-xs border-t border-sky-900/40 pt-2 font-mono">
+										<div class="rounded bg-slate-950/60 p-1.5 border border-slate-800/50">
+											<span class="text-[10px] text-slate-400 block font-sans">Sharpe (Basis)</span>
+											<span class="font-bold text-sky-400 text-sm">{r.sharpe_ratio?.toFixed(2)}</span>
+										</div>
+										<div class="rounded bg-slate-950/60 p-1.5 border border-slate-800/50">
+											<span class="text-[10px] text-slate-400 block font-sans">CAGR</span>
+											<span class="font-bold text-emerald-400 text-sm">{r.cagr?.toFixed(1)}%</span>
+										</div>
+										<div class="rounded bg-slate-950/60 p-1.5 border border-slate-800/50">
+											<span class="text-[10px] text-slate-400 block font-sans">Max Drawdown</span>
+											<span class="font-bold text-rose-400 text-sm">{r.max_drawdown_pct?.toFixed(1)}%</span>
+										</div>
+										<div class="rounded bg-slate-950/60 p-1.5 border border-slate-800/50">
+											<span class="text-[10px] text-slate-400 block font-sans">Win Rate</span>
+											<span class="font-bold text-amber-400 text-sm">{((r.win_rate || 0) * 100).toFixed(0)}%</span>
+										</div>
+									</div>
 								</div>
-								<p class="text-[11px] text-slate-400 italic mb-3">"{r.rationale}"</p>
-								<div class="grid grid-cols-4 gap-2 text-center text-xs border-t border-slate-800/80 pt-2 font-mono">
-									<div>
-										<span class="text-[10px] text-slate-500 block">Sharpe</span>
-										<span class="font-bold text-sky-400">{r.sharpe_ratio?.toFixed(2)}</span>
+							{:else}
+								<!-- Mutations Gen 1..N Card -->
+								<div class="rounded-xl border border-slate-800 bg-slate-950/80 p-4 transition hover:border-slate-700">
+									<div class="flex flex-wrap items-center justify-between gap-2 mb-2">
+										<div class="flex items-center gap-2">
+											<span class="rounded bg-emerald-500/20 px-2 py-0.5 text-[10px] font-bold text-emerald-400 border border-emerald-500/30">
+												Gen {r.iteration}
+											</span>
+											<h4 class="text-xs font-semibold text-white">{r.hypothesis}</h4>
+										</div>
+
+										<div class="flex items-center gap-2">
+											<span class="rounded px-2 py-0.5 text-[10px] font-bold {r.verdict === 'PROMISING' ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30' : 'bg-slate-800 text-slate-400 border border-slate-700'}">
+												{r.verdict}
+											</span>
+											<button
+												type="button"
+												onclick={() => loadExperimentIntoStudio({ hypothesis_text: r.hypothesis, config: r.config, policy_code: r.policy_code })}
+												class="rounded bg-sky-600/30 px-2 py-1 text-[11px] text-sky-400 hover:bg-sky-600 hover:text-white transition font-medium"
+											>
+												Im Studio öffnen
+											</button>
+											<button
+												type="button"
+												onclick={() => setMutationAsBaseline(r)}
+												title="Diese Mutation als neuen Ausgangspunkt im Labor festlegen"
+												class="rounded bg-emerald-600/30 px-2 py-1 text-[11px] text-emerald-400 hover:bg-emerald-600 hover:text-white transition font-medium flex items-center gap-1"
+											>
+												<Compass class="h-3 w-3" />
+												<span>Als Basis</span>
+											</button>
+											<button
+												type="button"
+												onclick={() => openSaveModalForConfig(r.config, `Labor Gen ${r.iteration} - ${r.hypothesis.slice(0, 30)}`)}
+												title="Diese Strategie abspeichern"
+												class="rounded bg-slate-800 hover:bg-slate-700 px-2 py-1 text-[11px] text-slate-300 hover:text-white transition"
+											>
+												<Save class="h-3 w-3" />
+											</button>
+										</div>
 									</div>
-									<div>
-										<span class="text-[10px] text-slate-500 block">CAGR</span>
-										<span class="font-bold text-emerald-400">{r.cagr?.toFixed(1)}%</span>
-									</div>
-									<div>
-										<span class="text-[10px] text-slate-500 block">MaxDD</span>
-										<span class="font-bold text-rose-400">{r.max_drawdown_pct?.toFixed(1)}%</span>
-									</div>
-									<div>
-										<span class="text-[10px] text-slate-500 block">Win Rate</span>
-										<span class="font-bold text-amber-400">{((r.win_rate || 0) * 100).toFixed(0)}%</span>
+
+									<p class="text-[11px] text-slate-400 italic mb-3">"{r.rationale}"</p>
+
+									<!-- Mutated Parameters Pill Tags -->
+									{#if r.mutations && Object.keys(r.mutations).length > 0}
+										<div class="flex flex-wrap items-center gap-1.5 mb-3 bg-slate-900/60 p-2 rounded-lg border border-slate-800/80">
+											<span class="text-[10px] text-slate-500 font-semibold uppercase tracking-wider">Mutationen:</span>
+											{#each Object.entries(r.mutations) as [key, val]}
+												<span class="rounded bg-sky-950/80 border border-sky-800/60 px-2 py-0.5 text-[10px] font-mono text-sky-300">
+													<strong>{key}:</strong> {typeof val === 'object' ? JSON.stringify(val) : val}
+												</span>
+											{/each}
+										</div>
+									{/if}
+
+									<!-- Metrics & Deltas vs Baseline Grid -->
+									<div class="grid grid-cols-4 gap-2 text-center text-xs border-t border-slate-800/80 pt-2 font-mono">
+										<div class="rounded bg-slate-900/50 p-1.5 border border-slate-800/50">
+											<span class="text-[10px] text-slate-500 block font-sans">Sharpe</span>
+											<span class="font-bold text-sky-400">{r.sharpe_ratio?.toFixed(2)}</span>
+											{#if r.delta_vs_baseline && r.delta_vs_baseline.sharpe !== null}
+												<span class="text-[10px] block {r.delta_vs_baseline.sharpe >= 0 ? 'text-emerald-400' : 'text-rose-400'}">
+													{r.delta_vs_baseline.sharpe >= 0 ? '+' : ''}{r.delta_vs_baseline.sharpe.toFixed(2)} vs Basis
+												</span>
+											{/if}
+										</div>
+										<div class="rounded bg-slate-900/50 p-1.5 border border-slate-800/50">
+											<span class="text-[10px] text-slate-500 block font-sans">CAGR</span>
+											<span class="font-bold text-emerald-400">{r.cagr?.toFixed(1)}%</span>
+											{#if r.delta_vs_baseline && r.delta_vs_baseline.cagr !== null}
+												<span class="text-[10px] block {r.delta_vs_baseline.cagr >= 0 ? 'text-emerald-400' : 'text-rose-400'}">
+													{r.delta_vs_baseline.cagr >= 0 ? '+' : ''}{r.delta_vs_baseline.cagr.toFixed(1)}% vs Basis
+												</span>
+											{/if}
+										</div>
+										<div class="rounded bg-slate-900/50 p-1.5 border border-slate-800/50">
+											<span class="text-[10px] text-slate-500 block font-sans">MaxDD</span>
+											<span class="font-bold text-rose-400">{r.max_drawdown_pct?.toFixed(1)}%</span>
+											{#if r.delta_vs_baseline && r.delta_vs_baseline.max_dd !== null}
+												<span class="text-[10px] block {r.delta_vs_baseline.max_dd <= 0 ? 'text-emerald-400' : 'text-rose-400'}">
+													{r.delta_vs_baseline.max_dd > 0 ? '+' : ''}{r.delta_vs_baseline.max_dd.toFixed(1)}% vs Basis
+												</span>
+											{/if}
+										</div>
+										<div class="rounded bg-slate-900/50 p-1.5 border border-slate-800/50">
+											<span class="text-[10px] text-slate-500 block font-sans">Win Rate</span>
+											<span class="font-bold text-amber-400">{((r.win_rate || 0) * 100).toFixed(0)}%</span>
+											{#if r.delta_vs_baseline && r.delta_vs_baseline.win_rate !== null}
+												<span class="text-[10px] block {r.delta_vs_baseline.win_rate >= 0 ? 'text-emerald-400' : 'text-rose-400'}">
+													{r.delta_vs_baseline.win_rate >= 0 ? '+' : ''}{(r.delta_vs_baseline.win_rate * 100).toFixed(0)}% vs Basis
+												</span>
+											{/if}
+										</div>
 									</div>
 								</div>
-							</div>
+							{/if}
 						{/each}
+
 						{#if sweepResults.length === 0}
 							<div class="py-12 text-center text-slate-500 italic text-xs">
-								Noch kein Forschungs-Run gestartet. Klicke auf 'Forschung Starten'.
+								Noch kein Forschungs-Run gestartet. Wähle eine Ausgangsbasis, formuliere ein Ziel und klicke auf 'Forschung Starten'.
 							</div>
 						{/if}
 					</div>

@@ -379,6 +379,8 @@ async def websocket_sweep(websocket: WebSocket):
         goal = req.get("goal_prompt", "Maximize Sharpe Ratio")
         base_cfg = req.get("base_config", {})
         max_iters = min(int(req.get("max_iterations", 3)), 20)
+        include_baseline = bool(req.get("include_baseline", True))
+        focus_areas = req.get("focus_areas", ["deltas", "dte", "exit_rules"])
 
         s_id = store.create_session(goal, model=orchestrator.model)
         await websocket.send_json({"type": "SESSION_CREATED", "session_id": s_id})
@@ -401,7 +403,9 @@ async def websocket_sweep(websocket: WebSocket):
                 base_config_dict=base_cfg,
                 max_iterations=max_iters,
                 store=store,
-                progress_callback=on_progress
+                progress_callback=on_progress,
+                include_baseline=include_baseline,
+                focus_areas=focus_areas
             )
         )
         await websocket.send_json({"type": "COMPLETED", "session_id": s_id, "results": results})

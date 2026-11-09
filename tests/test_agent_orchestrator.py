@@ -170,5 +170,65 @@ class TestAgentOrchestrator(unittest.TestCase):
         top = self.store.get_top_hypotheses(limit=5)
         self.assertEqual(len(top), 2)
 
+    def test_autonomous_sweep_with_baseline_and_focus_areas(self):
+        index_file = os.path.join(self.temp_dir, "index_history2.csv")
+        options_dir = os.path.join(self.temp_dir, "options_parquet2")
+        os.makedirs(options_dir, exist_ok=True)
+
+        pl.DataFrame({
+            "quote_date": ["2023-10-02", "2023-10-03"],
+            "underlying_last": [4300.0, 4280.0]
+        }).write_csv(index_file)
+
+        pl.DataFrame([{
+            "quote_date": date(2023, 10, 2),
+            "underlying_last": 4300.0,
+            "expire_date": date(2023, 11, 3),
+            "dte": 32.0,
+            "strike": 4200.0,
+            "option_type": "P",
+            "bid": 4.0,
+            "ask": 4.2,
+            "last": 4.1,
+            "delta": -0.25,
+            "gamma": 0.01,
+            "theta": -0.05,
+            "vega": 0.10,
+            "implied_volatility": 0.20
+        }]).write_parquet(os.path.join(options_dir, "spx_eod_2023.parquet"))
+
+        base_cfg = {
+            "strategy_name": "SPX 25-Delta Put",
+            "start_date": "2023-10-02",
+            "end_date": "2023-10-03",
+            "initial_capital": 100000.0,
+            "index_file_path": index_file,
+            "options_dir": options_dir,
+            "legs": [{"action": "SELL", "option_type": "P", "target_delta": 0.25, "target_dte": 30}],
+            "entry_filters": {"weekdays": [0]},
+            "exit_rules": {"profit_target_pct": 0.5}
+        }
+
+        s_id = self.store.create_session("Test baseline loop")
+        results = self.orchestrator.run_autonomous_sweep(
+            session_id=s_id,
+            goal="Optimiere Put Spreads",
+            base_config_dict=base_cfg,
+            max_iterations=2,
+            store=self.store,
+            include_baseline=True,
+            focus_areas=["exit_rules", "deltas"]
+        )
+
+        # Baseline (iteration 0) + 2 iterations = 3 total results
+        self.assertEqual(len(results), 3)
+        self.assertTrue(results[0]["is_baseline"])
+        self.assertEqual(results[0]["iteration"], 0)
+        self.assertIn("Ausgangs", results[0]["hypothesis"])
+        self.assertFalse(results[1]["is_baseline"])
+        self.assertEqual(results[1]["iteration"], 1)
+        self.assertIn("config", results[1])
+        self.assertIsNotNone(results[1]["delta_vs_baseline"])
+
 if __name__ == "__main__":
     unittest.main()
