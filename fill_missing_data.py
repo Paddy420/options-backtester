@@ -13,10 +13,87 @@ load_dotenv()
 
 # Import thetadatadx
 try:
-    from thetadatadx import Credentials, Config, ThetaDataDxClient, all_greeks
+    from thetadatadx import Credentials, Config, MarketDataClient, Client
+    ThetaDataDxClient = MarketDataClient
     THETADATA_AVAILABLE = True
-except ImportError:
+except Exception:
     THETADATA_AVAILABLE = False
+
+
+# Standard Black-Scholes Greeks Engine with IV Solver
+def _norm_cdf(x: float) -> float:
+    return (1.0 + math.erf(x / 1.4142135623730951)) / 2.0
+
+def _norm_pdf(x: float) -> float:
+    return math.exp(-0.5 * x * x) / 2.5066282746310002
+
+class GreeksResult:
+    __slots__ = ("iv", "delta", "gamma", "vega", "theta", "rho")
+    def __init__(self, iv, delta, gamma, vega, theta, rho):
+        self.iv = iv
+        self.delta = delta
+        self.gamma = gamma
+        self.vega = vega
+        self.theta = theta
+        self.rho = rho
+
+def bs_price(spot: float, strike: float, rate: float, div_yield: float, tte: float, vol: float, is_call: bool) -> float:
+    if tte <= 0.0 or vol <= 0.0:
+        return max(0.0, (spot - strike) if is_call else (strike - spot))
+    sqrt_t = math.sqrt(tte)
+    d1 = (math.log(spot / strike) + (rate - div_yield + 0.5 * vol * vol) * tte) / (vol * sqrt_t)
+    d2 = d1 - vol * sqrt_t
+    df_r = math.exp(-rate * tte)
+    df_q = math.exp(-div_yield * tte)
+    if is_call:
+        return spot * df_q * _norm_cdf(d1) - strike * df_r * _norm_cdf(d2)
+    else:
+        return strike * df_r * _norm_cdf(-d2) - spot * df_q * _norm_cdf(-d1)
+
+def all_greeks(spot, strike, rate, div_yield, tte, option_price, right):
+    import math
+    is_call = str(right).upper().startswith("C")
+    if tte <= 0.0 or option_price <= 0.0 or spot <= 0.0 or strike <= 0.0:
+        return GreeksResult(None, None, None, None, None, None)
+
+    low_vol, high_vol = 0.01, 4.0
+    iv = 0.20
+    for _ in range(35):
+        mid_vol = (low_vol + high_vol) / 2.0
+        p = bs_price(spot, strike, rate, div_yield, tte, mid_vol, is_call)
+        if abs(p - option_price) < 1e-4:
+            iv = mid_vol
+            break
+        if p > option_price:
+            high_vol = mid_vol
+        else:
+            low_vol = mid_vol
+        iv = mid_vol
+
+    sqrt_t = math.sqrt(tte)
+    d1 = (math.log(spot / strike) + (rate - div_yield + 0.5 * iv * iv) * tte) / (iv * sqrt_t)
+    d2 = d1 - iv * sqrt_t
+    df_r = math.exp(-rate * tte)
+    df_q = math.exp(-div_yield * tte)
+    pdf_d1 = _norm_pdf(d1)
+
+    if is_call:
+        delta = df_q * _norm_cdf(d1)
+        theta = (-spot * df_q * pdf_d1 * iv / (2.0 * sqrt_t)
+                 - rate * strike * df_r * _norm_cdf(d2)
+                 + div_yield * spot * df_q * _norm_cdf(d1)) / 365.25
+        rho = (strike * tte * df_r * _norm_cdf(d2)) / 100.0
+    else:
+        delta = -df_q * _norm_cdf(-d1)
+        theta = (-spot * df_q * pdf_d1 * iv / (2.0 * sqrt_t)
+                 + rate * strike * df_r * _norm_cdf(-d2)
+                 - div_yield * spot * df_q * _norm_cdf(-d1)) / 365.25
+        rho = (-strike * tte * df_r * _norm_cdf(-d2)) / 100.0
+
+    gamma = (df_q * pdf_d1) / (spot * iv * sqrt_t)
+    vega = (spot * df_q * pdf_d1 * sqrt_t) / 100.0
+
+    return GreeksResult(iv, delta, gamma, vega, theta, rho)
 
 
 def normalize_date_col(col_name):
