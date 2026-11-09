@@ -123,14 +123,15 @@ User Instruction / Question:
 
 Task:
 1. Provide a sharp, quantitative answer addressing the user's trading logic.
-2. If you suggest changing or setting specific strategy parameters (e.g. target_dte, target_delta, initial_capital, risk_pct, sizing_mode, margin_mode, max_margin_usage_pct, earn_interest, profit_target_pct, stop_loss_pct, dte_limit, weekdays, legs), output a JSON block with tag ```json:parameters
+2. If you suggest changing or setting specific strategy parameters (e.g. target_dte, target_delta, initial_capital, risk_pct, sizing_mode, margin_mode, max_margin_usage_pct, earn_interest, custom_entry_rules, custom_exit_rules, profit_target_pct, stop_loss_pct, dte_limit, weekdays, legs), output a JSON block with tag ```json:parameters
 {{
   "field_name": new_value
 }}
 ```
 For legs, wings (leg > 1) can specify `strike_offset` (points offset relative to previous leg, e.g. -25.0) or `target_delta`.
+For indicators / market filters, PREFER concise expressions in `custom_entry_rules` or `custom_exit_rules` (e.g. ["(price - sma(200)) / atr(14) < 13", "vix < 25"]).
 Only include fields that are newly set or altered.
-3. If you synthesize or suggest a Composable Policy (AdjustmentPolicy, SizingPolicy, or FilterPolicy), include it in a ```python ``` code block.
+3. Only if you need advanced programmatic order execution (like rolling legs or dynamic contract sizing), synthesize a Composable Policy (AdjustmentPolicy, SizingPolicy, or FilterPolicy) in a ```python ``` code block.
 Return your response in clear markdown format.
 """
         response_text = self._call_gemini(prompt)
@@ -159,7 +160,8 @@ Return your response in clear markdown format.
                         "target_dte", "target_delta", "initial_capital", "risk_pct", 
                         "profit_target_pct", "stop_loss_pct", "dte_limit", "weekdays", 
                         "legs", "sizing_mode", "margin_mode", "max_margin_usage_pct",
-                        "earn_interest", "start_date", "end_date", "slippage"
+                        "earn_interest", "custom_entry_rules", "custom_exit_rules",
+                        "start_date", "end_date", "slippage"
                     ]):
                         suggested_config = parsed
                         break

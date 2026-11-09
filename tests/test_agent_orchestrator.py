@@ -70,6 +70,39 @@ class TestAgentOrchestrator(unittest.TestCase):
         finally:
             self.orchestrator._call_gemini = orig_call
 
+    def test_discuss_strategy_custom_rules_extraction(self):
+        mock_reply = """Ich habe die Entry- und Exit-Filter mit deinen gewünschten SMA- und ATR-Regeln konfiguriert:
+
+```json:parameters
+{
+  "custom_entry_rules": [
+    "(price - sma(200)) / atr(14) < 13",
+    "vix < 25"
+  ],
+  "custom_exit_rules": [
+    "delta >= 0.30 and loss_pct > 20"
+  ]
+}
+```
+"""
+        orig_call = self.orchestrator._call_gemini
+        self.orchestrator._call_gemini = lambda p: mock_reply
+        try:
+            res = self.orchestrator.discuss_strategy(
+                user_message="Filtere Einstiege auf maximal 13 ATRs über SMA 200 und steige bei Delta 0.30 aus",
+                current_config={"initial_capital": 100000.0}
+            )
+            self.assertIsNotNone(res["suggested_config"])
+            cfg = res["suggested_config"]
+            self.assertIn("custom_entry_rules", cfg)
+            self.assertEqual(len(cfg["custom_entry_rules"]), 2)
+            self.assertEqual(cfg["custom_entry_rules"][0], "(price - sma(200)) / atr(14) < 13")
+            self.assertEqual(len(cfg["custom_exit_rules"]), 1)
+            self.assertIn("custom_entry_rules", res["changed_fields"])
+            self.assertIn("custom_exit_rules", res["changed_fields"])
+        finally:
+            self.orchestrator._call_gemini = orig_call
+
     def test_generate_and_synthesize_hypothesis(self):
         hypo = self.orchestrator.generate_hypothesis(goal="Maximize Sharpe ratio on SPX put spreads")
         self.assertIsInstance(hypo, HypothesisProposal)

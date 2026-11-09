@@ -23,6 +23,21 @@ Strategy Parameters & Legs Guidelines:
   - `max_margin_usage_pct`: float (e.g. 0.80 for max 80% portfolio margin utilization across all concurrent positions).
   - `earn_interest`: bool (whether uninvested cash earns daily risk-free rate).
 
+Custom Rules Guidelines (PREFER THIS for market & indicator filters):
+- You can specify concise one-liner text expressions in `custom_entry_rules` and `custom_exit_rules`!
+- Available variables and functions:
+  - `price`, `close`, `underlying_last`: Underlying closing price.
+  - `sma(N)`: Simple Moving Average over N periods (e.g. `sma(200)`, `sma(50)`).
+  - `ema(N)`: Exponential Moving Average over N periods (e.g. `ema(21)`).
+  - `atr(N)`: Average True Range (e.g. `atr(14)`).
+  - `vix`: CBOE Volatility Index.
+  - `vix_rank` or `iv_rank`: 252-day percentile rank (0.0 to 1.0).
+  - `delta`, `pnl`, `loss_pct`: For exit rules (e.g. `delta >= 0.30 and loss_pct > 20`).
+- Examples:
+  - `custom_entry_rules`: ["(price - sma(200)) / atr(14) < 13", "vix < 25", "close > sma(50)"]
+  - `custom_exit_rules`: ["delta >= 0.30 and loss_pct > 20", "close < ema(21)"]
+- ALWAYS prefer simple `custom_entry_rules` / `custom_exit_rules` instead of synthesizing a Python Composable Policy class, unless the user specifically requests complex dynamic order execution (like rolling legs or dynamic contract sizing).
+
 Policy Code Guidelines:
 - Implement either an `AdjustmentPolicy` (method `evaluate(self, trade, quote_date, chain, market_data) -> List[OrderAction]`), `SizingPolicy` (`calculate_contracts(self, portfolio, setup, market_data) -> int`), or `FilterPolicy` (`allow_entry(self, quote_date, market_data) -> bool`).
 - Emitted actions must be instances of `CloseTradeAction(reason=...)`, `RollTradeAction(action_type=..., target_dte=..., target_delta=..., min_roll_premium=...)`, `CloseLegAction(leg_index=...)`, or `OpenLegAction(...)`.

@@ -177,6 +177,11 @@
 	let stopLossPct = $state(2.00);
 	let dteLimit = $state(2);
 
+	// Custom Rules (Simple indicator expressions for Entry and Exit)
+	let customEntryRulesText = $state('');
+	let customExitRulesText = $state('');
+	let showCheatSheet = $state(false);
+
 	// Composable Python Policy & Editor
 	let showPolicyEditor = $state(false);
 	let policyCode = $state<string>('');
@@ -326,6 +331,20 @@
 			newModified['Cash-Zinsen'] = { oldValue: earnInterest ? 'Aktiv' : 'Inaktiv', newValue: suggested.earn_interest ? 'Aktiv' : 'Inaktiv' };
 			earnInterest = suggested.earn_interest;
 		}
+		if (suggested.custom_entry_rules !== undefined) {
+			const text = Array.isArray(suggested.custom_entry_rules)
+				? suggested.custom_entry_rules.join('\n')
+				: String(suggested.custom_entry_rules);
+			newModified['Entry-Regeln'] = { oldValue: customEntryRulesText || '(keine)', newValue: text || '(keine)' };
+			customEntryRulesText = text;
+		}
+		if (suggested.custom_exit_rules !== undefined) {
+			const text = Array.isArray(suggested.custom_exit_rules)
+				? suggested.custom_exit_rules.join('\n')
+				: String(suggested.custom_exit_rules);
+			newModified['Exit-Regeln'] = { oldValue: customExitRulesText || '(keine)', newValue: text || '(keine)' };
+			customExitRulesText = text;
+		}
 		if (suggested.legs && Array.isArray(suggested.legs)) {
 			newModified['Options-Legs'] = { oldValue: `${legs.length} Legs`, newValue: `${suggested.legs.length} Legs` };
 			legs = suggested.legs.map((l: any, i: number) => ({
@@ -394,6 +413,8 @@
 			margin_mode: marginMode,
 			max_margin_usage_pct: maxMarginUsagePct,
 			earn_interest: earnInterest,
+			custom_entry_rules: customEntryRulesText.split('\n').map((s) => s.trim()).filter(Boolean),
+			custom_exit_rules: customExitRulesText.split('\n').map((s) => s.trim()).filter(Boolean),
 			policy_code: policyCode || undefined
 		};
 
@@ -502,12 +523,14 @@
 					return obj;
 				}),
 				entry_filters: {
-					weekdays: weekdays
+					weekdays: weekdays,
+					custom_entry_rules: customEntryRulesText.split('\n').map((s) => s.trim()).filter(Boolean)
 				},
 				exit_rules: {
 					profit_target_pct: profitTargetPct,
 					stop_loss_pct: stopLossPct,
-					dte_limit: dteLimit
+					dte_limit: dteLimit,
+					custom_exit_rules: customExitRulesText.split('\n').map((s) => s.trim()).filter(Boolean)
 				},
 				sizing_mode: sizingMode,
 				risk_pct: riskPct,
@@ -692,6 +715,11 @@
 		if (cfg.entry_filters?.weekdays) {
 			weekdays = cfg.entry_filters.weekdays;
 		}
+		if (cfg.entry_filters?.custom_entry_rules && Array.isArray(cfg.entry_filters.custom_entry_rules)) {
+			customEntryRulesText = cfg.entry_filters.custom_entry_rules.join('\n');
+		} else {
+			customEntryRulesText = '';
+		}
 		if (cfg.exit_rules?.profit_target_pct) {
 			profitTargetPct = cfg.exit_rules.profit_target_pct;
 		}
@@ -700,6 +728,11 @@
 		}
 		if (cfg.exit_rules?.dte_limit !== undefined) {
 			dteLimit = cfg.exit_rules.dte_limit;
+		}
+		if (cfg.exit_rules?.custom_exit_rules && Array.isArray(cfg.exit_rules.custom_exit_rules)) {
+			customExitRulesText = cfg.exit_rules.custom_exit_rules.join('\n');
+		} else {
+			customExitRulesText = '';
 		}
 		if (exp.policy_code || cfg.policy_code) {
 			policyCode = exp.policy_code || cfg.policy_code;
@@ -1633,6 +1666,108 @@
 										class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-center font-mono text-xs text-white"
 									/>
 									<span class="text-[9px] text-slate-500 text-center block mt-0.5">&le; {dteLimit} DTE</span>
+								</div>
+							</div>
+
+							<!-- Custom Rules (Simple indicator expressions for Entry & Exit) -->
+							<div class="mt-3 border-t border-slate-800/80 pt-3">
+								<div class="flex items-center justify-between mb-1.5">
+									<div class="flex items-center gap-1.5">
+										<Sliders class="h-3.5 w-3.5 text-sky-400" />
+										<span class="text-[10px] font-bold uppercase tracking-wider text-slate-300">
+											Benutzerdefinierte Regeln (Custom Rules)
+										</span>
+									</div>
+									<button
+										type="button"
+										onclick={() => (showCheatSheet = !showCheatSheet)}
+										class="rounded bg-slate-800/80 px-2 py-0.5 text-[10px] font-medium text-sky-400 hover:bg-slate-700 hover:text-white transition flex items-center gap-1"
+									>
+										<span>💡 Cheat Sheet</span>
+										<span>{showCheatSheet ? '▲' : '▼'}</span>
+									</button>
+								</div>
+
+								{#if showCheatSheet}
+									<div class="mb-3 rounded-lg border border-slate-700/80 bg-slate-950 p-2.5 text-[11px] text-slate-300 space-y-2">
+										<div class="font-bold text-sky-400 text-[10px] uppercase tracking-wider">
+											Verfügbare Variablen & Indikatoren
+										</div>
+										<div class="grid grid-cols-2 gap-x-3 gap-y-1 text-[10px]">
+											<div><code class="text-amber-300">price</code> / <code class="text-amber-300">close</code>: Schlusskurs Basiswert</div>
+											<div><code class="text-amber-300">vix</code>: CBOE VIX Indexwert</div>
+											<div><code class="text-emerald-300">sma(N)</code>: SMA über N Tage (z.B. <code class="text-emerald-300">sma(200)</code>)</div>
+											<div><code class="text-emerald-300">vix_rank</code>: VIX 252d-Rang (0.0-1.0)</div>
+											<div><code class="text-emerald-300">ema(N)</code>: EMA über N Tage (z.B. <code class="text-emerald-300">ema(21)</code>)</div>
+											<div><code class="text-sky-300">delta</code>: Short-Leg Delta (Exits)</div>
+											<div><code class="text-emerald-300">atr(N)</code>: ATR über N Tage (z.B. <code class="text-emerald-300">atr(14)</code>)</div>
+											<div><code class="text-rose-300">loss_pct</code>: Verlust in % Prämie (Exits)</div>
+										</div>
+										<div class="pt-1.5 border-t border-slate-800/80 flex flex-wrap gap-1">
+											<span class="text-[9px] text-slate-400 mr-1 self-center">Schnell einfügen:</span>
+											<button
+												type="button"
+												onclick={() => {
+													const rule = '(price - sma(200)) / atr(14) < 13';
+													if (!customEntryRulesText.includes(rule)) {
+														customEntryRulesText = customEntryRulesText ? `${customEntryRulesText}\n${rule}` : rule;
+													}
+												}}
+												class="rounded bg-slate-800 px-1.5 py-0.5 text-[9px] text-sky-300 hover:bg-slate-700"
+											>
+												+ (Price - SMA200) / ATR14 &lt; 13
+											</button>
+											<button
+												type="button"
+												onclick={() => {
+													const rule = 'vix < 25';
+													if (!customEntryRulesText.includes(rule)) {
+														customEntryRulesText = customEntryRulesText ? `${customEntryRulesText}\n${rule}` : rule;
+													}
+												}}
+												class="rounded bg-slate-800 px-1.5 py-0.5 text-[9px] text-sky-300 hover:bg-slate-700"
+											>
+												+ VIX &lt; 25
+											</button>
+											<button
+												type="button"
+												onclick={() => {
+													const rule = 'delta >= 0.30 and loss_pct > 20';
+													if (!customExitRulesText.includes(rule)) {
+														customExitRulesText = customExitRulesText ? `${customExitRulesText}\n${rule}` : rule;
+													}
+												}}
+												class="rounded bg-slate-800 px-1.5 py-0.5 text-[9px] text-amber-300 hover:bg-slate-700"
+											>
+												+ Delta &ge; 0.30 & Loss &gt; 20%
+											</button>
+										</div>
+									</div>
+								{/if}
+
+								<div class="grid grid-cols-2 gap-2 text-xs">
+									<div>
+										<span class="block text-[10px] font-medium text-slate-400 mb-0.5">
+											Einstiegs-Filter (1 Regel pro Zeile)
+										</span>
+										<textarea
+											rows="2"
+											bind:value={customEntryRulesText}
+											placeholder="z.B.&#10;(price - sma(200)) / atr(14) < 13&#10;vix < 25&#10;close > sma(50)"
+											class="w-full rounded border border-slate-700 bg-slate-950 p-1.5 font-mono text-[10px] text-sky-300 placeholder-slate-600 focus:border-sky-500 focus:outline-none"
+										></textarea>
+									</div>
+									<div>
+										<span class="block text-[10px] font-medium text-slate-400 mb-0.5">
+											Ausstiegs-Filter (1 Regel pro Zeile)
+										</span>
+										<textarea
+											rows="2"
+											bind:value={customExitRulesText}
+											placeholder="z.B.&#10;delta >= 0.30 and loss_pct > 20&#10;close < ema(21)&#10;pnl >= 100"
+											class="w-full rounded border border-slate-700 bg-slate-950 p-1.5 font-mono text-[10px] text-amber-300 placeholder-slate-600 focus:border-sky-500 focus:outline-none"
+										></textarea>
+									</div>
 								</div>
 							</div>
 						</div>
