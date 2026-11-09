@@ -35,6 +35,41 @@ class TestAgentOrchestrator(unittest.TestCase):
         self.assertIsInstance(response["reply"], str)
         self.assertTrue(len(response["reply"]) > 10)
 
+    def test_discuss_strategy_parameter_extraction(self):
+        # Mock _call_gemini to return spread width and margin guardrail parameters
+        mock_reply = """Hier ist meine Empfehlung für einen 25-Punkte Bull Put Spread mit Margin-Deckelung:
+
+```json:parameters
+{
+  "margin_mode": "REG_T",
+  "max_margin_usage_pct": 0.75,
+  "earn_interest": true,
+  "legs": [
+    {"action": "SELL", "option_type": "P", "target_delta": 0.20, "target_dte": 30, "contracts": 1},
+    {"action": "BUY", "option_type": "P", "strike_offset": -25.0, "target_dte": 30, "contracts": 1}
+  ]
+}
+```
+"""
+        orig_call = self.orchestrator._call_gemini
+        self.orchestrator._call_gemini = lambda p: mock_reply
+        try:
+            res = self.orchestrator.discuss_strategy(
+                user_message="Erstelle einen 25 Punkte weiten SPX Put Spread mit maximal 75% Margin",
+                current_config={"initial_capital": 100000.0}
+            )
+            self.assertIsNotNone(res["suggested_config"])
+            cfg = res["suggested_config"]
+            self.assertEqual(cfg["margin_mode"], "REG_T")
+            self.assertEqual(cfg["max_margin_usage_pct"], 0.75)
+            self.assertTrue(cfg["earn_interest"])
+            self.assertEqual(len(cfg["legs"]), 2)
+            self.assertEqual(cfg["legs"][1]["strike_offset"], -25.0)
+            self.assertIn("max_margin_usage_pct", res["changed_fields"])
+            self.assertIn("legs", res["changed_fields"])
+        finally:
+            self.orchestrator._call_gemini = orig_call
+
     def test_generate_and_synthesize_hypothesis(self):
         hypo = self.orchestrator.generate_hypothesis(goal="Maximize Sharpe ratio on SPX put spreads")
         self.assertIsInstance(hypo, HypothesisProposal)

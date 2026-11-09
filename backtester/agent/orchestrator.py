@@ -123,11 +123,12 @@ User Instruction / Question:
 
 Task:
 1. Provide a sharp, quantitative answer addressing the user's trading logic.
-2. If you suggest changing or setting specific strategy parameters (e.g. target_dte, target_delta, initial_capital, risk_pct, sizing_mode, profit_target_pct, stop_loss_pct, dte_limit, weekdays, legs), output a JSON block with tag ```json:parameters
+2. If you suggest changing or setting specific strategy parameters (e.g. target_dte, target_delta, initial_capital, risk_pct, sizing_mode, margin_mode, max_margin_usage_pct, earn_interest, profit_target_pct, stop_loss_pct, dte_limit, weekdays, legs), output a JSON block with tag ```json:parameters
 {{
   "field_name": new_value
 }}
 ```
+For legs, wings (leg > 1) can specify `strike_offset` (points offset relative to previous leg, e.g. -25.0) or `target_delta`.
 Only include fields that are newly set or altered.
 3. If you synthesize or suggest a Composable Policy (AdjustmentPolicy, SizingPolicy, or FilterPolicy), include it in a ```python ``` code block.
 Return your response in clear markdown format.
@@ -157,7 +158,8 @@ Return your response in clear markdown format.
                     if isinstance(parsed, dict) and any(k in parsed for k in [
                         "target_dte", "target_delta", "initial_capital", "risk_pct", 
                         "profit_target_pct", "stop_loss_pct", "dte_limit", "weekdays", 
-                        "legs", "sizing_mode", "start_date", "end_date", "slippage"
+                        "legs", "sizing_mode", "margin_mode", "max_margin_usage_pct",
+                        "earn_interest", "start_date", "end_date", "slippage"
                     ]):
                         suggested_config = parsed
                         break

@@ -68,51 +68,53 @@
 	interface OptionLeg {
 		action: 'BUY' | 'SELL';
 		option_type: 'C' | 'P';
-		target_delta: number;
+		mode?: 'DELTA' | 'OFFSET';
+		target_delta?: number;
+		strike_offset?: number;
 		target_dte: number;
 		contracts: number;
 	}
 
 	let legs = $state<OptionLeg[]>([
-		{ action: 'SELL', option_type: 'P', target_delta: 0.20, target_dte: 30, contracts: 1 },
-		{ action: 'BUY', option_type: 'P', target_delta: 0.10, target_dte: 30, contracts: 1 }
+		{ action: 'SELL', option_type: 'P', mode: 'DELTA', target_delta: 0.20, target_dte: 30, contracts: 1 },
+		{ action: 'BUY', option_type: 'P', mode: 'OFFSET', strike_offset: -25, target_dte: 30, contracts: 1 }
 	]);
 
 	function applyPreset(preset: PresetKey) {
 		selectedPreset = preset;
 		if (preset === 'BULL_PUT_SPREAD') {
 			legs = [
-				{ action: 'SELL', option_type: 'P', target_delta: 0.20, target_dte: 30, contracts: 1 },
-				{ action: 'BUY', option_type: 'P', target_delta: 0.10, target_dte: 30, contracts: 1 }
+				{ action: 'SELL', option_type: 'P', mode: 'DELTA', target_delta: 0.20, target_dte: 30, contracts: 1 },
+				{ action: 'BUY', option_type: 'P', mode: 'OFFSET', strike_offset: -25, target_dte: 30, contracts: 1 }
 			];
 			profitTargetPct = 0.50;
 			stopLossPct = 2.00;
 		} else if (preset === 'BEAR_CALL_SPREAD') {
 			legs = [
-				{ action: 'SELL', option_type: 'C', target_delta: 0.20, target_dte: 30, contracts: 1 },
-				{ action: 'BUY', option_type: 'C', target_delta: 0.10, target_dte: 30, contracts: 1 }
+				{ action: 'SELL', option_type: 'C', mode: 'DELTA', target_delta: 0.20, target_dte: 30, contracts: 1 },
+				{ action: 'BUY', option_type: 'C', mode: 'OFFSET', strike_offset: 25, target_dte: 30, contracts: 1 }
 			];
 			profitTargetPct = 0.50;
 			stopLossPct = 2.00;
 		} else if (preset === 'IRON_CONDOR') {
 			legs = [
-				{ action: 'SELL', option_type: 'P', target_delta: 0.15, target_dte: 45, contracts: 1 },
-				{ action: 'BUY', option_type: 'P', target_delta: 0.05, target_dte: 45, contracts: 1 },
-				{ action: 'SELL', option_type: 'C', target_delta: 0.15, target_dte: 45, contracts: 1 },
-				{ action: 'BUY', option_type: 'C', target_delta: 0.05, target_dte: 45, contracts: 1 }
+				{ action: 'SELL', option_type: 'P', mode: 'DELTA', target_delta: 0.15, target_dte: 45, contracts: 1 },
+				{ action: 'BUY', option_type: 'P', mode: 'OFFSET', strike_offset: -25, target_dte: 45, contracts: 1 },
+				{ action: 'SELL', option_type: 'C', mode: 'DELTA', target_delta: 0.15, target_dte: 45, contracts: 1 },
+				{ action: 'BUY', option_type: 'C', mode: 'OFFSET', strike_offset: 25, target_dte: 45, contracts: 1 }
 			];
 			profitTargetPct = 0.50;
 			stopLossPct = 2.00;
 		} else if (preset === 'STRANGLE') {
 			legs = [
-				{ action: 'SELL', option_type: 'P', target_delta: 0.16, target_dte: 45, contracts: 1 },
-				{ action: 'SELL', option_type: 'C', target_delta: 0.16, target_dte: 45, contracts: 1 }
+				{ action: 'SELL', option_type: 'P', mode: 'DELTA', target_delta: 0.16, target_dte: 45, contracts: 1 },
+				{ action: 'SELL', option_type: 'C', mode: 'DELTA', target_delta: 0.16, target_dte: 45, contracts: 1 }
 			];
 			profitTargetPct = 0.50;
 			stopLossPct = 2.50;
 		} else if (preset === 'NAKED_PUT') {
 			legs = [
-				{ action: 'SELL', option_type: 'P', target_delta: 0.20, target_dte: 30, contracts: 1 }
+				{ action: 'SELL', option_type: 'P', mode: 'DELTA', target_delta: 0.20, target_dte: 30, contracts: 1 }
 			];
 			profitTargetPct = 0.50;
 			stopLossPct = 2.50;
@@ -123,6 +125,8 @@
 		legs.push({
 			action: 'BUY',
 			option_type: 'P',
+			mode: 'OFFSET',
+			strike_offset: -25,
 			target_delta: 0.05,
 			target_dte: legs[0]?.target_dte || 30,
 			contracts: 1
@@ -145,6 +149,8 @@
 	let riskPct = $state(0.015);
 	let fixedContracts = $state(1);
 	let marginMode = $state<'REG_T' | 'CASH_SECURED'>('REG_T');
+	let maxMarginUsagePct = $state(1.0);
+	let earnInterest = $state(true);
 
 	// Entry Filters & Timing
 	let weekdays = $state<number[]>([0, 2, 4]); // 0=Mo, 1=Di, 2=Mi, 3=Do, 4=Fr
@@ -304,9 +310,33 @@
 			newModified['Wochentage'] = { oldValue: weekdays.join(','), newValue: suggested.weekdays.join(',') };
 			weekdays = suggested.weekdays;
 		}
+		if (suggested.sizing_mode !== undefined) {
+			newModified['Sizing Modus'] = { oldValue: sizingMode, newValue: suggested.sizing_mode };
+			sizingMode = suggested.sizing_mode;
+		}
+		if (suggested.margin_mode !== undefined) {
+			newModified['Margin-Modell'] = { oldValue: marginMode, newValue: suggested.margin_mode };
+			marginMode = suggested.margin_mode;
+		}
+		if (suggested.max_margin_usage_pct !== undefined) {
+			newModified['Max Margin %'] = { oldValue: `${(maxMarginUsagePct * 100).toFixed(0)}%`, newValue: `${(suggested.max_margin_usage_pct * 100).toFixed(0)}%` };
+			maxMarginUsagePct = suggested.max_margin_usage_pct;
+		}
+		if (suggested.earn_interest !== undefined) {
+			newModified['Cash-Zinsen'] = { oldValue: earnInterest ? 'Aktiv' : 'Inaktiv', newValue: suggested.earn_interest ? 'Aktiv' : 'Inaktiv' };
+			earnInterest = suggested.earn_interest;
+		}
 		if (suggested.legs && Array.isArray(suggested.legs)) {
 			newModified['Options-Legs'] = { oldValue: `${legs.length} Legs`, newValue: `${suggested.legs.length} Legs` };
-			legs = suggested.legs;
+			legs = suggested.legs.map((l: any, i: number) => ({
+				action: l.action || 'BUY',
+				option_type: l.option_type || 'P',
+				mode: (i > 0 && l.strike_offset !== undefined && l.strike_offset !== null) ? 'OFFSET' : 'DELTA',
+				target_delta: l.target_delta ?? 0.20,
+				strike_offset: l.strike_offset ?? (l.option_type === 'C' ? 25 : -25),
+				target_dte: l.target_dte ?? 30,
+				contracts: l.contracts ?? 1
+			}));
 			selectedPreset = 'CUSTOM';
 		} else {
 			if (suggested.target_dte !== undefined) {
@@ -341,13 +371,29 @@
 			end_date: endDate,
 			initial_capital: initialCapital,
 			slippage: slippage,
-			legs: legs,
+			legs: legs.map((leg, idx) => {
+				const res: any = {
+					action: leg.action,
+					option_type: leg.option_type,
+					target_dte: leg.target_dte,
+					contracts: sizingMode === 'STATIC' ? fixedContracts : leg.contracts
+				};
+				if (idx === 0 || leg.mode === 'DELTA' || leg.strike_offset === undefined || leg.strike_offset === null) {
+					res.target_delta = leg.target_delta ?? 0.20;
+				} else {
+					res.strike_offset = leg.strike_offset;
+				}
+				return res;
+			}),
 			weekdays: weekdays,
 			profit_target_pct: profitTargetPct,
 			stop_loss_pct: stopLossPct,
 			dte_limit: dteLimit,
 			sizing_mode: sizingMode,
 			risk_pct: riskPct,
+			margin_mode: marginMode,
+			max_margin_usage_pct: maxMarginUsagePct,
+			earn_interest: earnInterest,
 			policy_code: policyCode || undefined
 		};
 
@@ -441,13 +487,20 @@
 				slippage: slippage,
 				index_file_path: 'historical_data/SPX/spx_index_history.parquet',
 				options_dir: 'historical_data/SPX/parquet',
-				legs: legs.map((leg) => ({
-					action: leg.action,
-					option_type: leg.option_type,
-					target_delta: leg.target_delta,
-					target_dte: leg.target_dte,
-					contracts: leg.contracts
-				})),
+				legs: legs.map((leg, idx) => {
+					const obj: any = {
+						action: leg.action,
+						option_type: leg.option_type,
+						target_dte: leg.target_dte,
+						contracts: sizingMode === 'STATIC' ? fixedContracts : leg.contracts
+					};
+					if (idx === 0 || leg.mode === 'DELTA' || leg.strike_offset === undefined || leg.strike_offset === null) {
+						obj.target_delta = leg.target_delta ?? 0.20;
+					} else {
+						obj.strike_offset = leg.strike_offset;
+					}
+					return obj;
+				}),
 				entry_filters: {
 					weekdays: weekdays
 				},
@@ -459,6 +512,8 @@
 				sizing_mode: sizingMode,
 				risk_pct: riskPct,
 				margin_mode: marginMode,
+				max_margin_usage_pct: maxMarginUsagePct,
+				earn_interest: earnInterest,
 				policy_code: policyCode.trim() ? policyCode.trim() : undefined
 			};
 
@@ -618,9 +673,20 @@
 		if (cfg.initial_capital) initialCapital = cfg.initial_capital;
 		if (cfg.slippage) slippage = cfg.slippage;
 		if (cfg.sizing_mode) sizingMode = cfg.sizing_mode;
-		if (cfg.risk_pct) riskPct = cfg.risk_pct;
+		if (cfg.risk_pct !== undefined) riskPct = cfg.risk_pct;
+		if (cfg.margin_mode) marginMode = cfg.margin_mode;
+		if (cfg.max_margin_usage_pct !== undefined) maxMarginUsagePct = cfg.max_margin_usage_pct;
+		if (cfg.earn_interest !== undefined) earnInterest = cfg.earn_interest;
 		if (cfg.legs && Array.isArray(cfg.legs) && cfg.legs.length > 0) {
-			legs = cfg.legs;
+			legs = cfg.legs.map((l: any, i: number) => ({
+				action: l.action || 'BUY',
+				option_type: l.option_type || 'P',
+				mode: (i > 0 && l.strike_offset !== undefined && l.strike_offset !== null) ? 'OFFSET' : 'DELTA',
+				target_delta: l.target_delta ?? 0.20,
+				strike_offset: l.strike_offset ?? (l.option_type === 'C' ? 25 : -25),
+				target_dte: l.target_dte ?? 30,
+				contracts: l.contracts ?? 1
+			}));
 			selectedPreset = 'CUSTOM';
 		}
 		if (cfg.entry_filters?.weekdays) {
@@ -1245,22 +1311,78 @@
 										</button>
 									</div>
 
-									<!-- Target Delta -->
-									<div class="flex items-center gap-1.5">
-										<label class="text-[10px] font-medium text-slate-400">Target Delta:</label>
-										<input
-											type="number"
-											min="0.01"
-											max="0.95"
-											step="0.01"
-											bind:value={leg.target_delta}
-											class="w-20 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-center font-mono text-xs text-white focus:border-sky-500 focus:outline-none"
-										/>
-									</div>
+									{#if idx === 0}
+										<!-- Target Delta for Anchor Leg -->
+										<div class="flex items-center gap-1.5">
+											<span class="text-[10px] font-medium text-slate-400">Target Delta:</span>
+											<input
+												type="number"
+												min="0.01"
+												max="0.95"
+												step="0.01"
+												bind:value={leg.target_delta}
+												class="w-20 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-center font-mono text-xs text-white focus:border-sky-500 focus:outline-none"
+											/>
+										</div>
+									{:else}
+										<!-- Mode Switcher & Input for Wings / Spreads -->
+										<div class="flex items-center gap-1.5">
+											<div class="flex items-center rounded border border-slate-700 bg-slate-900 p-0.5">
+												<button
+													type="button"
+													onclick={() => {
+														leg.mode = 'DELTA';
+														if (leg.target_delta === undefined || leg.target_delta === null) leg.target_delta = 0.10;
+														selectedPreset = 'CUSTOM';
+													}}
+													class="rounded px-1.5 py-0.5 text-[10px] font-bold transition {(leg.mode ?? 'DELTA') === 'DELTA'
+														? 'bg-sky-600 text-white'
+														: 'text-slate-400 hover:text-white'}"
+												>
+													Delta
+												</button>
+												<button
+													type="button"
+													onclick={() => {
+														leg.mode = 'OFFSET';
+														if (leg.strike_offset === undefined || leg.strike_offset === null) {
+															leg.strike_offset = leg.option_type === 'C' ? 25 : -25;
+														}
+														selectedPreset = 'CUSTOM';
+													}}
+													class="rounded px-1.5 py-0.5 text-[10px] font-bold transition {leg.mode === 'OFFSET'
+														? 'bg-amber-600 text-white'
+														: 'text-slate-400 hover:text-white'}"
+												>
+													Offset Pkt
+												</button>
+											</div>
+
+											{#if (leg.mode ?? 'DELTA') === 'DELTA'}
+												<input
+													type="number"
+													min="0.01"
+													max="0.95"
+													step="0.01"
+													bind:value={leg.target_delta}
+													title="Target Delta"
+													class="w-16 rounded border border-slate-700 bg-slate-900 px-1.5 py-1 text-center font-mono text-xs text-white focus:border-sky-500 focus:outline-none"
+												/>
+											{:else}
+												<input
+													type="number"
+													step="5"
+													bind:value={leg.strike_offset}
+													title="Strike Offset in Indexpunkten relativ zum vorherigen Leg (z.B. -25 für Put-Spread oder +25 für Call-Spread)"
+													class="w-16 rounded border border-amber-600/60 bg-amber-950/40 px-1.5 py-1 text-center font-mono text-xs text-amber-200 font-bold focus:border-amber-400 focus:outline-none"
+												/>
+											{/if}
+										</div>
+									{/if}
 
 									<!-- Target DTE -->
 									<div class="flex items-center gap-1.5">
-										<label class="text-[10px] font-medium text-slate-400">Target DTE:</label>
+										<span class="text-[10px] font-medium text-slate-400">Target DTE:</span>
 										<input
 											type="number"
 											min="0"
@@ -1272,7 +1394,7 @@
 
 									<!-- Contracts -->
 									<div class="flex items-center gap-1.5">
-										<label class="text-[10px] font-medium text-slate-400">Ratio:</label>
+										<span class="text-[10px] font-medium text-slate-400">Ratio:</span>
 										<input
 											type="number"
 											min="1"
@@ -1382,12 +1504,13 @@
 						<div class="rounded-xl border border-slate-800 bg-slate-900/80 p-4 shadow-xl">
 							<h3 class="mb-3 text-xs font-bold uppercase tracking-wider text-slate-200 flex items-center gap-1.5">
 								<DollarSign class="h-4 w-4 text-emerald-400" />
-								Sizing & Entry / Exit Filter
+								Sizing, Margin & Entry / Exit Filter
 							</h3>
 
+							<!-- Row 1: Position Sizing (Per Trade) -->
 							<div class="grid grid-cols-2 gap-3 text-xs">
 								<div>
-									<label class="block text-[10px] font-medium text-slate-400">Sizing Modus</label>
+									<span class="block text-[10px] font-medium text-slate-400">Position Sizing (Pro Trade)</span>
 									<select
 										bind:value={sizingMode}
 										class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 focus:border-sky-500 focus:outline-none"
@@ -1398,23 +1521,66 @@
 								</div>
 								<div>
 									{#if sizingMode === 'RISK_PCT'}
-										<label class="block text-[10px] font-medium text-slate-400">Risiko % Budget</label>
+										<span class="block text-[10px] font-medium text-slate-400">Risiko % pro Trade (Equity Budget)</span>
 										<input
 											type="number"
 											step="0.005"
+											min="0.001"
+											max="1.0"
 											bind:value={riskPct}
 											class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 focus:border-sky-500 focus:outline-none"
 										/>
+										<span class="text-[9px] text-slate-500 block mt-0.5">{(riskPct * 100).toFixed(1)}% der Equity pro Trade</span>
 									{:else}
-										<label class="block text-[10px] font-medium text-slate-400">Feste Kontrakte</label>
+										<span class="block text-[10px] font-medium text-slate-400">Feste Kontrakte</span>
 										<input
 											type="number"
 											min="1"
 											bind:value={fixedContracts}
 											class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 focus:border-sky-500 focus:outline-none"
 										/>
+										<span class="text-[9px] text-slate-500 block mt-0.5">Feste Kontraktanzahl</span>
 									{/if}
 								</div>
+							</div>
+
+							<!-- Row 2: Portfolio Margin Model & Max Utilization Guardrail -->
+							<div class="grid grid-cols-2 gap-3 mt-3 text-xs border-t border-slate-800/80 pt-3">
+								<div>
+									<span class="block text-[10px] font-medium text-slate-400">Margin Modell</span>
+									<select
+										bind:value={marginMode}
+										class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 focus:border-sky-500 focus:outline-none"
+									>
+										<option value="REG_T">Reg-T (Standard Margin)</option>
+										<option value="CASH_SECURED">Cash-Secured (100% Cash)</option>
+									</select>
+								</div>
+								<div>
+									<span class="block text-[10px] font-medium text-slate-400">Max Portfolio Margin (%)</span>
+									<input
+										type="number"
+										step="0.05"
+										min="0.10"
+										max="2.00"
+										bind:value={maxMarginUsagePct}
+										class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 focus:border-sky-500 focus:outline-none"
+									/>
+									<span class="text-[9px] text-slate-500 block mt-0.5">Max {(maxMarginUsagePct * 100).toFixed(0)}% Margin über alle Positionen</span>
+								</div>
+							</div>
+
+							<!-- Row 3: Cash & Interest Toggle -->
+							<div class="mt-2.5 flex items-center gap-2">
+								<input
+									type="checkbox"
+									id="earnInterestChk"
+									bind:checked={earnInterest}
+									class="rounded border-slate-700 bg-slate-950 text-sky-600 focus:ring-sky-500"
+								/>
+								<label for="earnInterestChk" class="text-[11px] text-slate-300 cursor-pointer">
+									Cash-Verzinsung aktiv (Risk-Free Rate auf freies Kapital)
+								</label>
 							</div>
 
 							<!-- Weekdays Selection -->
