@@ -12,8 +12,12 @@ class SignalEngine:
         self.index_file_path = os.path.abspath(index_file_path)
         self.filters = filters
         self.df_index = None
+        self._cached_index_df = None
 
     def _load_index_data(self) -> pl.DataFrame:
+        if self._cached_index_df is not None:
+            return self._cached_index_df.clone()
+
         if not os.path.exists(self.index_file_path):
             raise FileNotFoundError(f"Underlying index price file not found: {self.index_file_path}")
 
@@ -184,7 +188,9 @@ class SignalEngine:
             df = df.with_columns(pl.lit(0.0).alias("rfr"))
             logger.warning(f"Failed to load separate RFR dataset: {e}. Defaulting RFR to 0%.")
 
-        return df.sort("quote_date")
+        sorted_df = df.sort("quote_date")
+        self._cached_index_df = sorted_df
+        return sorted_df.clone()
 
     def precalculate_indicators(self, rules: List[str]) -> pl.DataFrame:
         """

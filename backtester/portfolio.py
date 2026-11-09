@@ -26,26 +26,41 @@ class Leg:
         self.vega = 0.0
         self.implied_volatility = 0.0
 
-    def update_price(self, quote_date: date, df_day: pl.DataFrame) -> bool:
+    def update_price(self, quote_date: date, df_day: pl.DataFrame, chain_lookup: Optional[dict] = None) -> bool:
         """
         Updates the option's current price and Greeks from the daily options chain.
         Returns True if successful, False if the contract was not found.
         """
-        # Match by strike, expiration, and option type (case-insensitive)
-        match_df = df_day.filter(
-            (pl.col("strike") == self.strike) & 
-            (pl.col("expire_date") == self.expire_date) & 
-            (pl.col("option_type").str.to_uppercase().str.slice(0, 1) == self.option_type)
-        )
-        
-        if match_df.height == 0:
-            logger.warning(
-                f"Option contract not found on {quote_date}: "
-                f"{self.option_type} Strike {self.strike} Expire {self.expire_date}"
-            )
-            return False
+        row = None
+        if chain_lookup is not None:
+            row = chain_lookup.get((self.strike, self.expire_date, self.option_type))
+            if row is None:
+                row = chain_lookup.get((self.strike, self.expire_date, self.option_type[:1].upper()))
+
+        if row is None:
+            # Match by strike, expiration, and option type (optimized for normalized columns)
+            is_norm = df_day.height > 0 and len(str(df_day["option_type"][0])) == 1
+            if is_norm:
+                match_df = df_day.filter(
+                    (pl.col("strike") == self.strike) & 
+                    (pl.col("expire_date") == self.expire_date) & 
+                    (pl.col("option_type") == self.option_type)
+                )
+            else:
+                match_df = df_day.filter(
+                    (pl.col("strike") == self.strike) & 
+                    (pl.col("expire_date") == self.expire_date) & 
+                    (pl.col("option_type").str.to_uppercase().str.slice(0, 1) == self.option_type)
+                )
             
-        row = match_df.row(0, named=True)
+            if match_df.height == 0:
+                logger.warning(
+                    f"Option contract not found on {quote_date}: "
+                    f"{self.option_type} Strike {self.strike} Expire {self.expire_date}"
+                )
+                return False
+                
+            row = match_df.row(0, named=True)
         
         # Calculate mid price
         bid = row.get("bid")
@@ -134,14 +149,14 @@ class Trade:
         # Net cash flow at entry (positive = credit received, negative = debit paid)
         self.initial_net_premium = sum(-leg.get_entry_value() for leg in self.legs)
 
-    def update_state(self, quote_date: date, df_day: pl.DataFrame) -> None:
+    def update_state(self, quote_date: date, df_day: pl.DataFrame, chain_lookup: Optional[dict] = None) -> None:
         """
         Update the pricing and Greeks of all legs and current underlying spot price.
         """
         if df_day.height > 0:
             self.underlying_last = df_day["underlying_last"][0]
         for leg in self.legs:
-            leg.update_price(quote_date, df_day)
+            leg.update_price(quote_date, df_day, chain_lookup=chain_lookup)
 
     def get_margin_requirement(self, margin_mode: str, spot_price: float) -> float:
         """

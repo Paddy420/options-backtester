@@ -143,6 +143,22 @@ class BacktestEngine:
             # ----------------------------------------------------
             # Step 1: Update & Evaluate Exits/Rolls on Active Trades
             # ----------------------------------------------------
+            # Pre-filter batch lookup for all active legs on this day to eliminate repeated O(N) table scans
+            chain_lookup = None
+            if self.portfolio.active_trades and df_day.height > 0:
+                active_legs = [leg for t in self.portfolio.active_trades for leg in t.legs]
+                active_strikes = list({leg.strike for leg in active_legs})
+                active_expirations = list({leg.expire_date for leg in active_legs})
+                matched_df = df_day.filter(
+                    pl.col("strike").is_in(active_strikes) & 
+                    pl.col("expire_date").is_in(active_expirations)
+                )
+                if matched_df.height > 0:
+                    chain_lookup = {}
+                    for row in matched_df.to_dicts():
+                        opt_char = str(row["option_type"])[:1].upper()
+                        chain_lookup[(row["strike"], row["expire_date"], opt_char)] = row
+
             # Iterate on a copy of the list since we mutate the original list during exit_trade/roll_trade
             for trade in list(self.portfolio.active_trades):
                 # Check for physical expiration (contracts expire at EOD)
@@ -158,7 +174,7 @@ class BacktestEngine:
                     self.portfolio.exit_trade(trade, quote_date, slippage=0.0, reason="Expiration")
                     continue
 
-                trade.update_state(quote_date, df_day)
+                trade.update_state(quote_date, df_day, chain_lookup=chain_lookup)
 
                 # Check composable adjustment policies first (if provided)
                 if self.adjustment_policies:
@@ -412,9 +428,13 @@ class BacktestEngine:
         selected_legs_data = []
         leg_matching_failed = False
         
+        is_normalized = df_day.height > 0 and len(str(df_day["option_type"][0])) == 1
         for leg_cfg in legs_cfg:
-            # Filter by option type
-            df_leg = df_day.filter(pl.col("option_type").str.to_uppercase().str.slice(0, 1) == leg_cfg.option_type)
+            # Filter by option type (fast path when normalized)
+            if is_normalized:
+                df_leg = df_day.filter(pl.col("option_type") == leg_cfg.option_type)
+            else:
+                df_leg = df_day.filter(pl.col("option_type").str.to_uppercase().str.slice(0, 1) == leg_cfg.option_type)
             if df_leg.height == 0:
                 leg_matching_failed = True
                 break
@@ -772,12 +792,20 @@ class BacktestEngine:
             
             # 2. For each leg in the current trade, find the contract on closest_expire with the same strike and option type
             new_legs = []
+            is_normalized = df_day.height > 0 and len(str(df_day["option_type"][0])) == 1
             for leg in trade.legs:
-                df_match = df_day.filter(
-                    (pl.col("expire_date") == closest_expire) & 
-                    (pl.col("strike") == leg.strike) & 
-                    (pl.col("option_type").str.to_uppercase().str.slice(0, 1) == leg.option_type)
-                )
+                if is_normalized:
+                    df_match = df_day.filter(
+                        (pl.col("expire_date") == closest_expire) & 
+                        (pl.col("strike") == leg.strike) & 
+                        (pl.col("option_type") == leg.option_type)
+                    )
+                else:
+                    df_match = df_day.filter(
+                        (pl.col("expire_date") == closest_expire) & 
+                        (pl.col("strike") == leg.strike) & 
+                        (pl.col("option_type").str.to_uppercase().str.slice(0, 1) == leg.option_type)
+                    )
                 if df_match.height == 0:
                     logger.warning(f"Could not find matching contract for ROLL_OUT: {leg.option_type} strike {leg.strike} exp {closest_expire}")
                     return None

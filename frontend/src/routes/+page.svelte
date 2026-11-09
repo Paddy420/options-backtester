@@ -27,7 +27,8 @@
 		Database,
 		Upload,
 		HardDrive,
-		FileSpreadsheet
+		FileSpreadsheet,
+		Zap
 	} from 'lucide-svelte';
 
 	// Navigation Tabs
@@ -462,6 +463,9 @@
 	// Backtest Execution & Results State
 	let isRunningBacktest = $state(false);
 	let backtestMetrics = $state<any>(null);
+	let backtestDuration = $state<number | null>(null);
+	let elapsedSeconds = $state(0);
+	let timerInterval: any = null;
 	let equityCurve = $state<Array<{ quote_date: string; total_equity: number }>>([]);
 	let trades = $state<any[]>([]);
 	let tradesFilter = $state<'ALL' | 'WINS' | 'LOSSES'>('ALL');
@@ -500,6 +504,12 @@
 
 	async function runActiveBacktest() {
 		isRunningBacktest = true;
+		backtestDuration = null;
+		elapsedSeconds = 0;
+		if (timerInterval) clearInterval(timerInterval);
+		timerInterval = setInterval(() => {
+			elapsedSeconds = Number((elapsedSeconds + 0.1).toFixed(1));
+		}, 100);
 		try {
 			const payload = {
 				start_date: startDate,
@@ -548,6 +558,7 @@
 			if (res.ok) {
 				const data = await res.json();
 				backtestMetrics = data.metrics;
+				backtestDuration = data.metrics?.execution_time_seconds ?? elapsedSeconds;
 				trades = data.trades || [];
 				equityCurve = (data.daily_records || []).map((r: any) => ({
 					quote_date: r.quote_date || r.date,
@@ -560,6 +571,7 @@
 		} catch (e) {
 			alert(`Verbindungsfehler beim Backtest: ${e}`);
 		} finally {
+			if (timerInterval) clearInterval(timerInterval);
 			isRunningBacktest = false;
 		}
 	}
@@ -1235,12 +1247,19 @@
 							>
 								{#if isRunningBacktest}
 									<RefreshCw class="h-4 w-4 animate-spin" />
-									<span>Berechne Backtest...</span>
+									<span>Berechne... ({elapsedSeconds.toFixed(1)}s)</span>
 								{:else}
 									<Play class="h-4 w-4 fill-white" />
 									<span>Backtest Starten</span>
 								{/if}
 							</button>
+
+							{#if backtestDuration !== null}
+								<div class="flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-950/40 px-2.5 py-1.5 text-xs text-emerald-400 font-medium animate-fadeIn">
+									<Zap class="h-3.5 w-3.5" />
+									<span>{backtestDuration}s</span>
+								</div>
+							{/if}
 						</div>
 					</div>
 

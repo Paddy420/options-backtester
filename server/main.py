@@ -86,8 +86,11 @@ def health():
 @app.post("/api/backtest/run")
 def run_backtest(config: BacktestConfig):
     try:
+        import time
+        start_time = time.time()
         engine = BacktestEngine(config)
         daily_records, closed_trades = engine.run()
+        execution_time = round(time.time() - start_time, 2)
         if not daily_records:
             return {"status": "EMPTY", "message": "No trading days found", "metrics": {}}
 
@@ -99,6 +102,7 @@ def run_backtest(config: BacktestConfig):
         )
         t_metrics = calculate_trade_metrics(closed_trades)
         metrics = {**p_metrics, **t_metrics}
+        metrics["execution_time_seconds"] = execution_time
         if "cagr" not in metrics and "annualized_return_pct" in metrics:
             metrics["cagr"] = metrics["annualized_return_pct"]
         trades_summary = []

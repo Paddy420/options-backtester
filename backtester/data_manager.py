@@ -11,8 +11,10 @@ class DataManager:
         self.options_dir = os.path.abspath(options_dir)
         self.active_year = None
         self.active_month = None
+        self.df_year = None
         self.df_month = pl.DataFrame()
         self.cached_file = None
+        self._day_cache = {}
 
     def _find_parquet_file(self, year: int) -> str:
         # Look for any file matching *_eod_{year}.parquet or eod_{year}.parquet
@@ -36,51 +38,38 @@ class DataManager:
                     
         raise FileNotFoundError(f"No options parquet file found for year {year} in directory: {self.options_dir}")
 
-    def load_month(self, year: int, month: int) -> None:
+    def load_year(self, year: int) -> None:
+        """
+        Loads and caches options data for an entire year once, avoiding repetitive
+        scans and decompressions of multi-gigabyte parquet files.
+        """
+        if self.active_year == year and self.df_year is not None:
+            return
+
         file_path = self._find_parquet_file(year)
-        
-        # If the file path is different or not loaded, load the full year DataFrame lazily or read it
-        # Note: We can read the Parquet file and filter it using Polars for maximum speed.
-        logger.info(f"Loading options data for {year}-{month:02d} from {os.path.basename(file_path)}...")
-        
-        # We read the file and filter immediately to the target month to keep memory footprint minimal.
-        # Ensure we cast quote_date and expire_date to Date for consistency.
+        logger.info(f"Loading and caching options data for year {year} from {os.path.basename(file_path)}...")
+
         df_lazy = pl.scan_parquet(file_path)
-        
-        # Normalize date column parsing if needed (in case they are stored as strings/ints)
-        # Note: In our database they are stored as Dates or can be cast.
-        # Let's write a robust filter that handles both Date type and String/Int representations.
-        
-        # We look at the schema first or just cast.
         schema = df_lazy.collect_schema()
         quote_date_type = schema.get("quote_date")
-        
-        filter_expr = None
-        is_quote_date_temporal = quote_date_type == pl.Date or str(quote_date_type).startswith("Datetime")
-        
-        if is_quote_date_temporal:
+
+        # 1. Normalize quote_date to Date
+        if quote_date_type == pl.Date or str(quote_date_type).startswith("Datetime"):
             df_lazy = df_lazy.with_columns(pl.col("quote_date").cast(pl.Date))
-            filter_expr = (pl.col("quote_date").dt.year() == year) & (pl.col("quote_date").dt.month() == month)
         elif quote_date_type in (pl.Utf8, pl.String):
-            # Format: 'YYYY-MM-DD' or 'YYYYMMDD'
             df_lazy = df_lazy.with_columns([
                 pl.col("quote_date").str.strptime(pl.Date, "%Y-%m-%d", strict=False)
                 .fill_null(pl.col("quote_date").str.strptime(pl.Date, "%Y%m%d", strict=False))
                 .alias("quote_date")
             ])
-            filter_expr = (pl.col("quote_date").dt.year() == year) & (pl.col("quote_date").dt.month() == month)
         else:
-            # Maybe integer? format YYYYMMDD
             df_lazy = df_lazy.with_columns([
                 pl.col("quote_date").cast(pl.String).str.strptime(pl.Date, "%Y%m%d", strict=False).alias("quote_date")
             ])
-            filter_expr = (pl.col("quote_date").dt.year() == year) & (pl.col("quote_date").dt.month() == month)
 
-        # Do the same normalization for expire_date
+        # 2. Normalize expire_date to Date
         expire_date_type = schema.get("expire_date")
-        is_expire_date_temporal = expire_date_type == pl.Date or str(expire_date_type).startswith("Datetime")
-        
-        if is_expire_date_temporal:
+        if expire_date_type == pl.Date or str(expire_date_type).startswith("Datetime"):
             df_lazy = df_lazy.with_columns(pl.col("expire_date").cast(pl.Date))
         elif expire_date_type in (pl.Utf8, pl.String):
             df_lazy = df_lazy.with_columns([
@@ -93,24 +82,48 @@ class DataManager:
                 pl.col("expire_date").cast(pl.String).str.strptime(pl.Date, "%Y%m%d", strict=False).alias("expire_date")
             ])
 
-        # Cast option_type to String to avoid Categorical vs String expression errors in Polars
+        # 3. Normalize option_type to clean 1-char uppercase ('C', 'P')
         if "option_type" in schema:
-            df_lazy = df_lazy.with_columns(pl.col("option_type").cast(pl.String))
+            df_lazy = df_lazy.with_columns(
+                pl.col("option_type").cast(pl.String).str.to_uppercase().str.slice(0, 1).alias("option_type")
+            )
 
-        # Execute filter and collect
-        self.df_month = df_lazy.filter(filter_expr).collect()
+        # Collect full year into memory once
+        df_year = df_lazy.collect()
+
+        # Free previous year
+        self.df_year = None
+        self._day_cache.clear()
+
+        # Build day partition cache for instant O(1) daily lookups
+        if df_year.height > 0:
+            raw_parts = df_year.partition_by("quote_date", as_dict=True)
+            self._day_cache = {k[0]: v for k, v in raw_parts.items()}
+        else:
+            self._day_cache = {}
+
+        self.df_year = df_year
         self.active_year = year
-        self.active_month = month
+        self.active_month = None
         self.cached_file = file_path
+        logger.info(f"Loaded {df_year.height:,} option contracts for year {year} ({len(self._day_cache)} trading days cached).")
+
+    def load_month(self, year: int, month: int) -> None:
+        """
+        Loads the specified month from the cached year DataFrame.
+        """
+        if self.active_year != year or self.df_year is None:
+            self.load_year(year)
+        
+        self.df_month = self.df_year.filter(pl.col("quote_date").dt.month() == month)
+        self.active_month = month
         logger.info(f"Loaded {self.df_month.height:,} option contracts for {year}-{month:02d}.")
 
     def get_day_chain(self, date_val: date) -> pl.DataFrame:
         """
-        Retrieves the options chain for a specific day. Loads the month if not already cached.
+        Retrieves the options chain for a specific day from the in-memory partition cache.
         """
-        if self.active_year != date_val.year or self.active_month != date_val.month:
-            self.load_month(date_val.year, date_val.month)
+        if self.active_year != date_val.year or self.df_year is None:
+            self.load_year(date_val.year)
             
-        # Filter in memory (extremely fast)
-        df_day = self.df_month.filter(pl.col("quote_date") == date_val)
-        return df_day
+        return self._day_cache.get(date_val, pl.DataFrame())
