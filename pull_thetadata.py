@@ -309,8 +309,8 @@ def save_to_parquet(df, dest_dir, symbol):
             existing_df = existing_df.select(year_df.columns)
             # Concatenate
             combined_df = pl.concat([existing_df, year_df], how="vertical")
-            # Drop duplicates based on quote_date, strike, expire_date, option_type
-            combined_df = combined_df.unique(subset=["quote_date", "strike", "expire_date", "option_type"])
+            # Drop duplicates based on quote_date, strike, expire_date, option_type, keeping latest pulled values
+            combined_df = combined_df.unique(subset=["quote_date", "strike", "expire_date", "option_type"], keep="last")
         else:
             combined_df = year_df
             

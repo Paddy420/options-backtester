@@ -3,7 +3,7 @@ import json
 import asyncio
 import tempfile
 from typing import Optional, List, Dict, Any
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, BackgroundTasks, UploadFile, File, Form
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, BackgroundTasks, UploadFile, File, Form, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
@@ -166,7 +166,8 @@ async def upload_parquet_files(
     files: List[UploadFile] = File(...),
     symbol: str = Form("SPX"),
     auto_extract_index: bool = Form(True),
-    data_type: str = Form("AUTO")
+    data_type: str = Form("AUTO"),
+    clean_overwrite: bool = Form(False)
 ):
     try:
         results = []
@@ -188,7 +189,8 @@ async def upload_parquet_files(
                     original_filename=filename,
                     symbol=symbol,
                     auto_extract_index=auto_extract_index,
-                    data_type=data_type
+                    data_type=data_type,
+                    clean_overwrite=clean_overwrite
                 )
                 results.append(res)
                 total_rows += res.get("rows_uploaded", res.get("rows_processed", 0))
@@ -202,12 +204,29 @@ async def upload_parquet_files(
             "status": "SUCCESS",
             "files_processed": len(files),
             "data_type_requested": data_type,
+            "clean_overwrite": clean_overwrite,
             "total_rows_uploaded": total_rows,
             "years_affected": sorted(list(all_years)),
             "details": results
         }
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+@app.delete("/api/data/file")
+def delete_parquet_file_endpoint(symbol: str = "SPX", filename: str = Query(...)):
+    try:
+        return data_service.delete_parquet_file(symbol=symbol, filename=filename)
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+@app.post("/api/data/prune-mock")
+def prune_mock_days_endpoint(symbol: str = "SPX", min_contracts: int = 100):
+    try:
+        return data_service.prune_incomplete_days(symbol=symbol, min_contracts=min_contracts)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/data/sync-thetadata")
 def sync_thetadata_endpoint(req: ThetaDataSyncRequest):

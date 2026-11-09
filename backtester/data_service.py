@@ -186,13 +186,15 @@ class DataService:
         original_filename: str,
         symbol: str = "SPX",
         auto_extract_index: bool = True,
-        data_type: str = "AUTO"
+        data_type: str = "AUTO",
+        clean_overwrite: bool = False
     ) -> Dict[str, Any]:
         """
         Processes an uploaded parquet file (or bytes/buffer), normalizes columns,
         merges it into yearly partitioned files `{symbol.lower()}_eod_{year}.parquet`,
         and automatically updates the underlying index history if requested.
         Supports data_type: 'AUTO', 'OPTIONS' (Option EOD), or 'INDEX' (Index EOD).
+        If clean_overwrite is True, existing yearly files for affected years are replaced completely.
         """
         sym = symbol.upper()
         symbol_dir = os.path.join(self.base_data_dir, sym)
@@ -330,12 +332,12 @@ class DataService:
             year_df = df_with_year.filter(pl.col("year") == year).drop("year")
             file_path = os.path.join(dest_dir, f"{sym.lower()}_eod_{year}.parquet")
 
-            if os.path.exists(file_path):
+            if os.path.exists(file_path) and not clean_overwrite:
                 existing_df = pl.read_parquet(file_path)
                 existing_df = existing_df.select(year_df.columns)
                 combined_df = pl.concat([existing_df, year_df], how="vertical")
-                # Deduplicate based on quote_date, strike, expire_date, option_type
-                combined_df = combined_df.unique(subset=["quote_date", "strike", "expire_date", "option_type"])
+                # Deduplicate based on quote_date, strike, expire_date, option_type, keeping latest uploaded values
+                combined_df = combined_df.unique(subset=["quote_date", "strike", "expire_date", "option_type"], keep="last")
             else:
                 combined_df = year_df
 
@@ -588,6 +590,88 @@ class DataService:
             "log": log_output,
             "index_result": index_res,
             "message": f"ThetaData sync completed successfully for {sym} (Target: {target})."
+        }
+
+    def delete_parquet_file(self, symbol: str, filename: str) -> Dict[str, Any]:
+        """
+        Safely deletes a specific parquet file for a symbol and refreshes the underlying index.
+        """
+        sym = symbol.upper()
+        clean_name = os.path.basename(filename)
+        if not clean_name.endswith(".parquet"):
+            raise ValueError(f"Ungültiger Dateiname: {clean_name}")
+
+        target_path = os.path.join(self.base_data_dir, sym, "parquet", clean_name)
+        if not os.path.exists(target_path):
+            target_path = os.path.join(self.base_data_dir, sym, clean_name)
+            if not os.path.exists(target_path):
+                raise FileNotFoundError(f"Datei '{clean_name}' für Symbol {sym} nicht gefunden.")
+
+        os.remove(target_path)
+        logger.info(f"Deleted parquet file: {target_path}")
+
+        index_status = None
+        if "eod" in clean_name.lower():
+            try:
+                index_status = self.extract_underlying_index(symbol=sym)
+            except Exception as e:
+                logger.warning(f"Could not refresh index after deleting {clean_name}: {e}")
+
+        return {
+            "status": "SUCCESS",
+            "symbol": sym,
+            "filename": clean_name,
+            "message": f"Datei '{clean_name}' erfolgreich gelöscht.",
+            "index_refreshed": index_status is not None
+        }
+
+    def prune_incomplete_days(self, symbol: str = "SPX", min_contracts: int = 100) -> Dict[str, Any]:
+        """
+        Detects and removes dummy or corrupted days (e.g. days with < min_contracts contracts,
+        such as the 10 mock rows generated during offline testing) from the options archive.
+        Also refreshes the underlying index.
+        """
+        sym = symbol.upper()
+        parquet_dir = os.path.join(self.base_data_dir, sym, "parquet")
+        if not os.path.exists(parquet_dir):
+            return {"status": "NO_DIR", "symbol": sym, "removed_days": [], "message": "Options directory not found."}
+
+        parquet_files = sorted(glob.glob(os.path.join(parquet_dir, "*.parquet")))
+        total_rows_removed = 0
+        pruned_days = []
+
+        for fp in parquet_files:
+            try:
+                df = pl.read_parquet(fp)
+                if "quote_date" not in df.columns:
+                    continue
+
+                # Count rows per date
+                counts = df.group_by("quote_date").len()
+                bad_dates = counts.filter(pl.col("len") < min_contracts)["quote_date"].to_list()
+
+                if bad_dates:
+                    initial_count = df.height
+                    df_clean = df.filter(~pl.col("quote_date").is_in(bad_dates))
+                    diff = initial_count - df_clean.height
+                    total_rows_removed += diff
+                    for bd in bad_dates:
+                        pruned_days.append(str(bd).split("T")[0])
+
+                    df_clean.write_parquet(fp, compression="snappy")
+                    logger.info(f"Pruned {diff} rows for {len(bad_dates)} incomplete days in {os.path.basename(fp)}")
+            except Exception as e:
+                logger.error(f"Error scanning {fp} for prune: {e}")
+
+        idx_info = self.extract_underlying_index(symbol=sym)
+
+        return {
+            "status": "SUCCESS",
+            "symbol": sym,
+            "total_rows_pruned": total_rows_removed,
+            "pruned_dates": sorted(list(set(pruned_days))),
+            "index_trading_days": idx_info.get("trading_days", 0),
+            "message": f"{total_rows_removed} Dummy/Incomplete Zeilen an {len(pruned_days)} Tagen erfolgreich bereinigt."
         }
 
 

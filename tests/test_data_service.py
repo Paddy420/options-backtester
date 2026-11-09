@@ -247,4 +247,89 @@ def test_data_type_explicit_distinction(temp_data_dir):
     assert "Mock index saved" in sync_idx["log"]
 
 
+def test_merge_overwrites_with_keep_last(tmp_path):
+    base_dir = tmp_path / "data"
+    service = DataService(base_data_dir=str(base_dir))
+
+    # Initial row: bid = 10.0 (dummy)
+    df1 = pl.DataFrame({
+        "quote_date": [datetime(2023, 5, 10)],
+        "underlying_last": [4100.0],
+        "expire_date": [datetime(2023, 6, 16)],
+        "dte": [37.0],
+        "strike": [4000.0],
+        "bid": [10.0],
+        "ask": [11.0],
+        "last": [10.5],
+        "volume": [100],
+        "implied_volatility": [0.18],
+        "delta": [-0.20],
+        "gamma": [0.001],
+        "vega": [0.05],
+        "theta": [-0.10],
+        "rho": [-0.02],
+        "option_type": ["P"]
+    })
+    p1 = tmp_path / "init.parquet"
+    df1.write_parquet(p1)
+    service.process_and_merge_parquet(str(p1), "init.parquet", symbol="SPX")
+
+    # New row with exact same key but real price: bid = 25.0
+    df2 = pl.DataFrame({
+        "quote_date": [datetime(2023, 5, 10)],
+        "underlying_last": [4100.0],
+        "expire_date": [datetime(2023, 6, 16)],
+        "dte": [37.0],
+        "strike": [4000.0],
+        "bid": [25.0],
+        "ask": [26.0],
+        "last": [25.5],
+        "volume": [200],
+        "implied_volatility": [0.22],
+        "delta": [-0.25],
+        "gamma": [0.002],
+        "vega": [0.06],
+        "theta": [-0.12],
+        "rho": [-0.03],
+        "option_type": ["P"]
+    })
+    p2 = tmp_path / "update.parquet"
+    df2.write_parquet(p2)
+    service.process_and_merge_parquet(str(p2), "update.parquet", symbol="SPX")
+
+    target_file = base_dir / "SPX" / "parquet" / "spx_eod_2023.parquet"
+    saved = pl.read_parquet(target_file)
+    assert saved.height == 1
+    assert saved["bid"][0] == 25.0  # Newer data overwrote the older dummy data!
+
+
+def test_delete_and_prune_data(tmp_path):
+    base_dir = tmp_path / "data"
+    service = DataService(base_data_dir=str(base_dir))
+
+    # Create dummy data with 10 rows on 2026-11-07
+    mock_res = service.sync_thetadata(symbol="SPX", mock=True)
+    assert mock_res["status"] == "SUCCESS"
+
+    status = service.get_status("SPX")
+    assert status["total_files"] == 1
+    assert status["total_rows"] == 10
+
+    # Prune incomplete days (< 100 contracts)
+    prune_res = service.prune_incomplete_days(symbol="SPX", min_contracts=100)
+    assert prune_res["status"] == "SUCCESS"
+    assert prune_res["total_rows_pruned"] == 10
+
+    status_after = service.get_status("SPX")
+    assert status_after["total_rows"] == 0
+
+    # Delete file
+    del_res = service.delete_parquet_file("SPX", "spx_eod_2026.parquet")
+    assert del_res["status"] == "SUCCESS"
+
+    status_final = service.get_status("SPX")
+    assert status_final["total_files"] == 0
+
+
+
 

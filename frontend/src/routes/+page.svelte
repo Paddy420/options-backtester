@@ -663,6 +663,9 @@
 	let uploadMessage = $state<{ type: 'success' | 'error'; text: string; details?: any } | null>(null);
 	let autoExtractIndex = $state(true);
 	let uploadDataType = $state<'AUTO' | 'OPTIONS' | 'INDEX'>('AUTO');
+	let cleanOverwrite = $state(false);
+	let isDeletingFile = $state(false);
+	let isPruningMock = $state(false);
 	let fileInputElement = $state<HTMLInputElement | null>(null);
 
 	// ThetaData Sync State
@@ -700,6 +703,7 @@
 		formData.append('symbol', dataSymbol);
 		formData.append('auto_extract_index', autoExtractIndex ? 'true' : 'false');
 		formData.append('data_type', uploadDataType);
+		formData.append('clean_overwrite', cleanOverwrite ? 'true' : 'false');
 
 		try {
 			const res = await fetch('/api/data/upload', {
@@ -710,7 +714,7 @@
 			if (res.ok) {
 				uploadMessage = {
 					type: 'success',
-					text: `${data.files_processed} Datei(en) erfolgreich verarbeitet (${uploadDataType === 'AUTO' ? 'Auto-Erkennung' : uploadDataType})! ${data.total_rows_uploaded.toLocaleString()} Zeilen verarbeitet.`,
+					text: `${data.files_processed} Datei(en) erfolgreich verarbeitet (${data.clean_overwrite ? 'Clean Overwrite' : (uploadDataType === 'AUTO' ? 'Auto-Erkennung' : uploadDataType)})! ${data.total_rows_uploaded.toLocaleString()} Zeilen verarbeitet.`,
 					details: data.details
 				};
 				await loadDataStatus();
@@ -728,6 +732,70 @@
 		} finally {
 			isUploading = false;
 			if (fileInputElement) fileInputElement.value = '';
+		}
+	}
+
+	async function deleteParquetFile(filename: string) {
+		if (!confirm(`Möchtest du die Datei '${filename}' wirklich dauerhaft aus dem Speicher löschen?`)) {
+			return;
+		}
+		isDeletingFile = true;
+		try {
+			const res = await fetch(`/api/data/file?symbol=${encodeURIComponent(dataSymbol)}&filename=${encodeURIComponent(filename)}`, {
+				method: 'DELETE'
+			});
+			const data = await res.json();
+			if (res.ok) {
+				uploadMessage = {
+					type: 'success',
+					text: data.message || `Datei '${filename}' wurde erfolgreich gelöscht.`
+				};
+				await loadDataStatus();
+			} else {
+				uploadMessage = {
+					type: 'error',
+					text: data.detail || 'Fehler beim Löschen der Datei.'
+				};
+			}
+		} catch (e: any) {
+			uploadMessage = {
+				type: 'error',
+				text: e.message || 'Netzwerkfehler beim Löschen.'
+			};
+		} finally {
+			isDeletingFile = false;
+		}
+	}
+
+	async function pruneMockDays() {
+		if (!confirm(`Sollen alle künstlichen Mock-/Dummy-Tage (< 100 Zeilen) für ${dataSymbol} automatisch bereinigt werden?`)) {
+			return;
+		}
+		isPruningMock = true;
+		try {
+			const res = await fetch(`/api/data/prune-mock?symbol=${encodeURIComponent(dataSymbol)}&min_contracts=100`, {
+				method: 'POST'
+			});
+			const data = await res.json();
+			if (res.ok) {
+				uploadMessage = {
+					type: 'success',
+					text: data.message || 'Dummy-Daten erfolgreich bereinigt!'
+				};
+				await loadDataStatus();
+			} else {
+				uploadMessage = {
+					type: 'error',
+					text: data.detail || 'Fehler bei der Bereinigung.'
+				};
+			}
+		} catch (e: any) {
+			uploadMessage = {
+				type: 'error',
+				text: e.message || 'Netzwerkfehler bei der Bereinigung.'
+			};
+		} finally {
+			isPruningMock = false;
 		}
 	}
 
@@ -2085,6 +2153,11 @@
 								<input type="checkbox" bind:checked={autoExtractIndex} class="rounded border-slate-700 bg-slate-800 text-sky-500" />
 								Index auto-sync
 							</label>
+
+							<label class="flex items-center gap-1.5 text-xs text-amber-300 cursor-pointer" title="Ersetzt betroffene Jahresdateien komplett, anstatt sie mit bestehenden Zeilen zu mergen.">
+								<input type="checkbox" bind:checked={cleanOverwrite} class="rounded border-amber-600 bg-slate-800 text-amber-500" />
+								<span>Clean Overwrite</span>
+							</label>
 						</div>
 					</div>
 
@@ -2262,9 +2335,21 @@
 								Übersicht aller partitionierten Jahres-Dateien in <code class="text-sky-300">historical_data/{dataSymbol}/parquet/</code>
 							</p>
 						</div>
-						<span class="text-xs font-mono text-slate-400">
-							{dataStatus?.parquet_files?.length || 0} Dateien
-						</span>
+						<div class="flex items-center gap-3">
+							<button
+								onclick={pruneMockDays}
+								disabled={isPruningMock || !dataStatus?.parquet_files?.length}
+								title="Entfernt automatisch unvollständige Mock-/Dummy-Tage (< 100 Zeilen) aus allen Dateien"
+								class="flex items-center gap-1.5 rounded-lg bg-amber-500/10 border border-amber-500/20 px-2.5 py-1 text-xs font-medium text-amber-300 hover:bg-amber-500/20 disabled:opacity-50 transition"
+							>
+								<Sparkles class="h-3.5 w-3.5 {isPruningMock ? 'animate-spin' : ''}" />
+								<span>Dummy-Tage bereinigen</span>
+							</button>
+
+							<span class="text-xs font-mono text-slate-400">
+								{dataStatus?.parquet_files?.length || 0} Dateien
+							</span>
+						</div>
 					</div>
 
 					{#if !dataStatus?.parquet_files || dataStatus.parquet_files.length === 0}
@@ -2284,6 +2369,7 @@
 										<th class="p-3">Datumsbereich</th>
 										<th class="p-3">Dateigröße</th>
 										<th class="p-3">Zuletzt aktualisiert</th>
+										<th class="p-3 text-right">Aktionen</th>
 									</tr>
 								</thead>
 								<tbody class="divide-y divide-slate-800 font-mono text-[11px]">
@@ -2304,6 +2390,17 @@
 											</td>
 											<td class="p-3 text-slate-300">{f.size_mb} MB</td>
 											<td class="p-3 text-slate-400 text-[10px]">{f.modified_at || '-'}</td>
+											<td class="p-3 text-right font-sans">
+												<button
+													onclick={() => deleteParquetFile(f.filename)}
+													disabled={isDeletingFile}
+													title="Datei '{f.filename}' dauerhaft löschen"
+													class="inline-flex items-center gap-1 rounded px-2 py-1 text-xs text-rose-400 hover:text-white hover:bg-rose-500/20 transition disabled:opacity-50"
+												>
+													<Trash2 class="h-3.5 w-3.5" />
+													<span>Löschen</span>
+												</button>
+											</td>
 										</tr>
 									{/each}
 								</tbody>
