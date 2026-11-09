@@ -8,6 +8,8 @@ services:
       - DB_PATH=/app/data/experiments.db
       - BASIC_AUTH_USER=${BASIC_AUTH_USER:-admin}
       - BASIC_AUTH_PASSWORD=${BASIC_AUTH_PASSWORD:-options2026}
+      - THETADATA_EMAIL=${THETADATA_EMAIL:-}
+      - THETADATA_PASSWORD=${THETADATA_PASSWORD:-}
     volumes:
       - mvp3_historical_data:/app/historical_data
       - mvp3_data:/app/data
