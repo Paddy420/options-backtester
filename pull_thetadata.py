@@ -417,7 +417,14 @@ def main():
     
     # Parse dates
     today = date.today()
-    default_start = today - timedelta(days=1)
+    if today.weekday() == 0:  # Monday -> Friday was 3 days ago
+        default_start = today - timedelta(days=3)
+    elif today.weekday() == 6:  # Sunday -> Friday was 2 days ago
+        default_start = today - timedelta(days=2)
+    elif today.weekday() == 5:  # Saturday -> Friday was 1 day ago
+        default_start = today - timedelta(days=1)
+    else:
+        default_start = today - timedelta(days=1)
     
     if args.start_date:
         for fmt in ("%Y-%m-%d", "%Y%m%d"):
