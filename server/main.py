@@ -166,7 +166,9 @@ def run_backtest(config: BacktestConfig):
                 "exit_date": str(getattr(t, "exit_date", "")),
                 "pnl": round(float(pnl_val), 2),
                 "return_pct": round(float(ret_val), 2),
-                "exit_reason": getattr(t, "exit_reason", "")
+                "exit_reason": getattr(t, "exit_reason", ""),
+                "rolled_from": getattr(t, "rolled_from", None),
+                "rolled_to": getattr(t, "rolled_to", None)
             })
 
         # Track manual run in ExperimentStore so it permanently appears in the Leaderboard
@@ -199,6 +201,8 @@ def run_backtest(config: BacktestConfig):
                 rationale_parts.append(f"Entries: {'; '.join(config.entry_filters.custom_entry_rules)}")
             if config.exit_rules.custom_exit_rules:
                 rationale_parts.append(f"Exits: {'; '.join(config.exit_rules.custom_exit_rules)}")
+            if config.roll_rules:
+                rationale_parts.append(f"Rolls: {'; '.join([f'{r.trigger_event}->{r.roll_action}' for r in config.roll_rules])}")
 
             h_id = store.save_hypothesis(
                 session_id=session_id,

@@ -37,7 +37,8 @@
 		ArrowRight,
 		History,
 		Info,
-		Download
+		Download,
+		RotateCw
 	} from 'lucide-svelte';
 
 	// Navigation Tabs
@@ -81,6 +82,92 @@
 	let newStrategyName = $state('');
 	let isSavingStrategy = $state(false);
 	let saveFeedbackMessage = $state<string | null>(null);
+
+	// Rolling Strategy State
+	let useRolling = $state(false);
+	let rollTrigger = $state<'DTE' | 'PROFIT' | 'LOSS' | 'UNDERLYING_TOUCH' | 'DELTA' | 'CUSTOM'>('DTE');
+	let rollTriggerVal = $state<number>(21);
+	let rollTriggerRule = $state<string>('');
+	let rollAction = $state<'RECENTER' | 'ROLL_OUT' | 'ROLL_CREDIT'>('RECENTER');
+	let rollKeepExpiration = $state(false);
+	let overrideRollDte = $state(false);
+	let rollTargetDte = $state<number>(45);
+	let overrideRollDelta = $state(false);
+	let rollTargetDelta = $state<number>(0.30);
+	let useMaxDeltaGuardrail = $state(false);
+	let rollMaxDelta = $state<number>(0.35);
+	let useMaxTargetDteLimit = $state(false);
+	let rollMaxTargetDte = $state<number>(14);
+	let useMinRollPremium = $state(false);
+	let rollMinPremium = $state<number>(0.00);
+
+	function buildRollRules(): any[] {
+		if (!useRolling) return [];
+		const rule: any = {
+			trigger_event: rollTrigger,
+			roll_action: rollAction,
+			keep_expiration: rollKeepExpiration
+		};
+		if (rollTrigger === 'CUSTOM') {
+			rule.trigger_rule = rollTriggerRule.trim() || undefined;
+		} else if (rollTrigger === 'PROFIT' || rollTrigger === 'LOSS') {
+			rule.trigger_value = Number(rollTriggerVal) / 100.0;
+		} else if (rollTrigger === 'DTE' || rollTrigger === 'DELTA') {
+			rule.trigger_value = Number(rollTriggerVal);
+		}
+		if (!rollKeepExpiration && overrideRollDte) {
+			rule.target_dte = Number(rollTargetDte);
+		}
+		if (overrideRollDelta && (rollAction === 'RECENTER' || rollAction === 'ROLL_CREDIT')) {
+			rule.target_delta = Number(rollTargetDelta);
+		}
+		if (rollAction === 'ROLL_CREDIT') {
+			if (useMaxDeltaGuardrail) rule.max_roll_delta = Number(rollMaxDelta);
+			if (useMaxTargetDteLimit) rule.max_target_dte = Number(rollMaxTargetDte);
+		}
+		if (useMinRollPremium) {
+			rule.min_roll_premium = Number(rollMinPremium);
+		}
+		return [rule];
+	}
+
+	function applyRollRulesFromConfig(rollRules: any[]) {
+		if (rollRules && Array.isArray(rollRules) && rollRules.length > 0) {
+			const r = rollRules[0];
+			useRolling = true;
+			rollTrigger = r.trigger_event || 'DTE';
+			rollAction = r.roll_action || 'RECENTER';
+			rollKeepExpiration = Boolean(r.keep_expiration);
+
+			if (rollTrigger === 'PROFIT' || rollTrigger === 'LOSS') {
+				rollTriggerVal = r.trigger_value !== undefined ? Math.round(r.trigger_value * 100) : (rollTrigger === 'PROFIT' ? 50 : 200);
+			} else if (rollTrigger === 'DTE') {
+				rollTriggerVal = r.trigger_value ?? 21;
+			} else if (rollTrigger === 'DELTA') {
+				rollTriggerVal = r.trigger_value ?? 0.35;
+			} else if (rollTrigger === 'CUSTOM') {
+				rollTriggerRule = r.trigger_rule || '';
+			}
+
+			overrideRollDte = r.target_dte !== undefined && r.target_dte !== null;
+			if (r.target_dte) rollTargetDte = r.target_dte;
+
+			overrideRollDelta = r.target_delta !== undefined && r.target_delta !== null;
+			if (r.target_delta) rollTargetDelta = r.target_delta;
+
+			useMaxDeltaGuardrail = r.max_roll_delta !== undefined && r.max_roll_delta !== null;
+			if (r.max_roll_delta) rollMaxDelta = r.max_roll_delta;
+
+			useMaxTargetDteLimit = r.max_target_dte !== undefined && r.max_target_dte !== null;
+			if (r.max_target_dte) rollMaxTargetDte = r.max_target_dte;
+
+			useMinRollPremium = r.min_roll_premium !== undefined && r.min_roll_premium !== null;
+			if (r.min_roll_premium) rollMinPremium = r.min_roll_premium;
+		} else {
+			useRolling = false;
+			rollTriggerRule = '';
+		}
+	}
 
 	// Option Legs Definition
 	interface OptionLeg {
@@ -152,6 +239,7 @@
 				dte_limit: dteLimit,
 				custom_exit_rules: customExitRulesText.split('\n').map((s) => s.trim()).filter(Boolean)
 			},
+			roll_rules: buildRollRules(),
 			policy_code: policyCode.trim() ? policyCode.trim() : undefined
 		};
 
@@ -250,6 +338,8 @@
 			customExitRulesText = '';
 		}
 
+		applyRollRulesFromConfig(strat.roll_rules);
+
 		if (strat.policy_code) {
 			policyCode = strat.policy_code;
 			showPolicyEditor = true;
@@ -265,6 +355,8 @@
 
 	function applyPreset(preset: PresetKey) {
 		selectedPreset = preset;
+		useRolling = false;
+		rollTriggerRule = '';
 		if (preset === 'BULL_PUT_SPREAD') {
 			legs = [
 				{ action: 'SELL', option_type: 'P', mode: 'DELTA', target_delta: 0.20, target_dte: 30, contracts: 1 },
@@ -551,6 +643,11 @@
 			}
 		}
 
+		if (suggested.roll_rules && Array.isArray(suggested.roll_rules)) {
+			newModified['Roll-Regeln'] = { oldValue: useRolling ? 'Aktiv' : 'Inaktiv', newValue: suggested.roll_rules.length > 0 ? 'Aktiv' : 'Inaktiv' };
+			applyRollRulesFromConfig(suggested.roll_rules);
+		}
+
 		if (customPolicy) {
 			newModified['Composable Policy'] = { oldValue: policyCode ? 'Bisherige Policy' : 'Keine', newValue: 'Neue synthetisierte Policy' };
 			policyCode = customPolicy;
@@ -598,6 +695,7 @@
 			earn_interest: earnInterest,
 			custom_entry_rules: customEntryRulesText.split('\n').map((s) => s.trim()).filter(Boolean),
 			custom_exit_rules: customExitRulesText.split('\n').map((s) => s.trim()).filter(Boolean),
+			roll_rules: buildRollRules(),
 			policy_code: policyCode || undefined
 		};
 
@@ -726,6 +824,7 @@
 					dte_limit: dteLimit,
 					custom_exit_rules: customExitRulesText.split('\n').map((s) => s.trim()).filter(Boolean)
 				},
+				roll_rules: buildRollRules(),
 				sizing_mode: sizingMode,
 				risk_pct: riskPct,
 				margin_mode: marginMode,
@@ -845,6 +944,7 @@
 				stopLossPct: s.exit_rules?.stop_loss_pct ?? stopLossPct,
 				dteLimit: s.exit_rules?.dte_limit ?? dteLimit,
 				customExitRules: s.exit_rules?.custom_exit_rules || [],
+				roll_rules: s.roll_rules || [],
 				policyCode: s.policy_code || ''
 			};
 		}
@@ -903,6 +1003,7 @@
 				stopLossPct: sl,
 				dteLimit: 21,
 				customExitRules: [],
+				roll_rules: [],
 				policyCode: ''
 			};
 		}
@@ -932,6 +1033,7 @@
 					stopLossPct: c.exit_rules?.stop_loss_pct ?? stopLossPct,
 					dteLimit: c.exit_rules?.dte_limit ?? dteLimit,
 					customExitRules: c.exit_rules?.custom_exit_rules || [],
+					roll_rules: c.roll_rules || [],
 					policyCode: c.policy_code || exp.policy_code || ''
 				};
 			}
@@ -959,6 +1061,7 @@
 			stopLossPct,
 			dteLimit,
 			customExitRules: customExitRulesText.split('\n').map((s) => s.trim()).filter(Boolean),
+			roll_rules: buildRollRules(),
 			policyCode
 		};
 	}
@@ -1005,6 +1108,7 @@
 		stopLossPct = b.stopLossPct;
 		dteLimit = b.dteLimit;
 		customExitRulesText = (b.customExitRules || []).join('\n');
+		applyRollRulesFromConfig(b.roll_rules);
 		policyCode = b.policyCode || '';
 		switchTab('studio');
 	}
@@ -1061,6 +1165,7 @@
 				dte_limit: baselineCfg.dteLimit,
 				custom_exit_rules: baselineCfg.customExitRules
 			},
+			roll_rules: baselineCfg.roll_rules || [],
 			policy_code: baselineCfg.policyCode ? baselineCfg.policyCode : undefined
 		};
 
@@ -1219,6 +1324,7 @@
 		} else {
 			customExitRulesText = '';
 		}
+		applyRollRulesFromConfig(cfg.roll_rules);
 		if (exp.policy_code || cfg.policy_code) {
 			policyCode = exp.policy_code || cfg.policy_code;
 			showPolicyEditor = true;
@@ -2345,6 +2451,271 @@
 						</div>
 					</div>
 
+					<!-- Section 2.5: Option Rolling Rules -->
+					<div class="rounded-xl border border-slate-800 bg-slate-900/80 p-4 shadow-xl">
+						<div class="flex items-center justify-between">
+							<div class="flex items-center gap-2">
+								<RotateCw class="h-4 w-4 text-amber-400" />
+								<div>
+									<h3 class="text-xs font-bold uppercase tracking-wider text-slate-200">
+										Positionen Rollen (Option Rolling)
+									</h3>
+									<p class="text-[10px] text-slate-400">
+										Verteidigungs- und Anpassungsregeln bei Erreichen von DTE, Delta oder PnL Schwellen
+									</p>
+								</div>
+							</div>
+							<label class="relative inline-flex items-center cursor-pointer">
+								<input type="checkbox" bind:checked={useRolling} class="sr-only peer" />
+								<div class="w-9 h-5 bg-slate-700 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-amber-600"></div>
+							</label>
+						</div>
+
+						{#if useRolling}
+							<div class="mt-3 space-y-3 border-t border-slate-800 pt-3">
+								<!-- Roll Trigger Selection -->
+								<div class="grid grid-cols-2 gap-3 text-xs">
+									<div>
+										<span class="block text-[10px] font-medium text-slate-400 mb-1">Auslöser (Trigger Event)</span>
+										<select
+											bind:value={rollTrigger}
+											class="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 focus:border-amber-500 focus:outline-none"
+										>
+											<option value="DTE">DTE Schwelle (&le; Tage)</option>
+											<option value="PROFIT">Gewinn-Ziel (&ge; % Prämie)</option>
+											<option value="LOSS">Verlust-Schwelle (&ge; % Prämie)</option>
+											<option value="UNDERLYING_TOUCH">Underlying berührt Short Strike</option>
+											<option value="DELTA">Short-Leg Delta (&ge; Wert)</option>
+											<option value="CUSTOM">Benutzerdefinierte Regel (Formel)</option>
+										</select>
+									</div>
+
+									<div>
+										{#if rollTrigger === 'DTE'}
+											<span class="block text-[10px] font-medium text-slate-400 mb-1">Restlaufzeit Schwelle (Tage)</span>
+											<input
+												type="number"
+												min="0"
+												max="60"
+												bind:value={rollTriggerVal}
+												class="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 focus:border-amber-500 focus:outline-none"
+											/>
+											<span class="text-[9px] text-slate-500 block mt-0.5">Rollen wenn DTE &le; {rollTriggerVal}</span>
+										{:else if rollTrigger === 'PROFIT'}
+											<span class="block text-[10px] font-medium text-slate-400 mb-1">Gewinn-Schwelle (%)</span>
+											<input
+												type="number"
+												step="5"
+												min="10"
+												max="200"
+												bind:value={rollTriggerVal}
+												class="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 focus:border-amber-500 focus:outline-none"
+											/>
+											<span class="text-[9px] text-slate-500 block mt-0.5">Rollen wenn Gewinn &ge; {rollTriggerVal}%</span>
+										{:else if rollTrigger === 'LOSS'}
+											<span class="block text-[10px] font-medium text-slate-400 mb-1">Verlust-Schwelle (%)</span>
+											<input
+												type="number"
+												step="10"
+												min="50"
+												max="500"
+												bind:value={rollTriggerVal}
+												class="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 focus:border-amber-500 focus:outline-none"
+											/>
+											<span class="text-[9px] text-slate-500 block mt-0.5">Rollen wenn Verlust &ge; {rollTriggerVal}%</span>
+										{:else if rollTrigger === 'DELTA'}
+											<span class="block text-[10px] font-medium text-slate-400 mb-1">Short Delta Schwelle</span>
+											<input
+												type="number"
+												step="0.05"
+												min="0.10"
+												max="0.90"
+												bind:value={rollTriggerVal}
+												class="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 focus:border-amber-500 focus:outline-none"
+											/>
+											<span class="text-[9px] text-slate-500 block mt-0.5">Rollen wenn |Delta| &ge; {rollTriggerVal}</span>
+										{:else if rollTrigger === 'UNDERLYING_TOUCH'}
+											<span class="block text-[10px] font-medium text-slate-400 mb-1">Bedingung</span>
+											<div class="rounded border border-slate-800 bg-slate-950/60 px-2.5 py-2 text-[11px] text-slate-400">
+												Löst aus sobald Kurs den Short-Strike berührt/durchbricht
+											</div>
+										{:else if rollTrigger === 'CUSTOM'}
+											<span class="block text-[10px] font-medium text-slate-400 mb-1">Custom Trigger Formel</span>
+											<input
+												type="text"
+												bind:value={rollTriggerRule}
+												placeholder="z.B. pnl/initial_premium > 0.5 and (price-sma(200))/atr(14) < 13"
+												class="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-amber-300 focus:border-amber-500 focus:outline-none"
+											/>
+										{/if}
+									</div>
+								</div>
+
+								<!-- Roll Action Selection -->
+								<div class="border-t border-slate-800/80 pt-2.5">
+									<div class="grid grid-cols-2 gap-3 text-xs">
+										<div>
+											<span class="block text-[10px] font-medium text-slate-400 mb-1">Roll-Aktion</span>
+											<select
+												bind:value={rollAction}
+												class="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 focus:border-amber-500 focus:outline-none"
+											>
+												<option value="RECENTER">RECENTER (Strikes auf Ziel-Delta neu zentrieren)</option>
+												<option value="ROLL_OUT">ROLL_OUT (Gleiche Strikes weiter in die Zukunft rollen)</option>
+												<option value="ROLL_CREDIT">ROLL_CREDIT (Strikes nur für Net-Credit rollen)</option>
+											</select>
+										</div>
+
+										<div class="space-y-2">
+											{#if rollAction === 'RECENTER'}
+												<div class="flex items-center gap-2 pt-1">
+													<input
+														type="checkbox"
+														id="rollKeepExp"
+														bind:checked={rollKeepExpiration}
+														class="rounded border-slate-700 bg-slate-950 text-amber-600 focus:ring-amber-500"
+													/>
+													<label for="rollKeepExp" class="text-[11px] text-slate-300 cursor-pointer">
+														Gleiche Verfallslaufzeit behalten (Keep Expiration)
+													</label>
+												</div>
+											{/if}
+
+											{#if !rollKeepExpiration}
+												<div class="flex items-center justify-between gap-2">
+													<div class="flex items-center gap-2">
+														<input
+															type="checkbox"
+															id="overrideDteChk"
+															bind:checked={overrideRollDte}
+															class="rounded border-slate-700 bg-slate-950 text-amber-600 focus:ring-amber-500"
+														/>
+														<label for="overrideDteChk" class="text-[11px] text-slate-300 cursor-pointer">
+															Neues Ziel-DTE
+														</label>
+													</div>
+													{#if overrideRollDte}
+														<input
+															type="number"
+															min="5"
+															max="120"
+															bind:value={rollTargetDte}
+															class="w-20 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-200 font-mono focus:border-amber-500 focus:outline-none text-center"
+														/>
+													{/if}
+												</div>
+											{/if}
+
+											{#if rollAction === 'RECENTER' || rollAction === 'ROLL_CREDIT'}
+												<div class="flex items-center justify-between gap-2">
+													<div class="flex items-center gap-2">
+														<input
+															type="checkbox"
+															id="overrideDeltaChk"
+															bind:checked={overrideRollDelta}
+															class="rounded border-slate-700 bg-slate-950 text-amber-600 focus:ring-amber-500"
+														/>
+														<label for="overrideDeltaChk" class="text-[11px] text-slate-300 cursor-pointer">
+															Neues Ziel-Delta
+														</label>
+													</div>
+													{#if overrideRollDelta}
+														<input
+															type="number"
+															step="0.05"
+															min="0.05"
+															max="0.50"
+															bind:value={rollTargetDelta}
+															class="w-20 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-200 font-mono focus:border-amber-500 focus:outline-none text-center"
+														/>
+													{/if}
+												</div>
+											{/if}
+										</div>
+									</div>
+
+									<!-- Additional Guardrails for ROLL_CREDIT or General -->
+									<div class="grid grid-cols-2 gap-3 text-xs mt-3 border-t border-slate-800/60 pt-2.5">
+										<div class="space-y-2">
+											<div class="flex items-center justify-between gap-2">
+												<div class="flex items-center gap-2">
+													<input
+														type="checkbox"
+														id="minRollPremChk"
+														bind:checked={useMinRollPremium}
+														class="rounded border-slate-700 bg-slate-950 text-amber-600 focus:ring-amber-500"
+													/>
+													<label for="minRollPremChk" class="text-[11px] text-slate-300 cursor-pointer">
+														Mindest Net-Credit ($)
+													</label>
+												</div>
+												{#if useMinRollPremium}
+													<input
+														type="number"
+														step="0.05"
+														min="0"
+														bind:value={rollMinPremium}
+														class="w-20 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-200 font-mono focus:border-amber-500 focus:outline-none text-center"
+													/>
+												{/if}
+											</div>
+										</div>
+
+										<div class="space-y-2">
+											{#if rollAction === 'ROLL_CREDIT'}
+												<div class="flex items-center justify-between gap-2">
+													<div class="flex items-center gap-2">
+														<input
+															type="checkbox"
+															id="maxDeltaGuardrailChk"
+															bind:checked={useMaxDeltaGuardrail}
+															class="rounded border-slate-700 bg-slate-950 text-amber-600 focus:ring-amber-500"
+														/>
+														<label for="maxDeltaGuardrailChk" class="text-[11px] text-slate-300 cursor-pointer">
+															Max Delta Guardrail
+														</label>
+													</div>
+													{#if useMaxDeltaGuardrail}
+														<input
+															type="number"
+															step="0.05"
+															min="0.10"
+															max="0.50"
+															bind:value={rollMaxDelta}
+															class="w-20 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-200 font-mono focus:border-amber-500 focus:outline-none text-center"
+														/>
+													{/if}
+												</div>
+												<div class="flex items-center justify-between gap-2">
+													<div class="flex items-center gap-2">
+														<input
+															type="checkbox"
+															id="maxTargetDteChk"
+															bind:checked={useMaxTargetDteLimit}
+															class="rounded border-slate-700 bg-slate-950 text-amber-600 focus:ring-amber-500"
+														/>
+														<label for="maxTargetDteChk" class="text-[11px] text-slate-300 cursor-pointer">
+															Max Target DTE
+														</label>
+													</div>
+													{#if useMaxTargetDteLimit}
+														<input
+															type="number"
+															min="5"
+															max="60"
+															bind:value={rollMaxTargetDte}
+															class="w-20 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-200 font-mono focus:border-amber-500 focus:outline-none text-center"
+														/>
+													{/if}
+												</div>
+											{/if}
+										</div>
+									</div>
+								</div>
+							</div>
+						{/if}
+					</div>
+
 					<!-- Section 3: Composable Python Policy Drawer -->
 					<div class="rounded-xl border border-slate-800 bg-slate-900/80 p-4 shadow-xl">
 						<div class="flex items-center justify-between">
@@ -2643,7 +3014,21 @@
 								<tbody class="divide-y divide-slate-800/60 font-mono text-[11px]">
 									{#each filteredTrades as t}
 										<tr class="hover:bg-slate-800/40">
-											<td class="p-2 text-slate-300 font-sans">{t.id}</td>
+											<td class="p-2 text-slate-300 font-sans">
+												<div class="flex items-center gap-1.5 flex-wrap">
+													<span>{t.id}</span>
+													{#if t.rolled_from}
+														<span class="rounded bg-amber-500/15 px-1 py-0.5 text-[9px] font-mono text-amber-300 border border-amber-500/30" title={`Gerollt von Trade ${t.rolled_from}`}>
+															&larr; {t.rolled_from}
+														</span>
+													{/if}
+													{#if t.rolled_to}
+														<span class="rounded bg-sky-500/15 px-1 py-0.5 text-[9px] font-mono text-sky-300 border border-sky-500/30" title={`Weitergerollt zu Trade ${t.rolled_to}`}>
+															&rarr; {t.rolled_to}
+														</span>
+													{/if}
+												</div>
+											</td>
 											<td class="p-2 text-slate-400">{t.entry_date}</td>
 											<td class="p-2 text-slate-400">{t.exit_date}</td>
 											<td class="p-2 font-bold {t.pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}">
@@ -2652,7 +3037,14 @@
 											<td class="p-2 font-semibold {t.return_pct >= 0 ? 'text-emerald-400' : 'text-rose-400'}">
 												{t.return_pct >= 0 ? `+${Number(t.return_pct).toFixed(1)}%` : `${Number(t.return_pct).toFixed(1)}%`}
 											</td>
-											<td class="p-2 text-slate-400 font-sans">{t.exit_reason}</td>
+											<td class="p-2 text-slate-400 font-sans">
+												<div class="flex items-center gap-1.5">
+													<span>{t.exit_reason}</span>
+													{#if t.exit_reason && t.exit_reason.toLowerCase().includes('roll')}
+														<RotateCw class="h-3 w-3 text-amber-400 inline shrink-0" />
+													{/if}
+												</div>
+											</td>
 										</tr>
 									{/each}
 									{#if filteredTrades.length === 0}
