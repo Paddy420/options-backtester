@@ -110,12 +110,22 @@ def run_backtest(config: BacktestConfig):
             metrics["cagr"] = metrics["annualized_return_pct"]
         trades_summary = []
         for t in closed_trades:
+            pnl_val = getattr(t, "realized_pnl", getattr(t, "pnl", 0.0))
+            if callable(pnl_val):
+                pnl_val = pnl_val()
+            elif pnl_val == 0.0 and hasattr(t, "get_m2m_pnl"):
+                pnl_val = t.get_m2m_pnl()
+
+            ret_val = getattr(t, "return_pct", 0.0)
+            if callable(ret_val):
+                ret_val = ret_val()
+
             trades_summary.append({
                 "id": getattr(t, "id", ""),
                 "entry_date": str(getattr(t, "entry_date", "")),
                 "exit_date": str(getattr(t, "exit_date", "")),
-                "pnl": getattr(t, "realized_pnl", getattr(t, "pnl", 0.0)),
-                "return_pct": getattr(t, "return_pct", 0.0),
+                "pnl": round(float(pnl_val), 2),
+                "return_pct": round(float(ret_val), 2),
                 "exit_reason": getattr(t, "exit_reason", "")
             })
 

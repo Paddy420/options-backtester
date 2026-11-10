@@ -2647,10 +2647,10 @@
 											<td class="p-2 text-slate-400">{t.entry_date}</td>
 											<td class="p-2 text-slate-400">{t.exit_date}</td>
 											<td class="p-2 font-bold {t.pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}">
-												${t.pnl?.toFixed(2)}
+												{t.pnl >= 0 ? `+$${Number(t.pnl).toFixed(2)}` : `-$${Math.abs(Number(t.pnl)).toFixed(2)}`}
 											</td>
-											<td class="p-2 {t.return_pct >= 0 ? 'text-emerald-400' : 'text-rose-400'}">
-												{t.return_pct?.toFixed(1)}%
+											<td class="p-2 font-semibold {t.return_pct >= 0 ? 'text-emerald-400' : 'text-rose-400'}">
+												{t.return_pct >= 0 ? `+${Number(t.return_pct).toFixed(1)}%` : `${Number(t.return_pct).toFixed(1)}%`}
 											</td>
 											<td class="p-2 text-slate-400 font-sans">{t.exit_reason}</td>
 										</tr>

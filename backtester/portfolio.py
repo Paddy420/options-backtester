@@ -92,11 +92,12 @@ class Leg:
         """
         Returns the absolute P&L in USD for this leg.
         """
+        price = self.exit_price if self.exit_price is not None else self.current_price
         multiplier = 100.0 * self.contracts
         if self.action == "BUY":
-            return (self.current_price - self.entry_price) * multiplier
+            return (price - self.entry_price) * multiplier
         else:
-            return (self.entry_price - self.current_price) * multiplier
+            return (self.entry_price - price) * multiplier
 
     def get_m2m(self) -> float:
         """
@@ -289,10 +290,39 @@ class Trade:
                 leg.exit_price = max(0.0, leg.current_price - slippage)
             else:
                 leg.exit_price = max(0.0, leg.current_price + slippage)
+            leg.current_price = leg.exit_price
                 
             closing_cash_flow += leg.get_exit_value()
 
         return closing_cash_flow
+
+    @property
+    def realized_pnl(self) -> float:
+        """
+        Returns total realized or current PnL of all legs in USD.
+        """
+        return sum(leg.get_pnl() for leg in self.legs)
+
+    @property
+    def pnl(self) -> float:
+        return self.realized_pnl
+
+    @property
+    def return_pct(self) -> float:
+        """
+        Returns percentage return on the trade.
+        For credit or debit trades, calculated against initial premium received/paid.
+        For zero-cost structures, calculated against margin requirement.
+        """
+        basis = abs(self.initial_net_premium)
+        if basis > 0:
+            return (self.realized_pnl / basis) * 100.0
+
+        margin = self.get_margin_requirement("REG_T", getattr(self, "underlying_last", 0.0))
+        if margin > 0:
+            return (self.realized_pnl / margin) * 100.0
+
+        return 0.0
 
 
 class Portfolio:

@@ -233,14 +233,22 @@ class ExperimentStore:
                 entry_date = str(getattr(trade, "entry_date", ""))
                 exit_date = str(getattr(trade, "exit_date", ""))
                 pnl = getattr(trade, "realized_pnl", getattr(trade, "pnl", 0.0))
+                if callable(pnl):
+                    pnl = pnl()
+                elif pnl == 0.0 and hasattr(trade, "get_m2m_pnl"):
+                    pnl = trade.get_m2m_pnl()
+
                 ret_pct = getattr(trade, "return_pct", 0.0)
+                if callable(ret_pct):
+                    ret_pct = ret_pct()
+
                 exit_reason = getattr(trade, "exit_reason", "")
 
                 cursor.execute("""
                     INSERT INTO trade_summaries (
                         run_id, trade_id, entry_date, exit_date, pnl, return_pct, exit_reason
                     ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                """, (run_id, trade_id, entry_date, exit_date, pnl, ret_pct, exit_reason))
+                """, (run_id, trade_id, entry_date, exit_date, round(float(pnl), 2), round(float(ret_pct), 2), exit_reason))
 
             conn.commit()
             return run_id

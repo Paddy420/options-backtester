@@ -281,7 +281,9 @@ Output JSON matching:
         """
         loss_summary = []
         for t in loss_trades[:5]:
-            pnl = getattr(t, "realized_pnl", getattr(t, "pnl", 0.0))
+            pnl = t.realized_pnl if hasattr(t, "realized_pnl") else (t.get_m2m_pnl() if hasattr(t, "get_m2m_pnl") else 0.0)
+            if callable(pnl):
+                pnl = pnl()
             reason = getattr(t, "exit_reason", "")
             entry = str(getattr(t, "entry_date", ""))
             exit_d = str(getattr(t, "exit_date", ""))
@@ -484,7 +486,10 @@ Output JSON matching:
             # 6. Critique & Self-Reflect
             if progress_callback:
                 progress_callback({"iteration": iteration + 1, "status": "CRITIQUING", "sharpe": metrics.get("sharpe_ratio", 0.0)})
-            loss_trades = [t for t in closed_trades if getattr(t, "realized_pnl", getattr(t, "pnl", 0.0)) < 0]
+            loss_trades = [
+                t for t in closed_trades
+                if (t.realized_pnl if hasattr(t, "realized_pnl") else (t.get_m2m_pnl() if hasattr(t, "get_m2m_pnl") else 0.0)) < 0
+            ]
             critique = self.critique_results(
                 hypothesis=hypo.hypothesis_text,
                 metrics=metrics,
