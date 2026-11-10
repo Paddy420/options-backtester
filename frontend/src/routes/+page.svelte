@@ -692,13 +692,15 @@
 			elapsedSeconds = Number((elapsedSeconds + 0.1).toFixed(1));
 		}, 100);
 		try {
+			const currentSymbol = dataSymbol || 'SPX';
 			const payload = {
+				symbol: currentSymbol,
 				start_date: startDate,
 				end_date: endDate,
 				initial_capital: initialCapital,
 				slippage: slippage,
-				index_file_path: 'historical_data/SPX/spx_index_history.parquet',
-				options_dir: 'historical_data/SPX/parquet',
+				index_file_path: `historical_data/${currentSymbol}/${currentSymbol.toLowerCase()}_index_history.parquet`,
+				options_dir: `historical_data/${currentSymbol}/parquet`,
 				legs: legs.map((leg, idx) => {
 					const obj: any = {
 						action: leg.action,

@@ -1,6 +1,7 @@
 import os
 import json
 import asyncio
+import logging
 import tempfile
 from typing import Optional, List, Dict, Any
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, BackgroundTasks, UploadFile, File, Form, Query
@@ -34,6 +35,8 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+logger = logging.getLogger(__name__)
 
 # Global instances
 store = ExperimentStore()
@@ -120,11 +123,23 @@ def run_backtest(config: BacktestConfig):
         try:
             session_id = "studio_manual"
             store.create_session("Studio Manual Runs", session_id=session_id)
-            legs_summary = " / ".join([
-                f"{l.action} {l.option_type} ({'Offset ' + str(int(l.strike_offset) if l.strike_offset.is_integer() else l.strike_offset) if l.strike_offset is not None else 'Delta ' + str(l.target_delta)})"
-                for l in config.legs
-            ])
-            hypo_text = f"{config.symbol} {legs_summary}"
+
+            symbol = getattr(config, "symbol", None)
+            if not symbol:
+                parts = [p for p in config.options_dir.replace("\\", "/").split("/") if p and p != "parquet"]
+                symbol = parts[-1].upper() if parts else "SPX"
+
+            def _format_leg(l):
+                if l.strike_offset is not None:
+                    try:
+                        offset_val = int(l.strike_offset) if float(l.strike_offset).is_integer() else l.strike_offset
+                    except Exception:
+                        offset_val = l.strike_offset
+                    return f"{l.action} {l.option_type} (Offset {offset_val})"
+                return f"{l.action} {l.option_type} (Delta {l.target_delta})"
+
+            legs_summary = " / ".join([_format_leg(l) for l in config.legs])
+            hypo_text = f"{symbol} {legs_summary}"
             rationale_parts = [
                 f"{config.start_date} bis {config.end_date}",
                 f"Sizing: {config.sizing_mode} ({(config.risk_pct*100):.1f}%)",
@@ -140,11 +155,17 @@ def run_backtest(config: BacktestConfig):
                 hypothesis_text=hypo_text,
                 rationale=" | ".join(rationale_parts)
             )
+            run_metrics = {
+                **metrics,
+                "start_date": metrics.get("start_date") or str(config.start_date),
+                "end_date": metrics.get("end_date") or str(config.end_date),
+                "ending_equity": metrics.get("ending_equity", metrics.get("final_equity", 0.0))
+            }
             store.save_run_result(
                 hypothesis_id=h_id,
                 config_dict=config.model_dump(),
                 policy_code=config.policy_code,
-                metrics=metrics,
+                metrics=run_metrics,
                 closed_trades=closed_trades
             )
             metrics["hypothesis_id"] = h_id

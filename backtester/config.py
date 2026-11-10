@@ -74,6 +74,7 @@ class RollRule(BaseModel):
         frozen = True
 
 class BacktestConfig(BaseModel):
+    symbol: str = Field("SPX", description="Ticker symbol of the underlying asset (e.g. SPX, QQQ)")
     start_date: date
     end_date: date
     initial_capital: float = Field(..., gt=0.0)
