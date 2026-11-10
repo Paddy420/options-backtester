@@ -71,6 +71,15 @@ class SignalEngine:
         elif not price_col:
             logger.warning("No price column found in index file. Custom price filters might fail.")
 
+        # Normalize high, low, open columns casing if present
+        rename_cols = {}
+        for c in df.columns:
+            cl = c.lower()
+            if cl in ("high", "low", "open", "volume") and c != cl:
+                rename_cols[c] = cl
+        if rename_cols:
+            df = df.rename(rename_cols)
+
         # Try loading VIX data separately
         try:
             base_dir = os.path.dirname(os.path.dirname(self.index_file_path))
@@ -228,12 +237,13 @@ class SignalEngine:
                     (pl.col("high") - prev_close).abs(),
                     (pl.col("low") - prev_close).abs()
                 ).fill_null(pl.col("high") - pl.col("low"))
-            elif "underlying_last" in df.columns:
-                prev_close = pl.col("underlying_last").shift(1)
-                # Fallback when only EOD close price is available: absolute day-to-day price change
-                tr_expr = (pl.col("underlying_last") - prev_close).abs().fill_null(0.0)
             else:
-                tr_expr = None
+                missing = [col for col in ["high", "low", "underlying_last"] if col not in df.columns]
+                raise ValueError(
+                    f"ATR-Indikator erfordert echte 'high' und 'low' Spalten in der Index-Datei ({self.index_file_path}). "
+                    f"Fehlende Spalten: {missing}. Bitte synchronisiere vollständige OHLC-Indexdaten "
+                    "(z.B. via 'Yahoo Finance OHLC laden' im Data-Tab oder lade eine TradingView/Yahoo CSV hoch)."
+                )
         else:
             tr_expr = None
             

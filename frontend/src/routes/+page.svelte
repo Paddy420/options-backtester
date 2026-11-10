@@ -36,7 +36,8 @@
 		Settings2,
 		ArrowRight,
 		History,
-		Info
+		Info,
+		Download
 	} from 'lucide-svelte';
 
 	// Navigation Tabs
@@ -1272,6 +1273,41 @@
 			console.warn('Backend not yet reachable for data status:', e);
 		} finally {
 			isDataLoading = false;
+		}
+	}
+
+	let isDownloadingIndex = $state(false);
+	let downloadIndexMessage = $state<{ type: 'success' | 'error'; text: string } | null>(null);
+
+	async function downloadYahooIndex() {
+		if (isDownloadingIndex) return;
+		isDownloadingIndex = true;
+		downloadIndexMessage = null;
+		try {
+			const res = await fetch(`/api/data/download-index?symbol=${encodeURIComponent(dataSymbol)}&start_date=2010-01-01`, {
+				method: 'POST'
+			});
+			const data = await res.json();
+			if (res.ok) {
+				downloadIndexMessage = {
+					type: 'success',
+					text: data.message || `Index ${dataSymbol} erfolgreich aktualisiert!`
+				};
+				await loadDataStatus(dataSymbol);
+				setTimeout(() => (downloadIndexMessage = null), 6000);
+			} else {
+				downloadIndexMessage = {
+					type: 'error',
+					text: data.detail || 'Fehler beim Herunterladen der Yahoo Finance Daten.'
+				};
+			}
+		} catch (e: any) {
+			downloadIndexMessage = {
+				type: 'error',
+				text: e.message || 'Netzwerkfehler beim Herunterladen.'
+			};
+		} finally {
+			isDownloadingIndex = false;
 		}
 	}
 
@@ -3277,8 +3313,23 @@
 						</div>
 
 						<button
+							onclick={downloadYahooIndex}
+							disabled={isDownloadingIndex || isDataLoading}
+							title="Historische OHLC-Daten (ab 2010) kostenlos via Yahoo Finance synchronisieren"
+							class="flex items-center gap-1.5 rounded-lg border border-sky-600/50 bg-sky-950/70 hover:bg-sky-900/80 px-3 py-1.5 text-xs font-semibold text-sky-300 hover:text-white transition shadow-sm disabled:opacity-50"
+						>
+							{#if isDownloadingIndex}
+								<RefreshCw class="h-3.5 w-3.5 animate-spin text-sky-400" />
+								<span>Lade Yahoo OHLC...</span>
+							{:else}
+								<Download class="h-3.5 w-3.5 text-sky-400" />
+								<span>Yahoo OHLC laden</span>
+							{/if}
+						</button>
+
+						<button
 							onclick={() => loadDataStatus()}
-							disabled={isDataLoading}
+							disabled={isDataLoading || isDownloadingIndex}
 							class="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 hover:text-white transition"
 						>
 							<RefreshCw class="h-3.5 w-3.5 {isDataLoading ? 'animate-spin' : ''}" />
@@ -3286,6 +3337,22 @@
 						</button>
 					</div>
 				</div>
+
+				{#if downloadIndexMessage}
+					<div class="rounded-xl border {downloadIndexMessage.type === 'success' ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300' : 'border-rose-500/30 bg-rose-500/10 text-rose-300'} p-3 text-xs flex items-center justify-between">
+						<div class="flex items-center gap-2">
+							{#if downloadIndexMessage.type === 'success'}
+								<Check class="h-4 w-4 text-emerald-400" />
+							{:else}
+								<CircleAlert class="h-4 w-4 text-rose-400" />
+							{/if}
+							<span>{downloadIndexMessage.text}</span>
+						</div>
+						<button onclick={() => (downloadIndexMessage = null)} class="text-slate-400 hover:text-white">
+							<X class="h-4 w-4" />
+						</button>
+					</div>
+				{/if}
 
 				<!-- Status Cards Overview -->
 				<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -3684,9 +3751,20 @@
 									</p>
 								</div>
 							</div>
-							<span class="text-[11px] text-emerald-400 font-medium bg-emerald-950/60 px-2.5 py-1 rounded border border-emerald-800/50">
-								Bereit für Backtests
-							</span>
+							<div class="flex items-center gap-2">
+								{#if dataStatus.index_file.has_ohlc}
+									<span class="text-[11px] text-sky-400 font-semibold bg-sky-950/80 px-2.5 py-1 rounded border border-sky-800/60">
+										✓ Vollständige OHLCV (Wilder ATR)
+									</span>
+								{:else}
+									<span class="text-[11px] text-amber-400 font-medium bg-amber-950/80 px-2.5 py-1 rounded border border-amber-800/60">
+										⚠️ Nur Schlusskurse (OHLC empfohlen)
+									</span>
+								{/if}
+								<span class="text-[11px] text-emerald-400 font-medium bg-emerald-950/60 px-2.5 py-1 rounded border border-emerald-800/50">
+									Bereit für Backtests
+								</span>
+							</div>
 						</div>
 					{/if}
 				</div>

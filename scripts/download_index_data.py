@@ -1,121 +1,119 @@
 import os
 import argparse
-from datetime import datetime, date
+import json
+import urllib.request
+import urllib.parse
+from datetime import datetime, timezone
 import polars as pl
-import yfinance as yf
 
-def download_ticker(ticker_symbol: str, start_date_str: str, output_parquet: str):
-    print(f"Downloading historical data for {ticker_symbol} starting from {start_date_str}...")
-    
-    # Download from Yahoo Finance
-    df_pd = yf.download(ticker_symbol, start=start_date_str, progress=False)
-    
-    if df_pd.empty:
-        raise ValueError(f"No data returned for ticker {ticker_symbol} from yfinance.")
-    
-    # Reset index to bring Date as a column
-    df_pd = df_pd.reset_index()
-    
-    # Flatten MultiIndex columns if present (sometimes yfinance returns a multi-index for columns)
-    if hasattr(df_pd.columns, 'levels') or isinstance(df_pd.columns, type(pl.DataFrame)):
-        # If columns is a MultiIndex, join levels or select the first level
-        df_pd.columns = [col[0] if isinstance(col, tuple) else col for col in df_pd.columns]
-    
-    # Convert pandas DataFrame to Polars DataFrame
-    df_pl = pl.from_pandas(df_pd)
-    
-    # Map and rename standard columns: Date, Open, High, Low, Close, Volume
-    # Ensure they are case-insensitive or fallback
-    col_mapping = {}
-    for col in df_pl.columns:
-        col_lower = col.lower()
-        if col_lower == "date":
-            col_mapping[col] = "quote_date"
-        elif col_lower == "open":
-            col_mapping[col] = "open"
-        elif col_lower == "high":
-            col_mapping[col] = "high"
-        elif col_lower == "low":
-            col_mapping[col] = "low"
-        elif col_lower in ("close", "adj close"):
-            # If both Close and Adj Close are present, "Close" is usually preferred for index level
-            if col_lower == "close" or "close" not in col_mapping.values():
-                col_mapping[col] = "underlying_last"
-        elif col_lower == "volume":
-            col_mapping[col] = "volume"
-            
-    df_pl = df_pl.rename(col_mapping)
-    
-    # Select only the columns we need
-    required_cols = ["quote_date", "open", "high", "low", "underlying_last", "volume"]
-    df_pl = df_pl.select(required_cols)
-    
-    # Ensure date column is parsed to pl.Date
-    df_pl = df_pl.with_columns(pl.col("quote_date").cast(pl.Date))
-    
-    # Cast numeric columns to float64, volume to int64
-    df_pl = df_pl.with_columns([
-        pl.col("open").cast(pl.Float64),
-        pl.col("high").cast(pl.Float64),
-        pl.col("low").cast(pl.Float64),
-        pl.col("underlying_last").cast(pl.Float64),
-        pl.col("volume").cast(pl.Int64)
-    ])
-    
-    # Sort chronologically and drop duplicates
-    df_pl = df_pl.unique(subset=["quote_date"]).sort("quote_date")
-    
-    # Write to Parquet
+TICKER_MAP = {
+    "SPX": "^GSPC",
+    "QQQ": "QQQ",
+    "SPY": "SPY",
+    "NDX": "^NDX",
+    "RUT": "^RUT",
+    "VIX": "^VIX",
+    "RFR": "^IRX"
+}
+
+def download_ticker_ohlcv(ticker_symbol: str, start_date_str: str, output_parquet: str):
+    """
+    Downloads historical daily OHLCV bars directly from Yahoo Finance JSON Chart API.
+    Does not require external pip dependencies like yfinance or pandas.
+    """
+    print(f"Downloading historical OHLCV data for {ticker_symbol} starting from {start_date_str}...")
+
+    try:
+        start_dt = datetime.strptime(start_date_str, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        period1 = int(start_dt.timestamp())
+    except Exception:
+        period1 = 1262304000  # 2010-01-01
+
+    now_ts = int(datetime.now(timezone.utc).timestamp())
+    encoded_ticker = urllib.parse.quote(ticker_symbol)
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{encoded_ticker}?period1={period1}&period2={now_ts}&interval=1d"
+
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+
+    if not data.get("chart", {}).get("result"):
+        err_msg = data.get("chart", {}).get("error", {}).get("description", "Unknown error")
+        raise ValueError(f"Yahoo Finance returned error for {ticker_symbol}: {err_msg}")
+
+    res = data["chart"]["result"][0]
+    timestamps = res.get("timestamp", [])
+    quote_dict = res.get("indicators", {}).get("quote", [{}])[0]
+
+    opens = quote_dict.get("open", [])
+    highs = quote_dict.get("high", [])
+    lows = quote_dict.get("low", [])
+    closes = quote_dict.get("close", [])
+    volumes = quote_dict.get("volume", [])
+
+    records = []
+    for ts, o, h, l, c, v in zip(timestamps, opens, highs, lows, closes, volumes):
+        if ts and c is not None:
+            close_val = float(c)
+            open_val = float(o) if o is not None else close_val
+            high_val = float(h) if h is not None else max(open_val, close_val)
+            low_val = float(l) if l is not None else min(open_val, close_val)
+            vol_val = int(v) if v is not None else 0
+            dt_val = datetime.fromtimestamp(ts, tz=timezone.utc).date()
+            records.append({
+                "quote_date": dt_val,
+                "open": open_val,
+                "high": high_val,
+                "low": low_val,
+                "underlying_last": close_val,
+                "volume": vol_val
+            })
+
+    if not records:
+        raise ValueError(f"No valid trading days returned for {ticker_symbol} from Yahoo Finance.")
+
+    df_pl = pl.DataFrame(records).unique(subset=["quote_date"]).sort("quote_date")
+
+    # If it's RFR (^IRX), convert yield percentage to decimal
+    if ticker_symbol == "^IRX":
+        df_pl = df_pl.with_columns([
+            (pl.col("underlying_last") / 100.0).alias("rfr")
+        ])
+
     os.makedirs(os.path.dirname(output_parquet), exist_ok=True)
     df_pl.write_parquet(output_parquet, compression="snappy")
-    print(f"Saved {df_pl.height:,} rows to {output_parquet}")
-    
-    # Write to CSV
+    print(f"Saved {df_pl.height:,} rows ({df_pl['quote_date'].min()} to {df_pl['quote_date'].max()}) to {output_parquet}")
+
     csv_output = os.path.splitext(output_parquet)[0] + ".csv"
     df_pl.write_csv(csv_output)
     print(f"Saved CSV copy to {csv_output}")
+    return df_pl
 
 def main():
-    parser = argparse.ArgumentParser(description="Download index historical data from Yahoo Finance.")
-    parser.add_argument("--start", type=str, default="2000-01-01", help="Start date (YYYY-MM-DD)")
+    parser = argparse.ArgumentParser(description="Download OHLCV index historical data from Yahoo Finance.")
+    parser.add_argument("--symbol", type=str, default="SPX", help="Symbol to download (SPX, QQQ, SPY, VIX, RFR, or ALL)")
+    parser.add_argument("--start", type=str, default="2010-01-01", help="Start date (YYYY-MM-DD)")
     args = parser.parse_args()
-    
+
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    
-    # SPX download
-    spx_parquet = os.path.join(base_dir, "historical_data", "SPX", "spx_index_history.parquet")
-    download_ticker("^SPX", args.start, spx_parquet)
-    
-    # QQQ download
-    qqq_parquet = os.path.join(base_dir, "historical_data", "QQQ", "qqq_index_history.parquet")
-    download_ticker("QQQ", args.start, qqq_parquet)
-    
-    # SPY download
-    spy_parquet = os.path.join(base_dir, "historical_data", "SPY", "spy_index_history.parquet")
-    download_ticker("SPY", args.start, spy_parquet)
-    
-    # VIX download
-    vix_parquet = os.path.join(base_dir, "historical_data", "VIX", "vix_index_history.parquet")
-    download_ticker("^VIX", args.start, vix_parquet)
-    
-    # RFR (Treasury yield) download
-    rfr_parquet = os.path.join(base_dir, "historical_data", "RFR", "rfr_index_history.parquet")
-    download_ticker("^IRX", args.start, rfr_parquet)
-    
-    # Post-process RFR to rename underlying_last to rfr and scale by 1/100
-    if os.path.exists(rfr_parquet):
-        print("Post-processing RFR data (converting percent to decimal and renaming column)...")
-        df_rfr = pl.read_parquet(rfr_parquet)
-        # Rename underlying_last to rfr
-        df_rfr = df_rfr.rename({"underlying_last": "rfr"})
-        # Divide by 100 to convert from percent (e.g. 5.2) to decimal (0.052)
-        df_rfr = df_rfr.with_columns((pl.col("rfr") / 100.0).alias("rfr"))
-        # Save back
-        df_rfr.write_parquet(rfr_parquet, compression="snappy")
-        df_rfr.write_csv(os.path.splitext(rfr_parquet)[0] + ".csv")
-        print(f"Processed RFR saved to {rfr_parquet}")
-        
-    print("\nIndex historical data download complete!")
+    target_symbol = args.symbol.upper()
+
+    if target_symbol == "ALL":
+        symbols_to_run = ["SPX", "QQQ", "SPY", "VIX", "RFR"]
+    else:
+        symbols_to_run = [target_symbol]
+
+    for sym in symbols_to_run:
+        ticker = TICKER_MAP.get(sym, sym)
+        folder = "SPX" if sym == "SPX" else sym
+        parquet_filename = f"{sym.lower()}_index_history.parquet"
+        out_parquet = os.path.join(base_dir, "historical_data", folder, parquet_filename)
+        try:
+            download_ticker_ohlcv(ticker, args.start, out_parquet)
+        except Exception as e:
+            print(f"Error downloading {sym} ({ticker}): {e}")
+
+    print("\nDownload finished.")
 
 if __name__ == "__main__":
     main()

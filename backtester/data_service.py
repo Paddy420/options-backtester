@@ -1,7 +1,10 @@
 import os
 import glob
+import json
 import logging
-from datetime import datetime, date, timedelta
+import urllib.parse
+import urllib.request
+from datetime import datetime, date, timedelta, timezone
 from typing import Dict, Any, List, Optional
 import polars as pl
 
@@ -131,11 +134,13 @@ class DataService:
         if os.path.exists(index_file_path):
             try:
                 idx_scan = pl.scan_parquet(index_file_path)
+                idx_schema = idx_scan.collect_schema()
                 idx_rows = idx_scan.select(pl.len()).collect().item()
                 idx_bounds = idx_scan.select([
                     pl.col("quote_date").min().alias("min_d"),
                     pl.col("quote_date").max().alias("max_d")
                 ]).collect()
+                has_ohlc = ("high" in idx_schema and "low" in idx_schema)
                 index_info = {
                     "exists": True,
                     "filename": os.path.basename(index_file_path),
@@ -143,6 +148,7 @@ class DataService:
                     "min_date": str(idx_bounds["min_d"][0]).split("T")[0] if idx_bounds["min_d"][0] else None,
                     "max_date": str(idx_bounds["max_d"][0]).split("T")[0] if idx_bounds["max_d"][0] else None,
                     "size_mb": round(os.path.getsize(index_file_path) / (1024 * 1024), 2),
+                    "has_ohlc": has_ohlc,
                 }
             except Exception as ex:
                 index_info["error"] = str(ex)
@@ -225,7 +231,7 @@ class DataService:
             )
 
         if is_index_file:
-            date_col = next((c for c in lower_cols if c in ["quote_date", "date"]), None)
+            date_col = next((c for c in lower_cols if c in ["quote_date", "date", "time"]), None)
             if not date_col:
                 # Fallback to the first date-like column
                 for col in clean_cols:
@@ -233,7 +239,7 @@ class DataService:
                         date_col = col.lower()
                         break
             if not date_col:
-                raise ValueError(f"Datumsspalte ('quote_date' oder 'date') in Index-Datei '{original_filename}' nicht gefunden.")
+                raise ValueError(f"Datumsspalte ('quote_date', 'date' oder 'time') in Index-Datei '{original_filename}' nicht gefunden.")
 
             price_col = next((c for c in lower_cols if c in ["underlying_last", "close", "price"]), None)
             if not price_col:
@@ -250,17 +256,28 @@ class DataService:
             real_price_col = clean_cols[lower_cols.index(price_col)]
 
             idx_df = normalize_date_column(df, real_date_col, "quote_date")
-            idx_df = idx_df.select([
+            select_cols = [
                 pl.col("quote_date").cast(pl.Date),
                 pl.col(real_price_col).cast(pl.Float64).alias("underlying_last")
-            ]).drop_nulls().unique(subset=["quote_date"]).sort("quote_date")
+            ]
+            for col_name, target_alias, col_type in [
+                ("open", "open", pl.Float64),
+                ("high", "high", pl.Float64),
+                ("low", "low", pl.Float64),
+                ("volume", "volume", pl.Int64)
+            ]:
+                if col_name in lower_cols:
+                    actual_col = clean_cols[lower_cols.index(col_name)]
+                    select_cols.append(pl.col(actual_col).cast(col_type).alias(target_alias))
+
+            idx_df = idx_df.select(select_cols).drop_nulls(subset=["quote_date", "underlying_last"]).unique(subset=["quote_date"]).sort("quote_date")
 
             index_file_path = os.path.join(symbol_dir, f"{sym.lower()}_index_history.parquet")
             if os.path.exists(index_file_path):
                 existing_idx = pl.read_parquet(index_file_path)
-                idx_df = pl.concat([existing_idx, idx_df]).unique(subset=["quote_date"]).sort("quote_date")
+                idx_df = pl.concat([existing_idx, idx_df], how="diagonal").unique(subset=["quote_date"], keep="last").sort("quote_date")
 
-            idx_df.write_parquet(index_file_path)
+            idx_df.write_parquet(index_file_path, compression="snappy")
             # Also save csv
             csv_path = os.path.join(symbol_dir, f"{sym.lower()}_index_history.csv")
             idx_df.write_csv(csv_path)
@@ -673,5 +690,93 @@ class DataService:
             "index_trading_days": idx_info.get("trading_days", 0),
             "message": f"{total_rows_removed} Dummy/Incomplete Zeilen an {len(pruned_days)} Tagen erfolgreich bereinigt."
         }
+
+    def download_index_from_yahoo(self, symbol: str = "SPX", start_date: str = "2010-01-01") -> Dict[str, Any]:
+        """Downloads historical daily OHLCV index bars from Yahoo Finance API and saves them to parquet and csv."""
+        sym = symbol.upper()
+        ticker_map = {
+            "SPX": "^GSPC",
+            "QQQ": "QQQ",
+            "SPY": "SPY",
+            "NDX": "^NDX",
+            "RUT": "^RUT",
+            "VIX": "^VIX",
+            "RFR": "^IRX"
+        }
+        ticker = ticker_map.get(sym, sym)
+
+        try:
+            start_dt = datetime.strptime(start_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+            period1 = int(start_dt.timestamp())
+        except Exception:
+            period1 = 1262304000  # Default: 2010-01-01
+
+        now_ts = int(datetime.now(timezone.utc).timestamp())
+        encoded_ticker = urllib.parse.quote(ticker)
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{encoded_ticker}?period1={period1}&period2={now_ts}&interval=1d"
+
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+
+        if not data.get("chart", {}).get("result"):
+            err_msg = data.get("chart", {}).get("error", {}).get("description", "Unknown error")
+            raise ValueError(f"Yahoo Finance returned error for {ticker}: {err_msg}")
+
+        res = data["chart"]["result"][0]
+        timestamps = res.get("timestamp", [])
+        quote_dict = res.get("indicators", {}).get("quote", [{}])[0]
+
+        opens = quote_dict.get("open", [])
+        highs = quote_dict.get("high", [])
+        lows = quote_dict.get("low", [])
+        closes = quote_dict.get("close", [])
+        volumes = quote_dict.get("volume", [])
+
+        records = []
+        for ts, o, h, l, c, v in zip(timestamps, opens, highs, lows, closes, volumes):
+            if ts and c is not None:
+                close_val = float(c)
+                open_val = float(o) if o is not None else close_val
+                high_val = float(h) if h is not None else max(open_val, close_val)
+                low_val = float(l) if l is not None else min(open_val, close_val)
+                vol_val = int(v) if v is not None else 0
+                dt_val = datetime.fromtimestamp(ts, tz=timezone.utc).date()
+                records.append({
+                    "quote_date": dt_val,
+                    "open": open_val,
+                    "high": high_val,
+                    "low": low_val,
+                    "underlying_last": close_val,
+                    "volume": vol_val
+                })
+
+        if not records:
+            raise ValueError(f"No valid trading days returned for {ticker} from Yahoo Finance.")
+
+        df = pl.DataFrame(records).unique(subset=["quote_date"]).sort("quote_date")
+
+        symbol_dir = os.path.join(self.base_data_dir, sym)
+        os.makedirs(symbol_dir, exist_ok=True)
+        parquet_path = os.path.join(symbol_dir, f"{sym.lower()}_index_history.parquet")
+        csv_path = os.path.join(symbol_dir, f"{sym.lower()}_index_history.csv")
+
+        df.write_parquet(parquet_path, compression="snappy")
+        df.write_csv(csv_path)
+
+        logger.info(f"Successfully downloaded {df.height} OHLCV trading days for {sym} to {parquet_path}")
+
+        return {
+            "status": "SUCCESS",
+            "symbol": sym,
+            "ticker": ticker,
+            "trading_days": df.height,
+            "min_date": str(df["quote_date"].min()),
+            "max_date": str(df["quote_date"].max()),
+            "file_path": parquet_path,
+            "has_ohlc": True,
+            "message": f"{df.height} OHLCV-Handelstage für {sym} ({df['quote_date'].min()} bis {df['quote_date'].max()}) erfolgreich gespeichert."
+        }
+
 
 

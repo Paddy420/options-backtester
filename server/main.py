@@ -275,6 +275,14 @@ def get_data_status(symbol: str = "SPX"):
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+@app.post("/api/data/download-index")
+def download_index_data(symbol: str = "SPX", start_date: str = "2010-01-01"):
+    try:
+        return data_service.download_index_from_yahoo(symbol=symbol, start_date=start_date)
+    except Exception as e:
+        logger.error(f"Error downloading index data for {symbol}: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
 @app.post("/api/data/upload")
 async def upload_parquet_files(
     files: List[UploadFile] = File(...),

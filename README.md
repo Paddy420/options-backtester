@@ -88,13 +88,45 @@ Decouples the backtester runner. It takes a Python dictionary configuration, exe
 
 ## 🚀 How to Run
 
-### 1. Extract the Underlying Index Data
-Extract EOD index price history directly from your options Parquet files:
+### 1. Underlying Index & OHLCV Historical Data (Yahoo Finance & TradingView)
+
+For accurate technical indicators (especially **ATR** using J. Welles Wilder's True Range formula: $TR = \max(High - Low, |High - Close_{prev}|, |Low - Close_{prev}|)$), the index dataset requires full daily **Open, High, Low, Close, Volume** bars.
+
+#### Option A: Automatic Download via Yahoo Finance API (Free back to 2010+)
+You can download and synchronize full OHLCV daily bars for `SPX` (`^GSPC`), `QQQ`, `SPY`, `VIX` (`^VIX`), and `RFR` (`^IRX`) using the built-in pure-Python utility:
+```bash
+# Download SPX from 2010 to present
+python3 scripts/download_index_data.py --symbol SPX --start 2010-01-01
+
+# Or download all major index tickers at once:
+python3 scripts/download_index_data.py --symbol ALL --start 2010-01-01
+```
+* **Via Web UI**: In the **Marktdaten & Parquet Speicher** tab, simply click the **"Yahoo OHLC laden"** button.
+* **Via REST API**: `POST /api/data/download-index?symbol=SPX&start_date=2010-01-01`
+* **Output Location**: Saved automatically to `historical_data/SPX/spx_index_history.parquet` and `.csv`.
+* **Schema**: `quote_date (Date), open (Float64), high (Float64), low (Float64), underlying_last (Float64), volume (Int64)`.
+
+#### Option B: Export from TradingView (Paid Plans: Essential / Plus / Premium)
+If you prefer TradingView's SPX data:
+1. Open the **SPX** chart in TradingView.
+2. Select the **1D (Daily)** timeframe.
+3. Jump back to `2010-01-01` (`Alt + G`) so TradingView buffers the historical daily bars.
+4. Click the top-left menu &rarr; **"Export chart data..."** (*Chart-Daten exportieren*).
+5. Select format `ISO (YYYY-MM-DD)` or Unix timestamp and export as CSV.
+6. In the Web UI **Marktdaten** tab, upload the CSV directly. The parser automatically detects `time`, `open`, `high`, `low`, `close` and merges it into the index parquet.
+
+---
+
+### 2. Extract Underlying Index from Options Parquets (Fallback)
+If no external OHLC source is available, you can extract close prices directly from existing options parquets:
 ```bash
 python scripts/extract_underlying.py --options-dir historical_data/SPX/parquet --output-file historical_data/SPX/spx_index_history.parquet
 ```
+*Note: This extraction only contains `underlying_last`. If strategy rules use `atr(...)`, full OHLC data from Option A or B is required.*
 
-### 2. Run the Unit Tests
+---
+
+### 3. Run the Unit Tests
 Test state calculations, exits, and mock simulations:
 ```bash
 python -m unittest discover tests/
