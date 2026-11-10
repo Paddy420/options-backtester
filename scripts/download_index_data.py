@@ -79,6 +79,12 @@ def download_ticker_ohlcv(ticker_symbol: str, start_date_str: str, output_parque
         df_pl = df_pl.with_columns([
             (pl.col("underlying_last") / 100.0).alias("rfr")
         ])
+    else:
+        try:
+            from backtester.signal_engine import add_standard_indicators
+            df_pl = add_standard_indicators(df_pl)
+        except Exception as e:
+            print(f"Warning: could not add standard indicators: {e}")
 
     os.makedirs(os.path.dirname(output_parquet), exist_ok=True)
     df_pl.write_parquet(output_parquet, compression="snappy")

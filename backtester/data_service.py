@@ -277,6 +277,9 @@ class DataService:
                 existing_idx = pl.read_parquet(index_file_path)
                 idx_df = pl.concat([existing_idx, idx_df], how="diagonal").unique(subset=["quote_date"], keep="last").sort("quote_date")
 
+            from backtester.signal_engine import add_standard_indicators
+            idx_df = add_standard_indicators(idx_df)
+
             idx_df.write_parquet(index_file_path, compression="snappy")
             # Also save csv
             csv_path = os.path.join(symbol_dir, f"{sym.lower()}_index_history.csv")
@@ -755,6 +758,9 @@ class DataService:
             raise ValueError(f"No valid trading days returned for {ticker} from Yahoo Finance.")
 
         df = pl.DataFrame(records).unique(subset=["quote_date"]).sort("quote_date")
+
+        from backtester.signal_engine import add_standard_indicators
+        df = add_standard_indicators(df)
 
         symbol_dir = os.path.join(self.base_data_dir, sym)
         os.makedirs(symbol_dir, exist_ok=True)

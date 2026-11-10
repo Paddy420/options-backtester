@@ -7,6 +7,63 @@ from backtester.config import EntryFilters
 
 logger = logging.getLogger(__name__)
 
+def add_standard_indicators(df: pl.DataFrame) -> pl.DataFrame:
+    """
+    Precomputes standard technical indicators on an index DataFrame:
+      - SMAs: sma_20, sma_50, sma_100, sma_200
+      - EMAs: ema_9, ema_21, ema_50
+      - ATRs: atr_14, atr_20 (if high and low exist)
+      - Returns: return_1d, return_5d
+    """
+    if "underlying_last" not in df.columns:
+        return df
+
+    with_cols = []
+    
+    # SMAs
+    for p in [20, 50, 100, 200]:
+        col = f"sma_{p}"
+        if col not in df.columns:
+            with_cols.append(pl.col("underlying_last").rolling_mean(window_size=p).alias(col))
+
+    # EMAs
+    for p in [9, 21, 50]:
+        col = f"ema_{p}"
+        if col not in df.columns:
+            with_cols.append(pl.col("underlying_last").ewm_mean(span=p, adjust=False).alias(col))
+
+    # Returns
+    if "return_1d" not in df.columns:
+        with_cols.append((pl.col("underlying_last") / pl.col("underlying_last").shift(1) - 1.0).alias("return_1d"))
+    if "return_5d" not in df.columns:
+        with_cols.append((pl.col("underlying_last") / pl.col("underlying_last").shift(5) - 1.0).alias("return_5d"))
+
+    # ATRs (Wilder True Range)
+    if "high" in df.columns and "low" in df.columns:
+        prev_close = pl.col("underlying_last").shift(1)
+        tr_expr = pl.max_horizontal(
+            pl.col("high") - pl.col("low"),
+            (pl.col("high") - prev_close).abs(),
+            (pl.col("low") - prev_close).abs()
+        ).fill_null(pl.col("high") - pl.col("low"))
+
+        for p in [14, 20]:
+            col = f"atr_{p}"
+            if col not in df.columns:
+                atr_col = (
+                    tr_expr.rolling_mean(window_size=p)
+                    .backward_fill()
+                    .forward_fill()
+                    .fill_null(1.0)
+                )
+                atr_col = pl.when(atr_col <= 1e-6).then(1.0).otherwise(atr_col).alias(col)
+                with_cols.append(atr_col)
+
+    if with_cols:
+        df = df.with_columns(with_cols)
+
+    return df
+
 class SignalEngine:
     def __init__(self, index_file_path: str, filters: EntryFilters):
         self.index_file_path = os.path.abspath(index_file_path)
@@ -227,9 +284,13 @@ class SignalEngine:
             all_indicators["sma"].add(self.filters.sma_period)
             all_indicators["atr"].add(self.filters.atr_period)
             
-        # Calculate indicators
-        # Pre-compute True Range if ATR is requested
-        if all_indicators["atr"]:
+        # 1. Attach standard precomputed indicators if not yet present
+        df = add_standard_indicators(df)
+
+        # 2. Check if any requested ATRs are missing from df
+        needed_atrs = [p for p in all_indicators["atr"] if f"atr_{p}" not in df.columns]
+        tr_expr = None
+        if needed_atrs:
             if "high" not in df.columns or "low" not in df.columns or "underlying_last" not in df.columns:
                 logger.info(f"ATR requested but high/low missing in index dataset {self.index_file_path}. Attempting automatic download from Yahoo Finance...")
                 try:
@@ -252,43 +313,46 @@ class SignalEngine:
                                 rename_cols[c] = cl
                         if rename_cols:
                             reloaded_df = reloaded_df.rename(rename_cols)
-                        for col in ["high", "low", "open", "volume"]:
-                            if col in reloaded_df.columns and col not in df.columns:
+                        reloaded_df = add_standard_indicators(reloaded_df)
+                        for col in reloaded_df.columns:
+                            if col not in df.columns:
                                 df = df.join(reloaded_df.select(["quote_date", col]), on="quote_date", how="left")
                         self.df_index = df
+                        needed_atrs = [p for p in all_indicators["atr"] if f"atr_{p}" not in df.columns]
                 except Exception as auto_err:
                     logger.warning(f"Could not automatically download index OHLC data: {auto_err}")
 
-            if "high" in df.columns and "low" in df.columns and "underlying_last" in df.columns:
-                prev_close = pl.col("underlying_last").shift(1)
-                tr_expr = pl.max_horizontal(
-                    pl.col("high") - pl.col("low"),
-                    (pl.col("high") - prev_close).abs(),
-                    (pl.col("low") - prev_close).abs()
-                ).fill_null(pl.col("high") - pl.col("low"))
-            else:
-                missing = [col for col in ["high", "low", "underlying_last"] if col not in df.columns]
-                raise ValueError(
-                    f"ATR-Indikator erfordert echte 'high' und 'low' Spalten in der Index-Datei ({self.index_file_path}). "
-                    f"Fehlende Spalten: {missing}. Bitte synchronisiere vollständige OHLC-Indexdaten "
-                    "(z.B. via 'Yahoo Finance OHLC laden' im Data-Tab oder lade eine TradingView/Yahoo CSV hoch)."
-                )
-        else:
-            tr_expr = None
+            if needed_atrs:
+                if "high" in df.columns and "low" in df.columns and "underlying_last" in df.columns:
+                    prev_close = pl.col("underlying_last").shift(1)
+                    tr_expr = pl.max_horizontal(
+                        pl.col("high") - pl.col("low"),
+                        (pl.col("high") - prev_close).abs(),
+                        (pl.col("low") - prev_close).abs()
+                    ).fill_null(pl.col("high") - pl.col("low"))
+                else:
+                    missing = [col for col in ["high", "low", "underlying_last"] if col not in df.columns]
+                    raise ValueError(
+                        f"ATR-Indikator erfordert echte 'high' und 'low' Spalten in der Index-Datei ({self.index_file_path}). "
+                        f"Fehlende Spalten: {missing}. Bitte synchronisiere vollständige OHLC-Indexdaten "
+                        "(z.B. via 'Yahoo Finance OHLC laden' im Data-Tab oder lade eine TradingView/Yahoo CSV hoch)."
+                    )
             
         with_cols = []
         
-        # SMAs
+        # SMAs (only compute missing periods)
         for p in all_indicators["sma"]:
-            with_cols.append(pl.col("underlying_last").rolling_mean(window_size=p).alias(f"sma_{p}"))
+            if f"sma_{p}" not in df.columns:
+                with_cols.append(pl.col("underlying_last").rolling_mean(window_size=p).alias(f"sma_{p}"))
             
-        # EMAs
+        # EMAs (only compute missing periods)
         for p in all_indicators["ema"]:
-            with_cols.append(pl.col("underlying_last").ewm_mean(span=p, adjust=False).alias(f"ema_{p}"))
+            if f"ema_{p}" not in df.columns:
+                with_cols.append(pl.col("underlying_last").ewm_mean(span=p, adjust=False).alias(f"ema_{p}"))
             
-        # ATRs
-        if tr_expr is not None:
-            for p in all_indicators["atr"]:
+        # ATRs (only compute missing periods)
+        if tr_expr is not None and needed_atrs:
+            for p in needed_atrs:
                 atr_col = (
                     tr_expr.rolling_mean(window_size=p)
                     .backward_fill()
