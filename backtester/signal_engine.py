@@ -230,6 +230,35 @@ class SignalEngine:
         # Calculate indicators
         # Pre-compute True Range if ATR is requested
         if all_indicators["atr"]:
+            if "high" not in df.columns or "low" not in df.columns or "underlying_last" not in df.columns:
+                logger.info(f"ATR requested but high/low missing in index dataset {self.index_file_path}. Attempting automatic download from Yahoo Finance...")
+                try:
+                    from backtester.data_service import DataService
+                    base_name = os.path.basename(self.index_file_path).lower()
+                    sym = "SPX"
+                    for s in ["spx", "qqq", "spy", "ndx", "rut", "vix"]:
+                        if s in base_name:
+                            sym = s.upper()
+                            break
+                    data_dir = os.path.dirname(os.path.dirname(self.index_file_path))
+                    ds = DataService(data_dir)
+                    ds.download_index_from_yahoo(symbol=sym, start_date="2010-01-01")
+                    if os.path.exists(self.index_file_path):
+                        reloaded_df = pl.read_parquet(self.index_file_path)
+                        rename_cols = {}
+                        for c in reloaded_df.columns:
+                            cl = c.lower()
+                            if cl in ("high", "low", "open", "volume", "underlying_last") and c != cl:
+                                rename_cols[c] = cl
+                        if rename_cols:
+                            reloaded_df = reloaded_df.rename(rename_cols)
+                        for col in ["high", "low", "open", "volume"]:
+                            if col in reloaded_df.columns and col not in df.columns:
+                                df = df.join(reloaded_df.select(["quote_date", col]), on="quote_date", how="left")
+                        self.df_index = df
+                except Exception as auto_err:
+                    logger.warning(f"Could not automatically download index OHLC data: {auto_err}")
+
             if "high" in df.columns and "low" in df.columns and "underlying_last" in df.columns:
                 prev_close = pl.col("underlying_last").shift(1)
                 tr_expr = pl.max_horizontal(

@@ -78,6 +78,23 @@ class ExtractIndexRequest(BaseModel):
 # REST Endpoints
 # ---------------------------------------------------------------------------
 
+@app.on_event("startup")
+def startup_event():
+    try:
+        spx_path = os.path.join(data_service.base_data_dir, "SPX", "spx_index_history.parquet")
+        needs_sync = False
+        if not os.path.exists(spx_path):
+            needs_sync = True
+        else:
+            schema = pl.scan_parquet(spx_path).collect_schema()
+            if "high" not in schema or "low" not in schema:
+                needs_sync = True
+        if needs_sync:
+            logger.info("Startup: SPX index history missing or lacks OHLC. Downloading from Yahoo Finance...")
+            data_service.download_index_from_yahoo("SPX", start_date="2010-01-01")
+    except Exception as e:
+        logger.warning(f"Startup index sync check failed: {e}")
+
 @app.get("/api/health")
 def health():
     return {
@@ -89,6 +106,29 @@ def health():
 @app.post("/api/backtest/run")
 def run_backtest(config: BacktestConfig):
     try:
+        # Auto-heal / sync OHLC index data if missing or lacking high/low
+        has_atr = any("atr(" in r.lower() for r in (config.entry_filters.custom_entry_rules + config.exit_rules.custom_exit_rules))
+        idx_path = config.index_file_path
+        if not os.path.isabs(idx_path):
+            idx_path = os.path.abspath(idx_path)
+
+        needs_sync = not os.path.exists(idx_path)
+        if not needs_sync and has_atr:
+            try:
+                schema = pl.scan_parquet(idx_path).collect_schema()
+                if "high" not in schema or "low" not in schema:
+                    needs_sync = True
+            except Exception:
+                needs_sync = True
+
+        if needs_sync:
+            symbol = getattr(config, "symbol", "SPX") or "SPX"
+            logger.info(f"Auto-syncing OHLC index data for {symbol} to {idx_path}...")
+            try:
+                data_service.download_index_from_yahoo(symbol, start_date="2010-01-01")
+            except Exception as sync_err:
+                logger.warning(f"Failed to auto-sync index data: {sync_err}")
+
         import time
         start_time = time.time()
         engine = BacktestEngine(config)

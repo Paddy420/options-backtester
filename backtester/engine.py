@@ -417,8 +417,8 @@ class BacktestEngine:
             self._record_day_metrics(quote_date)
             prev_date = quote_date
 
-        # Close any active trades remaining at the end of the simulation period
-        if trading_dates and self.portfolio.active_trades:
+        # Close any active trades remaining at the end of the simulation period if configured
+        if getattr(self.config, "close_open_trades_on_end", False) and trading_dates and self.portfolio.active_trades:
             final_date = trading_dates[-1]
             for trade in list(self.portfolio.active_trades):
                 logger.info(f"Closing remaining active trade {trade.id} on final date {final_date} (End of Backtest).")

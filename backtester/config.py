@@ -92,6 +92,7 @@ class BacktestConfig(BaseModel):
     earn_interest: bool = Field(True, description="Whether the cash balance earns the daily risk-free rate interest")
     sharpe_frequency: Literal["DAILY", "WEEKLY", "MONTHLY"] = Field("DAILY", description="Frequency of returns for Sharpe ratio calculation")
     policy_code: Optional[str] = Field(None, description="Optional custom Python policy code validated by PreFlightValidator")
+    close_open_trades_on_end: bool = Field(False, description="Whether to automatically exit active trades at the end of the simulation period")
 
     @model_validator(mode="after")
     def validate_legs(self) -> 'BacktestConfig':
