@@ -503,20 +503,20 @@
 			validatePolicyCode();
 		} else if (type === 'VIX_SIZING') {
 			policyCode = `class DynamicVixSizingPolicy:
-    """Halbiert das Positionsbudget wenn der VIX über 25 steigt."""
-    def compute_size(self, current_capital, quote_date, market_data):
-        vix = market_data.get("VIX", 18.0)
-        base_budget = current_capital * 0.02
-        if vix > 25.0:
-            return max(1, int(base_budget * 0.5 / 1000))
-        return max(1, int(base_budget / 1000))`;
+    """Halbiert die Kontraktanzahl wenn der VIX über 25 steigt."""
+    def calculate_contracts(self, portfolio, setup, market_data):
+        vix = market_data.get("vix", market_data.get("VIX", 18.0))
+        equity = portfolio.get_total_equity()
+        risk_budget = equity * (0.01 if vix > 25.0 else 0.02)
+        risk_per_contract = setup.get("risk_per_contract", 1000.0)
+        denom = risk_per_contract if risk_per_contract > 0 else 1000.0
+        return max(1, int(risk_budget / denom))`;
 			validatePolicyCode();
 		} else if (type === 'DTE_DEFENSE') {
 			policyCode = `class DteDefenseExitPolicy:
     """Schließt alle Positionen strikt bei 5 DTE um Gamma-Explosionen zu verhindern."""
     def evaluate(self, trade, quote_date, chain, market_data):
-        min_dte = min([leg.dte for leg in trade.legs]) if trade.legs else 999
-        if min_dte <= 5:
+        if trade.get_dte(quote_date) <= 5:
             return [CloseTradeAction(reason="DTE_DEFENSE_EXIT")]
         return []`;
 			validatePolicyCode();

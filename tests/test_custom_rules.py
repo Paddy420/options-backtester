@@ -305,3 +305,26 @@ def test_custom_rules_delta_and_loss():
     finally:
         shutil.rmtree(temp_dir)
 
+
+def test_rule_ast_security_validation():
+    import pytest
+    from backtester.rule_parser import validate_rule_ast
+
+    # Safe expressions should pass
+    parse_and_rewrite_rule("abs(price - sma(50)) / atr(14) <= 2.5 and vix < 30")
+    validate_rule_ast("max(delta, 0.1) < 0.35")
+
+    # Unsafe expressions must raise ValueError
+    for unsafe_rule in [
+        "().__class__.__mro__",
+        "price.__class__",
+        "__import__('os').system('echo pwned')",
+        "eval('1+1')",
+        "[x for x in (1, 2)]",
+        "(lambda: 1)() > 0",
+        "_secret > 1",
+    ]:
+        with pytest.raises(ValueError):
+            parse_and_rewrite_rule(unsafe_rule)
+
+

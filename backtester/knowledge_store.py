@@ -149,7 +149,11 @@ class KnowledgeStore:
                 base_dir = seed_dir
 
         self.base_dir = os.path.abspath(base_dir)
-        self.db_path = db_path or os.environ.get("DB_PATH", "experiments.db")
+        target_db = db_path or os.environ.get("DB_PATH", "data/experiments.db")
+        if os.path.isdir(target_db):
+            self.db_path = os.path.join(target_db, "experiments.sqlite")
+        else:
+            self.db_path = target_db
         self._entries_cache: Optional[List[Dict[str, Any]]] = None
 
         # Seed persistent volume from repo seed_dir only when using default production directory
@@ -166,8 +170,13 @@ class KnowledgeStore:
         self.sync_all_indexes()
 
     def _get_conn(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=15.0)
         conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+        except Exception:
+            pass
         return conn
 
     def _init_sqlite_index(self):

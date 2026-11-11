@@ -212,15 +212,38 @@ class StrategyAgentOrchestrator:
                 new_legs = copy.deepcopy(active_cfg_dict["legs"])
                 if new_legs and len(new_legs) > 0:
                     if k == "target_delta":
-                        new_legs[0]["target_delta"] = float(v)
-                        new_legs[0]["strike_offset"] = None
+                        new_delta = float(v)
+                        for idx, leg in enumerate(new_legs):
+                            is_offset_wing = idx > 0 and leg.get("strike_offset") is not None and leg.get("mode") != "DELTA"
+                            if idx == 0 or (leg.get("action") == "SELL" and not is_offset_wing):
+                                leg["target_delta"] = new_delta
+                                leg["strike_offset"] = None
+                            elif not is_offset_wing and leg.get("action") == "BUY" and leg.get("target_delta") is not None:
+                                # Ensure delta-defined long wing stays strictly below short anchor delta
+                                if float(leg["target_delta"]) >= new_delta:
+                                    leg["target_delta"] = max(0.01, round(new_delta - 0.05, 4))
                     elif k == "target_dte":
                         for leg in new_legs:
                             leg["target_dte"] = int(v)
                     elif k == "strike_offset" and len(new_legs) > 1:
-                        new_legs[1]["strike_offset"] = float(v)
-                        new_legs[1]["target_delta"] = None
+                        offset_mag = abs(float(v))
+                        updated_any = False
+                        for idx, leg in enumerate(new_legs):
+                            if idx > 0 and (leg.get("strike_offset") is not None or leg.get("action") == "BUY"):
+                                opt_type = str(leg.get("option_type", "P")).upper()
+                                leg["strike_offset"] = -offset_mag if opt_type == "P" else offset_mag
+                                leg["target_delta"] = None
+                                updated_any = True
+                        if not updated_any:
+                            opt_type = str(new_legs[1].get("option_type", "P")).upper()
+                            new_legs[1]["strike_offset"] = -offset_mag if opt_type == "P" else offset_mag
+                            new_legs[1]["target_delta"] = None
                 active_cfg_dict["legs"] = new_legs
+            elif k == "policy_code":
+                if v:
+                    active_cfg_dict["policy_code"] = v
+                else:
+                    active_cfg_dict.pop("policy_code", None)
             else:
                 active_cfg_dict[k] = v
 
@@ -280,11 +303,11 @@ class StrategyAgentOrchestrator:
         if "economic hypothesis" in lower_p:
             if "drawdown" in lower_p or "crash" in lower_p or "tail" in lower_p:
                 return json.dumps({
-                    "hypothesis_text": "Mitigate tail risk by filtering entries on VIX > 25 and tightening stop loss",
+                    "hypothesis_text": "Mitigate tail risk by tightening stop loss and taking profits at 50%",
                     "economic_rationale": "High IV expansion regimes lead to outsized gamma losses on short options.",
                     "suggested_changes": {
-                        "exit_rules": {"stop_loss_pct": 1.5, "profit_target_pct": 0.5},
-                        "entry_filters": {"custom_entry_rules": ["vix < 25"]}
+                        "exit_rules": {"stop_loss_pct": 1.5, "profit_target_pct": 0.50},
+                        "risk_pct": 0.015
                     }
                 })
             elif "cagr" in lower_p or "rendite" in lower_p or "sharpe" in lower_p:
@@ -305,7 +328,7 @@ class StrategyAgentOrchestrator:
         elif "synthesize" in lower_p or "policy" in lower_p:
             return json.dumps({
                 "explanation": "Synthesized strategy parameter updates aligning with economic hypothesis.",
-                "config_overrides": {"profit_target_pct": 0.50, "risk_pct": 0.015},
+                "config_overrides": {},
                 "policy_code": None
             })
         else:
@@ -494,6 +517,16 @@ Output JSON matching:
             data = self._parse_json_object(raw_resp)
             synthesis = StrategySynthesis(**data)
 
+            # Merge hypothesis.suggested_changes as baseline so no proposed parameters are lost
+            merged_overrides = dict(hypothesis.suggested_changes or {})
+            if synthesis.config_overrides:
+                for k, v in synthesis.config_overrides.items():
+                    if k in ("entry_filters", "exit_rules") and isinstance(v, dict) and isinstance(merged_overrides.get(k), dict):
+                        merged_overrides[k] = {**merged_overrides[k], **v}
+                    else:
+                        merged_overrides[k] = v
+            synthesis.config_overrides = merged_overrides
+
             # Validate synthesized policy code if present
             if synthesis.policy_code:
                 is_valid, msg, _ = PreFlightValidator.validate(synthesis.policy_code)
@@ -504,7 +537,7 @@ Output JSON matching:
         except Exception:
             return StrategySynthesis(
                 explanation="Applied suggested parameter updates.",
-                config_overrides=hypothesis.suggested_changes,
+                config_overrides=dict(hypothesis.suggested_changes or {}),
                 policy_code=None
             )
 
@@ -744,6 +777,7 @@ Output JSON matching:
                 "hypothesis": f"Ausgangs-Strategie: {strat_name}",
                 "rationale": "Unveränderte Ausgangskonfiguration als Referenzpunkt für alle Mutationen.",
                 "sharpe_ratio": baseline_metrics.get("sharpe_ratio", 0.0),
+                "sortino_ratio": baseline_metrics.get("sortino_ratio", 0.0),
                 "cagr": baseline_metrics.get("cagr", 0.0),
                 "max_drawdown_pct": baseline_metrics.get("max_drawdown_pct", 0.0),
                 "win_rate": baseline_metrics.get("win_rate", 0.0),
@@ -754,6 +788,8 @@ Output JSON matching:
                 "config": base_config_dict,
                 "policy_code": base_config_dict.get("policy_code"),
                 "mutations": {},
+                "shock_results": [],
+                "critique": None,
                 "delta_vs_baseline": None
             }
             history_results.append(base_summary)
@@ -861,10 +897,11 @@ Output JSON matching:
                 logger.warning(f"Stress test failed: {e}")
 
             # 5. Persist to Experiment Store
+            effective_policy_code = active_cfg_dict.get("policy_code")
             run_id = exp_store.save_run_result(
                 hypothesis_id=hypo_id,
                 config_dict=active_cfg_dict,
-                policy_code=synthesis.policy_code,
+                policy_code=effective_policy_code,
                 metrics=metrics,
                 closed_trades=closed_trades,
                 shock_results=shock_results
@@ -997,6 +1034,7 @@ Output JSON matching:
                 "hypothesis": hypo.hypothesis_text,
                 "rationale": hypo.economic_rationale,
                 "sharpe_ratio": metrics.get("sharpe_ratio", 0.0),
+                "sortino_ratio": metrics.get("sortino_ratio", 0.0),
                 "cagr": metrics.get("cagr", 0.0),
                 "max_drawdown_pct": metrics.get("max_drawdown_pct", 0.0),
                 "win_rate": metrics.get("win_rate", 0.0),
@@ -1004,8 +1042,10 @@ Output JSON matching:
                 "error": metrics.get("error"),
                 "policy_synthesized": synthesis.policy_code is not None,
                 "config": active_cfg_dict,
-                "policy_code": synthesis.policy_code,
+                "policy_code": effective_policy_code,
                 "mutations": synthesis.config_overrides,
+                "shock_results": shock_results,
+                "critique": critique.model_dump(),
                 "delta_vs_baseline": delta_vs_baseline,
                 "is_baseline": False
             }

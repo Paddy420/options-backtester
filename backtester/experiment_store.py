@@ -35,8 +35,13 @@ class ExperimentStore:
         if parent_dir:
             os.makedirs(parent_dir, exist_ok=True)
 
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=15.0)
         conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+        except Exception:
+            pass
         return conn
 
     def _init_db(self):
@@ -388,7 +393,7 @@ class ExperimentStore:
         best_only: bool = False,
         strategy: Optional[str] = "all"
     ) -> List[Dict[str, Any]]:
-        valid_metrics = {"sharpe_ratio", "cagr", "total_return_pct", "win_rate", "max_drawdown_pct"}
+        valid_metrics = {"sharpe_ratio", "sortino_ratio", "cagr", "total_return_pct", "win_rate", "max_drawdown_pct"}
         sort_col = metric if metric in valid_metrics else "sharpe_ratio"
         if sort_col == "max_drawdown_pct":
             order_clause = "CASE WHEN COALESCE(r.total_trades, 0) > 0 THEN 0 ELSE 1 END ASC, ABS(r.max_drawdown_pct) ASC NULLS LAST"
@@ -417,7 +422,8 @@ class ExperimentStore:
                    h.kb_hypothesis_id,
                    s.goal_prompt as session_goal,
                    CASE WHEN h.session_id = 'studio_manual' THEN 'STUDIO' ELSE 'LAB' END as source,
-                   r.id as run_id, r.sharpe_ratio, r.cagr, r.total_return_pct, r.max_drawdown_pct, r.win_rate, r.total_trades,
+                   r.id as run_id, r.sharpe_ratio, COALESCE(r.sortino_ratio, 0.0) as sortino_ratio,
+                   r.cagr, r.total_return_pct, r.max_drawdown_pct, r.win_rate, r.total_trades,
                    COALESCE(r.is_best_in_session, 0) as is_best_in_session,
                    COALESCE(sc.strategy_type, 'custom') as strategy_type,
                    sc.config_json, sc.policy_code
@@ -432,11 +438,28 @@ class ExperimentStore:
         with self._get_connection() as conn:
             cursor = conn.cursor()
             rows = cursor.execute(query, tuple(params)).fetchall()
+            run_ids = [row["run_id"] for row in rows if row["run_id"] is not None]
+            shock_by_run: Dict[int, List[Dict[str, Any]]] = {}
+            if run_ids:
+                placeholders = ",".join("?" for _ in run_ids)
+                s_rows = cursor.execute(
+                    f"""SELECT run_id, shock_name, start_date, end_date, max_drawdown_pct, return_pct, trades_count
+                        FROM shock_stress_results
+                        WHERE run_id IN ({placeholders})
+                        ORDER BY id ASC""",
+                    tuple(run_ids)
+                ).fetchall()
+                for sr in s_rows:
+                    sr_dict = dict(sr)
+                    rid = sr_dict.pop("run_id")
+                    shock_by_run.setdefault(rid, []).append(sr_dict)
+
             result = []
             for row in rows:
                 d = dict(row)
                 st = d.get("strategy_type") or "custom"
                 d["strategy_label"] = get_strategy_label(st)
+                d["shock_results"] = shock_by_run.get(d.get("run_id"), [])
                 result.append(d)
             return result
 

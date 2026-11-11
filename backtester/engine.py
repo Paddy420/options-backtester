@@ -258,6 +258,7 @@ class BacktestEngine:
                                         leg_to_close.exit_price = max(0.0, leg_to_close.current_price + self.config.slippage)
                                     leg_to_close.current_price = leg_to_close.exit_price
                                     self.portfolio.cash += leg_to_close.get_exit_value()
+                                    trade.closed_legs_pnl += leg_to_close.get_pnl()
                             elif isinstance(action, OpenLegAction):
                                 leg_cfg = LegConfig(
                                     action=action.action,
@@ -308,6 +309,7 @@ class BacktestEngine:
                                             old_leg.exit_price = exit_px
                                             old_leg.current_price = exit_px
                                             self.portfolio.cash += old_leg.get_exit_value()
+                                            trade.closed_legs_pnl += old_leg.get_pnl()
                                             nl.entry_price = entry_px
                                             nl.current_price = entry_px
                                             self.portfolio.cash += (-nl.get_entry_value())
@@ -658,6 +660,8 @@ class BacktestEngine:
             contracts = force_contracts
         elif self.sizing_policy is not None:
             is_vertical = False
+            is_condor = False
+            spread_width = 0.0
             if len(selected_legs_data) == 2:
                 leg0 = selected_legs_data[0]
                 leg1 = selected_legs_data[1]
@@ -665,8 +669,19 @@ class BacktestEngine:
                     leg0["cfg"].option_type == leg1["cfg"].option_type and
                     leg0["cfg"].action != leg1["cfg"].action):
                     is_vertical = True
-            if is_vertical:
-                spread_width = abs(selected_legs_data[0]["row"]["strike"] - selected_legs_data[1]["row"]["strike"])
+                    spread_width = abs(leg0["row"]["strike"] - leg1["row"]["strike"])
+            elif len(selected_legs_data) == 4:
+                same_exp = len({l["row"]["expire_date"] for l in selected_legs_data}) == 1
+                if same_exp:
+                    puts = [l for l in selected_legs_data if l["cfg"].option_type == "P"]
+                    calls = [l for l in selected_legs_data if l["cfg"].option_type == "C"]
+                    if (len(puts) == 2 and puts[0]["cfg"].action != puts[1]["cfg"].action and
+                        len(calls) == 2 and calls[0]["cfg"].action != calls[1]["cfg"].action):
+                        is_condor = True
+                        put_w = abs(puts[0]["row"]["strike"] - puts[1]["row"]["strike"])
+                        call_w = abs(calls[0]["row"]["strike"] - calls[1]["row"]["strike"])
+                        spread_width = max(put_w, call_w)
+            if is_vertical or is_condor:
                 risk_per_contract = spread_width * 100.0
             else:
                 risk_per_contract = 100.0 * spot_price * 0.10

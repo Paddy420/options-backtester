@@ -65,11 +65,33 @@ def add_standard_indicators(df: pl.DataFrame) -> pl.DataFrame:
     return df
 
 class SignalEngine:
+    _GLOBAL_INDEX_CACHE = {}
+
     def __init__(self, index_file_path: str, filters: EntryFilters):
         self.index_file_path = os.path.abspath(index_file_path)
         self.filters = filters
         self.df_index = None
         self._cached_index_df = None
+
+    @staticmethod
+    def _file_mtime(path: str) -> float:
+        try:
+            return os.path.getmtime(path) if os.path.exists(path) else 0.0
+        except OSError:
+            return 0.0
+
+    def _get_cache_key(self) -> tuple:
+        base_dir = os.path.dirname(os.path.dirname(self.index_file_path))
+        vix_pq = os.path.join(base_dir, "VIX", "vix_index_history.parquet")
+        vix_csv = os.path.join(base_dir, "VIX", "vix_index_history.csv")
+        rfr_pq = os.path.join(base_dir, "RFR", "rfr_index_history.parquet")
+        rfr_csv = os.path.join(base_dir, "RFR", "rfr_index_history.csv")
+        return (
+            self.index_file_path,
+            self._file_mtime(self.index_file_path),
+            max(self._file_mtime(vix_pq), self._file_mtime(vix_csv)),
+            max(self._file_mtime(rfr_pq), self._file_mtime(rfr_csv)),
+        )
 
     def _load_index_data(self) -> pl.DataFrame:
         if self._cached_index_df is not None:
@@ -77,6 +99,11 @@ class SignalEngine:
 
         if not os.path.exists(self.index_file_path):
             raise FileNotFoundError(f"Underlying index price file not found: {self.index_file_path}")
+
+        cache_key = self._get_cache_key()
+        if cache_key in SignalEngine._GLOBAL_INDEX_CACHE:
+            self._cached_index_df = SignalEngine._GLOBAL_INDEX_CACHE[cache_key]
+            return self._cached_index_df.clone()
 
         logger.info(f"Loading underlying index data from {self.index_file_path}...")
         
@@ -256,6 +283,7 @@ class SignalEngine:
 
         sorted_df = df.sort("quote_date")
         self._cached_index_df = sorted_df
+        SignalEngine._GLOBAL_INDEX_CACHE[cache_key] = sorted_df
         return sorted_df.clone()
 
     def precalculate_indicators(self, rules: List[str]) -> pl.DataFrame:

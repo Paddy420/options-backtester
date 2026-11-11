@@ -149,6 +149,8 @@ class Trade:
 
         # Net cash flow at entry (positive = credit received, negative = debit paid)
         self.initial_net_premium = sum(-leg.get_entry_value() for leg in self.legs)
+        # Tracks realized PnL from individual legs closed or rolled prior to full trade exit
+        self.closed_legs_pnl: float = 0.0
 
     def update_state(self, quote_date: date, df_day: pl.DataFrame, chain_lookup: Optional[dict] = None) -> None:
         """
@@ -262,9 +264,9 @@ class Trade:
 
     def get_m2m_pnl(self) -> float:
         """
-        Returns the total net P&L of the trade so far.
+        Returns the total net P&L of the trade so far (including already closed legs).
         """
-        return sum(leg.get_pnl() for leg in self.legs)
+        return self.closed_legs_pnl + sum(leg.get_pnl() for leg in self.legs)
 
     def get_dte(self, quote_date: date) -> int:
         """
@@ -345,9 +347,9 @@ class Trade:
     @property
     def realized_pnl(self) -> float:
         """
-        Returns total realized or current PnL of all legs in USD.
+        Returns total realized or current PnL of all legs in USD (including already closed legs).
         """
-        return sum(leg.get_pnl() for leg in self.legs)
+        return self.closed_legs_pnl + sum(leg.get_pnl() for leg in self.legs)
 
     @property
     def pnl(self) -> float:

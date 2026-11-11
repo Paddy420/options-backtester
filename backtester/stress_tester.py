@@ -42,12 +42,12 @@ class ShockStressTester:
 
     def evaluate_strategy(self, base_config: BacktestConfig) -> List[Dict[str, Any]]:
         results = []
-        precompiled_policies = None
+        policy_prototype = None
         if getattr(base_config, "policy_code", None):
             from backtester.policies.sandbox import PreFlightValidator
             is_valid, _, instance = PreFlightValidator.validate(base_config.policy_code)
             if is_valid and instance is not None:
-                precompiled_policies = [instance]
+                policy_prototype = instance
 
         for period in self.shock_periods:
             shock_name = period["shock_name"]
@@ -61,7 +61,8 @@ class ShockStressTester:
 
             try:
                 stress_cfg = BacktestConfig(**cfg_dict)
-                engine = BacktestEngine(stress_cfg, policies=precompiled_policies)
+                period_policies = [copy.deepcopy(policy_prototype)] if policy_prototype is not None else None
+                engine = BacktestEngine(stress_cfg, policies=period_policies)
                 daily_records, closed_trades = engine.run()
 
                 if not daily_records:

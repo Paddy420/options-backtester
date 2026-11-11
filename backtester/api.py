@@ -58,6 +58,7 @@ class PortfolioMetrics(BaseModel):
     annualized_return_pct: float
     annualized_volatility_pct: float
     sharpe_ratio: float
+    sortino_ratio: float = 0.0
     max_drawdown_pct: float
     trading_days: int
     return_on_capital_at_risk_pct: float

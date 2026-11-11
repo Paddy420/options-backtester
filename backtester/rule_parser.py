@@ -1,6 +1,73 @@
 import re
 import ast
 
+ALLOWED_AST_NODES = (
+    ast.Expression,
+    ast.BoolOp,
+    ast.BinOp,
+    ast.UnaryOp,
+    ast.Compare,
+    ast.Call,
+    ast.Constant,
+    ast.Name,
+    ast.Load,
+    # Operators
+    ast.And,
+    ast.Or,
+    ast.Not,
+    ast.Invert,
+    ast.Add,
+    ast.Sub,
+    ast.Mult,
+    ast.Div,
+    ast.FloorDiv,
+    ast.Mod,
+    ast.Pow,
+    ast.BitAnd,
+    ast.BitOr,
+    ast.USub,
+    ast.UAdd,
+    # Comparisons
+    ast.Eq,
+    ast.NotEq,
+    ast.Lt,
+    ast.LtE,
+    ast.Gt,
+    ast.GtE,
+)
+
+ALLOWED_RULE_FUNCTIONS = {"abs", "min", "max", "round"}
+
+
+def validate_rule_ast(expr_str: str, original_rule: str = "") -> ast.AST:
+    """
+    Validates that a rule expression only contains safe arithmetic, boolean,
+    and comparison AST nodes. Blocks attribute access, dunder names, subscripts,
+    comprehensions, lambdas, and arbitrary function calls before eval().
+    """
+    try:
+        tree = ast.parse(expr_str, mode="eval")
+    except SyntaxError as e:
+        raise ValueError(f"Invalid syntax in rule '{original_rule or expr_str}': {e}") from e
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ALLOWED_AST_NODES):
+            raise ValueError(
+                f"Disallowed syntax construct '{type(node).__name__}' in rule '{original_rule or expr_str}'"
+            )
+        if isinstance(node, ast.Name):
+            if node.id.startswith("_") or "__" in node.id:
+                raise ValueError(f"Disallowed identifier '{node.id}' in rule '{original_rule or expr_str}'")
+        elif isinstance(node, ast.Call):
+            if not isinstance(node.func, ast.Name) or node.func.id not in ALLOWED_RULE_FUNCTIONS:
+                func_name = getattr(node.func, "id", type(node.func).__name__)
+                raise ValueError(f"Disallowed function call '{func_name}' in rule '{original_rule or expr_str}'")
+            if node.keywords:
+                raise ValueError(f"Keyword arguments are not allowed in rule '{original_rule or expr_str}'")
+
+    return tree
+
+
 class PolarsTransformer(ast.NodeTransformer):
     """
     Transforms Python AST to support Polars-compatible expressions.
@@ -81,14 +148,14 @@ def parse_and_rewrite_rule(rule: str) -> tuple[str, str, dict]:
             pattern = re.compile(rf"{ind}\s*\(\s*{p}\s*\)", re.IGNORECASE)
             py_expr = pattern.sub(f"{ind}_{p}", py_expr)
             
-    # Generate Polars expression string using AST transformation
+    # Validate AST safety and transform for Polars
+    tree = validate_rule_ast(py_expr, original_rule=rule)
     try:
-        tree = ast.parse(py_expr, mode='eval')
         transformer = PolarsTransformer()
         transformed_tree = transformer.visit(tree)
         pl_expr_raw = ast.unparse(transformed_tree)
     except Exception:
-        # Fallback to regex-based replacement if AST parsing fails
+        # Fallback to regex-based replacement if AST unparsing fails
         pl_expr_raw = py_expr
         pl_expr_raw = re.sub(r"\bnot\b", "~", pl_expr_raw, flags=re.IGNORECASE)
         

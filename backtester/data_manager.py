@@ -7,6 +7,11 @@ import logging
 logger = logging.getLogger(__name__)
 
 class DataManager:
+    # Process-wide LRU cache of loaded year DataFrames and day partitions
+    # Keyed by (abs_file_path, file_mtime, year) -> (df_year, day_cache_dict)
+    _GLOBAL_YEAR_CACHE = {}
+    _MAX_CACHED_YEARS = 12
+
     def __init__(self, options_dir: str):
         self.options_dir = os.path.abspath(options_dir)
         self.active_year = None
@@ -46,7 +51,22 @@ class DataManager:
         if self.active_year == year and self.df_year is not None:
             return
 
-        file_path = self._find_parquet_file(year)
+        file_path = os.path.abspath(self._find_parquet_file(year))
+        try:
+            mtime = os.path.getmtime(file_path)
+        except OSError:
+            mtime = 0.0
+        cache_key = (file_path, mtime, year)
+
+        if cache_key in DataManager._GLOBAL_YEAR_CACHE:
+            cached_df, cached_days = DataManager._GLOBAL_YEAR_CACHE[cache_key]
+            self.df_year = cached_df
+            self._day_cache = cached_days
+            self.active_year = year
+            self.active_month = None
+            self.cached_file = file_path
+            return
+
         logger.info(f"Loading and caching options data for year {year} from {os.path.basename(file_path)}...")
 
         df_lazy = pl.scan_parquet(file_path)
@@ -93,7 +113,7 @@ class DataManager:
 
         # Free previous year
         self.df_year = None
-        self._day_cache.clear()
+        self._day_cache = {}
 
         # Build day partition cache for instant O(1) daily lookups
         if df_year.height > 0:
@@ -101,6 +121,11 @@ class DataManager:
             self._day_cache = {k[0]: v for k, v in raw_parts.items()}
         else:
             self._day_cache = {}
+
+        if len(DataManager._GLOBAL_YEAR_CACHE) >= DataManager._MAX_CACHED_YEARS:
+            oldest_key = next(iter(DataManager._GLOBAL_YEAR_CACHE))
+            DataManager._GLOBAL_YEAR_CACHE.pop(oldest_key, None)
+        DataManager._GLOBAL_YEAR_CACHE[cache_key] = (df_year, self._day_cache)
 
         self.df_year = df_year
         self.active_year = year

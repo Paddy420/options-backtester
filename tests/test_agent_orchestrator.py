@@ -393,5 +393,97 @@ class TestAgentOrchestrator(unittest.TestCase):
         finally:
             self.orchestrator._call_gemini = orig_call
 
+    def test_multi_leg_overrides_and_synthesis_merging(self):
+        # 1. Verify Iron Condor (4 legs) handles flat target_delta and strike_offset overrides cleanly
+        ic_cfg = {
+            "legs": [
+                {"action": "SELL", "option_type": "P", "target_delta": 0.20, "target_dte": 30, "contracts": 1},
+                {"action": "BUY", "option_type": "P", "strike_offset": -25.0, "target_dte": 30, "contracts": 1},
+                {"action": "SELL", "option_type": "C", "target_delta": 0.20, "target_dte": 30, "contracts": 1},
+                {"action": "BUY", "option_type": "C", "strike_offset": 25.0, "target_dte": 30, "contracts": 1},
+            ]
+        }
+        updated_ic = self.orchestrator._apply_config_overrides(
+            ic_cfg,
+            {"target_delta": 0.15, "strike_offset": 40.0, "target_dte": 45}
+        )
+        self.assertEqual(updated_ic["legs"][0]["target_delta"], 0.15)
+        self.assertEqual(updated_ic["legs"][2]["target_delta"], 0.15)
+        self.assertEqual(updated_ic["legs"][1]["strike_offset"], -40.0)
+        self.assertEqual(updated_ic["legs"][3]["strike_offset"], 40.0)
+        self.assertTrue(all(l["target_dte"] == 45 for l in updated_ic["legs"]))
+
+        # 2. Verify synthesize_strategy merges hypothesis.suggested_changes with synthesis.config_overrides
+        hypo = HypothesisProposal(
+            hypothesis_text="Test merge",
+            economic_rationale="Test rationale",
+            suggested_changes={"target_dte": 45, "exit_rules": {"profit_target_pct": 0.50, "stop_loss_pct": 1.50}}
+        )
+        orig_call = self.orchestrator._call_gemini
+        self.orchestrator._call_gemini = lambda p: '{"explanation": "Refined", "config_overrides": {"risk_pct": 0.02, "exit_rules": {"stop_loss_pct": 1.25}}, "policy_code": null}'
+        try:
+            synth = self.orchestrator.synthesize_strategy(hypo, ic_cfg)
+            self.assertEqual(synth.config_overrides["target_dte"], 45)
+            self.assertEqual(synth.config_overrides["risk_pct"], 0.02)
+            self.assertEqual(synth.config_overrides["exit_rules"]["profit_target_pct"], 0.50)
+            self.assertEqual(synth.config_overrides["exit_rules"]["stop_loss_pct"], 1.25)
+        finally:
+            self.orchestrator._call_gemini = orig_call
+
+    def test_frontend_policy_templates_and_sortino_and_closed_leg_pnl(self):
+        from backtester.policies.sandbox import PreFlightValidator
+        from backtester.portfolio import Leg, Trade
+        from backtester.metrics import calculate_portfolio_metrics
+
+        # 1. Validate frontend policy templates
+        vix_sizing_code = """class DynamicVixSizingPolicy:
+    def calculate_contracts(self, portfolio, setup, market_data):
+        vix = market_data.get("vix", market_data.get("VIX", 18.0))
+        equity = portfolio.get_total_equity()
+        risk_budget = equity * (0.01 if vix > 25.0 else 0.02)
+        risk_per_contract = setup.get("risk_per_contract", 1000.0)
+        denom = risk_per_contract if risk_per_contract > 0 else 1000.0
+        return max(1, int(risk_budget / denom))"""
+        valid_vix, msg_vix, inst_vix = PreFlightValidator.validate(vix_sizing_code)
+        self.assertTrue(valid_vix, msg_vix)
+        from backtester.portfolio import Portfolio
+        mock_port = Portfolio(100000.0)
+        self.assertEqual(inst_vix.calculate_contracts(mock_port, {"risk_per_contract": 500.0}, {"vix": 20.0}), 4)
+        self.assertEqual(inst_vix.calculate_contracts(mock_port, {"risk_per_contract": 500.0}, {"vix": 30.0}), 2)
+
+        dte_defense_code = """class DteDefenseExitPolicy:
+    def evaluate(self, trade, quote_date, chain, market_data):
+        if trade.get_dte(quote_date) <= 5:
+            return [CloseTradeAction(reason="DTE_DEFENSE_EXIT")]
+        return []"""
+        valid_dte, msg_dte, inst_dte = PreFlightValidator.validate(dte_defense_code)
+        self.assertTrue(valid_dte, msg_dte)
+
+        # 2. Verify Trade.closed_legs_pnl is preserved in get_m2m_pnl() and realized_pnl
+        l1 = Leg("SELL", "P", 4200.0, date(2023, 10, 6), 4.0, contracts=1)
+        l2 = Leg("BUY", "P", 4150.0, date(2023, 10, 6), 1.5, contracts=1)
+        trade = Trade("T_1", date(2023, 10, 2), [l1, l2])
+        # Simulate closing leg 2 early at 2.5 (+$100 profit)
+        popped = trade.legs.pop(1)
+        popped.exit_price = 2.5
+        popped.current_price = 2.5
+        trade.closed_legs_pnl += popped.get_pnl()
+        # Leg 1 expires worthless (+$400 profit)
+        l1.exit_price = 0.0
+        l1.current_price = 0.0
+        self.assertAlmostEqual(trade.get_m2m_pnl(), 500.0)
+        self.assertAlmostEqual(trade.realized_pnl, 500.0)
+
+        # 3. Verify sortino_ratio is calculated in calculate_portfolio_metrics
+        daily = [
+            {"date": date(2023, 10, 2), "equity": 100000.0, "rfr": 0.0},
+            {"date": date(2023, 10, 3), "equity": 101000.0, "rfr": 0.0},
+            {"date": date(2023, 10, 4), "equity": 100500.0, "rfr": 0.0},
+            {"date": date(2023, 10, 5), "equity": 102000.0, "rfr": 0.0},
+        ]
+        pm = calculate_portfolio_metrics(daily, 100000.0)
+        self.assertIn("sortino_ratio", pm)
+        self.assertGreater(pm["sortino_ratio"], 0.0)
+
 if __name__ == "__main__":
     unittest.main()

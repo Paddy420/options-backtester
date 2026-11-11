@@ -36,8 +36,9 @@ def calculate_portfolio_metrics(daily_records: List[Dict[str, Any]], initial_cap
     # Calculate peak margin (capital at risk) - kept as informational metric
     peak_margin = df["total_margin"].max() if "total_margin" in df.columns else 0.0
     
-    # Resample and calculate Sharpe based on frequency (using excess returns)
+    # Resample and calculate Sharpe & Sortino based on frequency (using excess returns)
     sharpe = 0.0
+    sortino = 0.0
     sharpe_car = 0.0
     if len(df) > 1:
         if "rfr" not in df.columns:
@@ -64,6 +65,9 @@ def calculate_portfolio_metrics(daily_records: List[Dict[str, Any]], initial_cap
                 mean_excess = np.mean(excess_rets)
                 vol_excess = np.std(excess_rets, ddof=1)
                 sharpe = (mean_excess / vol_excess * np.sqrt(52)) if vol_excess > 0 else 0.0
+                downside_diff = np.minimum(0.0, excess_rets)
+                downside_dev = np.sqrt(np.mean(downside_diff ** 2))
+                sortino = (mean_excess / downside_dev * np.sqrt(52)) if downside_dev > 0 else 0.0
                 
             if len(rets_car) > 1 and max_margin_usage_pct > 0.0:
                 excess_rets_car = rets_car - (rfrs[1:] / 52.0)
@@ -90,6 +94,9 @@ def calculate_portfolio_metrics(daily_records: List[Dict[str, Any]], initial_cap
                 mean_excess = np.mean(excess_rets)
                 vol_excess = np.std(excess_rets, ddof=1)
                 sharpe = (mean_excess / vol_excess * np.sqrt(12)) if vol_excess > 0 else 0.0
+                downside_diff = np.minimum(0.0, excess_rets)
+                downside_dev = np.sqrt(np.mean(downside_diff ** 2))
+                sortino = (mean_excess / downside_dev * np.sqrt(12)) if downside_dev > 0 else 0.0
                 
             if len(rets_car) > 1 and max_margin_usage_pct > 0.0:
                 excess_rets_car = rets_car - (rfrs[1:] / 12.0)
@@ -103,6 +110,9 @@ def calculate_portfolio_metrics(daily_records: List[Dict[str, Any]], initial_cap
                 mean_excess = np.mean(excess_rets)
                 vol_excess = np.std(excess_rets, ddof=1)
                 sharpe = (mean_excess / vol_excess * np.sqrt(252)) if vol_excess > 0 else 0.0
+                downside_diff = np.minimum(0.0, excess_rets)
+                downside_dev = np.sqrt(np.mean(downside_diff ** 2))
+                sortino = (mean_excess / downside_dev * np.sqrt(252)) if downside_dev > 0 else 0.0
                 
             if max_margin_usage_pct > 0.0:
                 df_daily_car = df_daily.with_columns(
@@ -117,6 +127,7 @@ def calculate_portfolio_metrics(daily_records: List[Dict[str, Any]], initial_cap
     else:
         ann_vol = 0.0
         sharpe = 0.0
+        sortino = 0.0
         sharpe_car = 0.0
         
     # 2. Drawdown Calculation
@@ -152,7 +163,8 @@ def calculate_portfolio_metrics(daily_records: List[Dict[str, Any]], initial_cap
         "annualized_return_pct": ann_return * 100.0,
         "cagr": ann_return * 100.0,
         "annualized_volatility_pct": ann_vol * 100.0,
-        "sharpe_ratio": sharpe,
+        "sharpe_ratio": float(sharpe),
+        "sortino_ratio": float(sortino),
         "max_drawdown_pct": max_dd * 100.0,
         "trading_days": trading_days,
         "return_on_capital_at_risk_pct": return_on_car * 100.0,
