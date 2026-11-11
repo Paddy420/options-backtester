@@ -305,8 +305,13 @@ def discuss_strategy(req: DiscussRequest):
     return result
 
 @app.get("/api/experiments/top")
-def get_top_experiments(metric: str = "sharpe_ratio", limit: int = 10):
-    rows = store.get_top_hypotheses(metric=metric, limit=limit)
+def get_top_experiments(
+    metric: str = "sharpe_ratio",
+    limit: int = 50,
+    source: Optional[str] = "all",
+    best_only: bool = False
+):
+    rows = store.get_top_hypotheses(metric=metric, limit=limit, source=source, best_only=best_only)
     for r in rows:
         if "config_json" in r and isinstance(r["config_json"], str):
             try:
@@ -314,6 +319,20 @@ def get_top_experiments(metric: str = "sharpe_ratio", limit: int = 10):
             except Exception:
                 r["config"] = {}
     return rows
+
+@app.post("/api/experiments/mark-best/{run_id}")
+def mark_experiment_best(run_id: int):
+    with store._get_connection() as conn:
+        row = conn.execute("""
+            SELECT h.session_id FROM hypotheses h
+            JOIN run_metrics r ON h.id = r.hypothesis_id
+            WHERE r.id = ?
+        """, (run_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Run not found")
+        sess_id = row["session_id"]
+    store.mark_best_run(sess_id, run_id)
+    return {"status": "SUCCESS", "run_id": run_id, "session_id": sess_id}
 
 @app.get("/api/experiments/lineage/{hypothesis_id}")
 def get_lineage(hypothesis_id: str):

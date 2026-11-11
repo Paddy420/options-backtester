@@ -179,5 +179,62 @@ class TestExperimentStoreAndStress(unittest.TestCase):
         self.assertAlmostEqual(hypo_map[h_from_pct], 0.75, places=2)
         self.assertAlmostEqual(hypo_map[h_from_trades], 0.75, places=2)
 
+    def test_lab_runs_filtering_and_best_in_session(self):
+        # 1. Studio Run
+        self.store.create_session("Studio Manual Runs", session_id="studio_manual")
+        h_studio = self.store.save_hypothesis("studio_manual", "Manual Studio Run", generation=0)
+        self.store.save_run_result(
+            hypothesis_id=h_studio,
+            config_dict={"source": "studio"},
+            policy_code=None,
+            metrics={"sharpe_ratio": 1.5, "total_trades": 10},
+            closed_trades=[]
+        )
+
+        # 2. Lab Campaign 1 with 2 generations
+        s1 = self.store.create_session("Lab Optimization Objective A")
+        h_lab1 = self.store.save_hypothesis(s1, "Lab Mutation 1", generation=1)
+        r_lab1 = self.store.save_run_result(
+            hypothesis_id=h_lab1,
+            config_dict={"source": "lab"},
+            policy_code=None,
+            metrics={"sharpe_ratio": 1.2, "total_trades": 12},
+            closed_trades=[]
+        )
+        h_lab2 = self.store.save_hypothesis(s1, "Lab Mutation 2 (Winner)", generation=2)
+        r_lab2 = self.store.save_run_result(
+            hypothesis_id=h_lab2,
+            config_dict={"source": "lab"},
+            policy_code=None,
+            metrics={"sharpe_ratio": 2.2, "total_trades": 15},
+            closed_trades=[]
+        )
+        # Mark r_lab2 as best in session
+        self.store.mark_best_run(s1, r_lab2)
+
+        # Query all
+        all_runs = self.store.get_top_hypotheses(source="all", limit=50)
+        self.assertEqual(len(all_runs), 3)
+
+        # Query only lab
+        lab_runs = self.store.get_top_hypotheses(source="lab", limit=50)
+        self.assertEqual(len(lab_runs), 2)
+        self.assertEqual(lab_runs[0]["hypothesis_id"], h_lab2)
+        self.assertEqual(lab_runs[0]["source"], "LAB")
+        self.assertEqual(lab_runs[0]["is_best_in_session"], 1)
+        self.assertEqual(lab_runs[1]["is_best_in_session"], 0)
+
+        # Query only studio
+        studio_runs = self.store.get_top_hypotheses(source="studio", limit=50)
+        self.assertEqual(len(studio_runs), 1)
+        self.assertEqual(studio_runs[0]["hypothesis_id"], h_studio)
+        self.assertEqual(studio_runs[0]["source"], "STUDIO")
+
+        # Query best only
+        best_runs = self.store.get_top_hypotheses(source="lab", best_only=True, limit=50)
+        self.assertEqual(len(best_runs), 1)
+        self.assertEqual(best_runs[0]["hypothesis_id"], h_lab2)
+        self.assertEqual(best_runs[0]["sharpe_ratio"], 2.2)
+
 if __name__ == "__main__":
     unittest.main()

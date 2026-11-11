@@ -659,6 +659,21 @@ Output JSON matching:
             last_metrics = metrics
             last_hypothesis = hypo
 
+        # Automatically identify and mark the best run of this research session
+        if history_results and exp_store:
+            valid_runs = [r for r in history_results if r.get("run_id") and not r.get("error")]
+            if not valid_runs:
+                valid_runs = [r for r in history_results if r.get("run_id")]
+            if valid_runs:
+                best_run = max(valid_runs, key=lambda x: x.get("sharpe_ratio", -999.0))
+                best_run_id = best_run.get("run_id")
+                if best_run_id:
+                    try:
+                        exp_store.mark_best_run(session_id, best_run_id)
+                        best_run["is_best_in_session"] = True
+                    except Exception as e:
+                        logger.warning(f"Could not mark best run {best_run_id}: {e}")
+
         exp_store.update_session_status(session_id, "COMPLETED")
         if progress_callback:
             progress_callback({"status": "FINISHED", "total_runs": len(history_results)})

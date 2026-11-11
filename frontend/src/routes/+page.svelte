@@ -38,7 +38,8 @@
 		History,
 		Info,
 		Download,
-		RotateCw
+		RotateCw,
+		Trophy
 	} from 'lucide-svelte';
 
 	// Navigation Tabs
@@ -1028,7 +1029,7 @@
 		}
 
 		if (labBaselineSource === 'experiment' && labSelectedExpId) {
-			const exp = topExperiments.find((e) => e.id === labSelectedExpId);
+			const exp = topExperiments.find((e) => (e.id ?? e.hypothesis_id) === labSelectedExpId);
 			if (exp && exp.config) {
 				const c = exp.config;
 				return {
@@ -1096,7 +1097,7 @@
 
 	$effect(() => {
 		if (topExperiments.length > 0 && labSelectedExpId === null) {
-			labSelectedExpId = topExperiments[0].id;
+			labSelectedExpId = topExperiments[0].id ?? topExperiments[0].hypothesis_id;
 		}
 	});
 
@@ -1238,6 +1239,9 @@
 	// Experiments Leaderboard State
 	let topExperiments = $state<any[]>([]);
 	let selectedSort = $state('sharpe_ratio');
+	let leaderboardSource = $state<'all' | 'lab' | 'studio'>('all');
+	let leaderboardBestOnly = $state(false);
+	let leaderboardLimit = $state(50);
 
 	function switchTab(tab: 'studio' | 'lab' | 'experiments' | 'data') {
 		activeTab = tab;
@@ -1287,16 +1291,43 @@
 		loadDataStatus(dataSymbol);
 	});
 
-
 	async function loadTopExperiments() {
 		try {
-			const res = await fetch(`/api/experiments/top?metric=${selectedSort}&limit=10`);
+			const params = new URLSearchParams({
+				metric: selectedSort,
+				limit: String(leaderboardLimit),
+				source: leaderboardSource,
+				best_only: String(leaderboardBestOnly)
+			});
+			const res = await fetch(`/api/experiments/top?${params.toString()}`);
 			if (res.ok) {
 				topExperiments = await res.json();
 			}
 		} catch (e) {
 			console.warn('Backend not yet reachable on static build:', e);
 		}
+	}
+
+	async function markRunAsBest(runId: number) {
+		try {
+			const res = await fetch(`/api/experiments/mark-best/${runId}`, { method: 'POST' });
+			if (res.ok) {
+				loadTopExperiments();
+				if (sweepResults && sweepResults.length > 0) {
+					sweepResults = sweepResults.map((r: any) => ({
+						...r,
+						is_best_in_session: r.run_id === runId
+					}));
+				}
+			}
+		} catch (e) {
+			console.warn('Could not mark best run:', e);
+		}
+	}
+
+	function viewInLeaderboard(sourceFilter: 'all' | 'lab' | 'studio' = 'lab') {
+		leaderboardSource = sourceFilter;
+		switchTab('experiments');
 	}
 
 	function loadExperimentIntoStudio(exp: any) {
@@ -3206,8 +3237,8 @@
 											class="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white focus:border-sky-500 focus:outline-none font-mono"
 										>
 											{#each topExperiments as exp}
-												<option value={exp.id}>
-													#{exp.id} [Sharpe {exp.sharpe_ratio?.toFixed(2)} | CAGR {exp.cagr?.toFixed(1)}%] - {exp.hypothesis_text?.slice(0, 60)}...
+												<option value={exp.id ?? exp.hypothesis_id}>
+													#{exp.run_id ?? exp.id ?? exp.hypothesis_id} [Sharpe {exp.sharpe_ratio?.toFixed(2)} | CAGR {exp.cagr?.toFixed(1)}%] - {exp.hypothesis_text?.slice(0, 60)}...
 												</option>
 											{/each}
 										</select>
@@ -3490,13 +3521,30 @@
 											</span>
 											<h4 class="text-xs font-bold text-white">{r.hypothesis}</h4>
 										</div>
-										<button
-											type="button"
-											onclick={() => loadExperimentIntoStudio({ hypothesis_text: r.hypothesis, config: r.config, policy_code: r.policy_code })}
-											class="rounded bg-sky-600/30 hover:bg-sky-600 px-2.5 py-1 text-[11px] text-sky-300 hover:text-white transition font-medium"
-										>
-											Im Studio öffnen
-										</button>
+										<div class="flex items-center gap-2">
+											{#if r.is_best_in_session}
+												<span class="inline-flex items-center gap-1 rounded bg-amber-500/20 px-2.5 py-0.5 text-[10px] font-bold text-amber-400 border border-amber-500/30">
+													<Trophy class="h-3 w-3" />
+													<span>Bester Run</span>
+												</span>
+											{/if}
+											<button
+												type="button"
+												onclick={() => loadExperimentIntoStudio({ hypothesis_text: r.hypothesis, config: r.config, policy_code: r.policy_code })}
+												class="rounded bg-sky-600/30 hover:bg-sky-600 px-2.5 py-1 text-[11px] text-sky-300 hover:text-white transition font-medium"
+											>
+												Im Studio öffnen
+											</button>
+											<button
+												type="button"
+												onclick={() => viewInLeaderboard('lab')}
+												title="Im Leaderboard anzeigen"
+												class="rounded bg-purple-600/30 hover:bg-purple-600 px-2.5 py-1 text-[11px] text-purple-300 hover:text-white transition font-medium flex items-center gap-1"
+											>
+												<BarChart3 class="h-3 w-3" />
+												<span>Leaderboard</span>
+											</button>
+										</div>
 									</div>
 
 									<p class="text-[11px] text-slate-400 italic mb-3">"{r.rationale}"</p>
@@ -3539,6 +3587,12 @@
 										</div>
 
 										<div class="flex items-center gap-2">
+											{#if r.is_best_in_session}
+												<span class="inline-flex items-center gap-1 rounded bg-amber-500/20 px-2 py-0.5 text-[10px] font-bold text-amber-400 border border-amber-500/30">
+													<Trophy class="h-3 w-3" />
+													<span>Bester Run</span>
+												</span>
+											{/if}
 											<span class="rounded px-2 py-0.5 text-[10px] font-bold {r.verdict === 'PROMISING' ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30' : 'bg-slate-800 text-slate-400 border border-slate-700'}">
 												{r.verdict}
 											</span>
@@ -3558,6 +3612,26 @@
 												<Compass class="h-3 w-3" />
 												<span>Als Basis</span>
 											</button>
+											<button
+												type="button"
+												onclick={() => viewInLeaderboard('lab')}
+												title="Im Leaderboard anzeigen"
+												class="rounded bg-purple-600/30 hover:bg-purple-600 px-2 py-1 text-[11px] text-purple-300 hover:text-white transition font-medium flex items-center gap-1"
+											>
+												<BarChart3 class="h-3 w-3" />
+												<span>Leaderboard</span>
+											</button>
+											{#if r.run_id && !r.is_best_in_session}
+												<button
+													type="button"
+													onclick={() => markRunAsBest(r.run_id)}
+													title="Diesen Run als Session-Besten markieren"
+													class="rounded bg-amber-600/20 hover:bg-amber-600 px-2 py-1 text-[11px] text-amber-300 hover:text-white transition font-medium flex items-center gap-1"
+												>
+													<Trophy class="h-3 w-3" />
+													<span>Als Bester</span>
+												</button>
+											{/if}
 											<button
 												type="button"
 												onclick={() => openSaveModalForConfig(r.config, `Labor Gen ${r.iteration} - ${r.hypothesis.slice(0, 30)}`)}
@@ -3644,23 +3718,88 @@
 		{:else if activeTab === 'experiments'}
 			<!-- Tab 3: Leaderboard & SQLite Store -->
 			<div class="w-full flex flex-col space-y-5 max-w-5xl mx-auto pb-16">
-				<div class="flex items-center justify-between border-b border-slate-800 pb-3">
+				<!-- Header & Interactive Filter Bar -->
+				<div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
 					<div>
-						<h2 class="text-sm font-bold text-white">Strategie-Leaderboard (SQLite Store)</h2>
-						<p class="text-xs text-slate-400">Alle vom Agenten erprobten Hypothesen und Parameter-Sätze</p>
+						<h2 class="text-sm font-bold text-white flex items-center gap-2">
+							<BarChart3 class="h-4 w-4 text-sky-400" />
+							<span>Strategie-Leaderboard (SQLite Store)</span>
+						</h2>
+						<p class="text-xs text-slate-400">Alle vom Agenten im Labor sowie im Studio erprobten Hypothesen & Backtests</p>
 					</div>
-					<div class="flex items-center gap-2">
-						<span class="text-xs text-slate-400">Sortieren nach:</span>
-						<select
-							bind:value={selectedSort}
-							onchange={loadTopExperiments}
-							class="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
-						>
-							<option value="sharpe_ratio">Sharpe Ratio</option>
-							<option value="cagr">CAGR (%)</option>
-							<option value="max_drawdown_pct">Niedrigster MaxDD</option>
-							<option value="win_rate">Win Rate (%)</option>
-						</select>
+
+					<div class="flex flex-wrap items-center gap-2.5">
+						<!-- Source Filter Tabs -->
+						<div class="flex items-center rounded-lg border border-slate-800 bg-slate-950 p-0.5">
+							<button
+								type="button"
+								onclick={() => { leaderboardSource = 'all'; loadTopExperiments(); }}
+								class="rounded-md px-2.5 py-1 text-xs font-medium transition {leaderboardSource === 'all' ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-white'}"
+							>
+								Alle ({topExperiments.length})
+							</button>
+							<button
+								type="button"
+								onclick={() => { leaderboardSource = 'lab'; loadTopExperiments(); }}
+								class="flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium transition {leaderboardSource === 'lab' ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-white'}"
+							>
+								<Sparkles class="h-3 w-3" />
+								<span>Labor</span>
+							</button>
+							<button
+								type="button"
+								onclick={() => { leaderboardSource = 'studio'; loadTopExperiments(); }}
+								class="flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium transition {leaderboardSource === 'studio' ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-white'}"
+							>
+								<Sliders class="h-3 w-3" />
+								<span>Studio</span>
+							</button>
+						</div>
+
+						<!-- Only Best per Session Checkbox -->
+						<label class="flex items-center gap-1.5 cursor-pointer text-xs text-slate-300 bg-slate-900 border border-slate-800 px-2 py-1 rounded-lg">
+							<input
+								type="checkbox"
+								bind:checked={leaderboardBestOnly}
+								onchange={loadTopExperiments}
+								class="rounded border-slate-700 bg-slate-950 text-sky-500 focus:ring-0"
+							/>
+							<span class="text-[11px] font-medium flex items-center gap-1">
+								<Trophy class="h-3 w-3 text-amber-400" />
+								<span>Nur Session-Beste</span>
+							</span>
+						</label>
+
+						<!-- Limit Select -->
+						<div class="flex items-center gap-1 text-xs text-slate-400">
+							<span>Limit:</span>
+							<select
+								bind:value={leaderboardLimit}
+								onchange={loadTopExperiments}
+								class="rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-white"
+							>
+								<option value={10}>10</option>
+								<option value={25}>25</option>
+								<option value={50}>50</option>
+								<option value={100}>100</option>
+							</select>
+						</div>
+
+						<!-- Sort Select -->
+						<div class="flex items-center gap-1 text-xs text-slate-400">
+							<span>Sortierung:</span>
+							<select
+								bind:value={selectedSort}
+								onchange={loadTopExperiments}
+								class="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-white"
+							>
+								<option value="sharpe_ratio">Sharpe Ratio</option>
+								<option value="cagr">CAGR (%)</option>
+								<option value="max_drawdown_pct">Niedrigster MaxDD</option>
+								<option value="win_rate">Win Rate (%)</option>
+								<option value="total_return_pct">Total Return (%)</option>
+							</select>
+						</div>
 					</div>
 				</div>
 
@@ -3668,25 +3807,54 @@
 					<table class="w-full text-left text-xs">
 						<thead class="sticky top-0 bg-slate-900 text-[10px] uppercase text-slate-400 border-b border-slate-800">
 							<tr>
-								<th class="p-2.5">Hypothese</th>
-								<th class="p-2.5">Generation</th>
+								<th class="p-2.5">Quelle</th>
+								<th class="p-2.5">Hypothese & Parameter</th>
 								<th class="p-2.5">Sharpe</th>
 								<th class="p-2.5">CAGR</th>
 								<th class="p-2.5">Max DD</th>
 								<th class="p-2.5">Win Rate</th>
+								<th class="p-2.5">Trades</th>
 								<th class="p-2.5 text-right">Aktion</th>
 							</tr>
 						</thead>
 						<tbody class="divide-y divide-slate-800 font-mono text-[11px]">
 							{#each topExperiments as exp}
 								<tr class="hover:bg-slate-800/40">
-									<td class="p-2.5 font-sans font-medium text-slate-200">{exp.hypothesis_text}</td>
-									<td class="p-2.5 text-slate-400">Gen {exp.generation}</td>
+									<td class="p-2.5 font-sans whitespace-nowrap">
+										{#if exp.source === 'LAB' || (exp.session_id && exp.session_id !== 'studio_manual')}
+											<div class="flex flex-col gap-0.5 items-start">
+												<span class="inline-flex items-center gap-1 rounded bg-purple-500/20 px-2 py-0.5 text-[10px] font-bold text-purple-300 border border-purple-500/30">
+													<Sparkles class="h-2.5 w-2.5 text-purple-400" />
+													<span>Labor Gen {exp.generation}</span>
+												</span>
+												{#if exp.is_best_in_session}
+													<span class="inline-flex items-center gap-1 text-[9px] font-bold text-amber-400">
+														<Trophy class="h-2.5 w-2.5" />
+														<span>Bester Run</span>
+													</span>
+												{/if}
+											</div>
+										{:else}
+											<span class="inline-flex items-center gap-1 rounded bg-slate-800 px-2 py-0.5 text-[10px] font-semibold text-slate-300 border border-slate-700">
+												<Sliders class="h-2.5 w-2.5 text-slate-400" />
+												<span>Studio</span>
+											</span>
+										{/if}
+									</td>
+									<td class="p-2.5 font-sans">
+										<div class="font-medium text-slate-200">{exp.hypothesis_text}</div>
+										{#if exp.session_goal && exp.session_id !== 'studio_manual'}
+											<div class="text-[10px] text-slate-400 italic">Ziel: "{exp.session_goal}"</div>
+										{:else if exp.economic_rationale}
+											<div class="text-[10px] text-slate-400 italic">{exp.economic_rationale}</div>
+										{/if}
+									</td>
 									<td class="p-2.5 font-bold text-sky-400">{exp.sharpe_ratio?.toFixed(2)}</td>
 									<td class="p-2.5 text-emerald-400">{exp.cagr?.toFixed(1)}%</td>
 									<td class="p-2.5 text-rose-400">{exp.max_drawdown_pct?.toFixed(1)}%</td>
 									<td class="p-2.5 text-amber-400">{((exp.win_rate !== undefined && exp.win_rate !== null ? (exp.win_rate > 1 ? exp.win_rate : exp.win_rate * 100) : 0)).toFixed(0)}%</td>
-									<td class="p-2.5 text-right">
+									<td class="p-2.5 text-slate-300">{exp.total_trades ?? '-'}</td>
+									<td class="p-2.5 text-right whitespace-nowrap">
 										<button
 											onclick={() => loadExperimentIntoStudio(exp)}
 											class="rounded bg-sky-600/30 px-3 py-1 text-[11px] font-semibold text-sky-400 hover:bg-sky-600 hover:text-white transition font-sans"
@@ -3696,6 +3864,13 @@
 									</td>
 								</tr>
 							{/each}
+							{#if topExperiments.length === 0}
+								<tr>
+									<td colspan="8" class="p-8 text-center text-slate-500 italic font-sans text-xs">
+										Keine Experimente für diesen Filter gefunden. Starte einen Lauf im Studio oder führe eine Forschung im Labor durch!
+									</td>
+								</tr>
+							{/if}
 						</tbody>
 					</table>
 				</div>

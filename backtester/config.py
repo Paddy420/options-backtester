@@ -10,25 +10,6 @@ class LegConfig(BaseModel):
     target_dte: int = Field(..., description="Target Days to Expiration (DTE)")
     contracts: int = Field(1, ge=1, description="Number of contracts to trade for this leg")
 
-    @model_validator(mode="before")
-    @classmethod
-    def sanitize_leg_input(cls, data: Any) -> Any:
-        if isinstance(data, dict):
-            data = dict(data)
-            mode = data.pop("mode", None)
-            t_delta = data.get("target_delta")
-            s_offset = data.get("strike_offset")
-            if t_delta is not None and s_offset is not None:
-                if mode == "OFFSET":
-                    data["target_delta"] = None
-                elif mode == "DELTA":
-                    data["strike_offset"] = None
-                else:
-                    data["target_delta"] = None
-            if not data.get("contracts") or data.get("contracts") < 1:
-                data["contracts"] = 1
-        return data
-
     @model_validator(mode="after")
     def validate_delta_or_offset(self) -> 'LegConfig':
         if self.target_delta is None and self.strike_offset is None:
@@ -115,23 +96,6 @@ class BacktestConfig(BaseModel):
     sharpe_frequency: Literal["DAILY", "WEEKLY", "MONTHLY"] = Field("DAILY", description="Frequency of returns for Sharpe ratio calculation")
     policy_code: Optional[str] = Field(None, description="Optional custom Python policy code validated by PreFlightValidator")
     close_open_trades_on_end: bool = Field(False, description="Whether to automatically exit active trades at the end of the simulation period")
-
-    @model_validator(mode="before")
-    @classmethod
-    def sanitize_backtest_config(cls, data: Any) -> Any:
-        if isinstance(data, dict):
-            data = dict(data)
-            raw_legs = data.get("legs")
-            if raw_legs and isinstance(raw_legs, list) and len(raw_legs) > 0:
-                new_legs = list(raw_legs)
-                first = new_legs[0]
-                if isinstance(first, dict) and first.get("strike_offset") is not None:
-                    first = dict(first)
-                    first["target_delta"] = first.get("target_delta") or 0.20
-                    first["strike_offset"] = None
-                    new_legs[0] = first
-                data["legs"] = new_legs
-        return data
 
     @model_validator(mode="after")
     def validate_legs(self) -> 'BacktestConfig':

@@ -132,8 +132,14 @@ class ExperimentStore:
             """)
 
             # Self-healing migrations for existing stores:
-            # 1. Normalize any percentage-based win_rates (> 1.0) to ratio (0.0 - 1.0)
-            # 2. Reconstruct win_rate from trade_summaries if run_metrics had 0.0/NULL but trades exist
+            # 1. Add is_best_in_session column if not present
+            try:
+                cursor.execute("ALTER TABLE run_metrics ADD COLUMN is_best_in_session INTEGER DEFAULT 0")
+            except Exception:
+                pass
+
+            # 2. Normalize any percentage-based win_rates (> 1.0) to ratio (0.0 - 1.0)
+            # 3. Reconstruct win_rate from trade_summaries if run_metrics had 0.0/NULL but trades exist
             try:
                 cursor.execute("UPDATE run_metrics SET win_rate = win_rate / 100.0 WHERE win_rate > 1.0")
                 cursor.execute("""
@@ -145,6 +151,23 @@ class ExperimentStore:
                     )
                     WHERE (win_rate IS NULL OR win_rate = 0.0)
                       AND EXISTS (SELECT 1 FROM trade_summaries WHERE trade_summaries.run_id = run_metrics.id);
+                """)
+            except Exception:
+                pass
+
+            # 4. Auto-tag highest Sharpe run per lab session if not yet marked
+            try:
+                cursor.execute("""
+                    UPDATE run_metrics
+                    SET is_best_in_session = 1
+                    WHERE id IN (
+                        SELECT r.id
+                        FROM run_metrics r
+                        JOIN hypotheses h ON r.hypothesis_id = h.id
+                        WHERE h.session_id != 'studio_manual'
+                        GROUP BY h.session_id
+                        HAVING MAX(r.sharpe_ratio)
+                    )
                 """)
             except Exception:
                 pass
@@ -277,12 +300,16 @@ class ExperimentStore:
                 pnl = getattr(trade, "realized_pnl", getattr(trade, "pnl", 0.0))
                 if callable(pnl):
                     pnl = pnl()
-                elif pnl == 0.0 and hasattr(trade, "get_m2m_pnl"):
+                elif (pnl is None or pnl == 0.0) and hasattr(trade, "get_m2m_pnl"):
                     pnl = trade.get_m2m_pnl()
+                if pnl is None:
+                    pnl = 0.0
 
                 ret_pct = getattr(trade, "return_pct", 0.0)
                 if callable(ret_pct):
                     ret_pct = ret_pct()
+                if ret_pct is None:
+                    ret_pct = 0.0
 
                 exit_reason = getattr(trade, "exit_reason", "")
 
@@ -295,7 +322,24 @@ class ExperimentStore:
             conn.commit()
             return run_id
 
-    def get_top_hypotheses(self, metric: str = "sharpe_ratio", limit: int = 10) -> List[Dict[str, Any]]:
+    def mark_best_run(self, session_id: str, run_id: int):
+        """Marks a specific run as the best run in its session."""
+        with self._get_connection() as conn:
+            conn.execute("""
+                UPDATE run_metrics
+                SET is_best_in_session = 0
+                WHERE hypothesis_id IN (SELECT id FROM hypotheses WHERE session_id = ?)
+            """, (session_id,))
+            conn.execute("UPDATE run_metrics SET is_best_in_session = 1 WHERE id = ?", (run_id,))
+            conn.commit()
+
+    def get_top_hypotheses(
+        self,
+        metric: str = "sharpe_ratio",
+        limit: int = 50,
+        source: Optional[str] = "all",
+        best_only: bool = False
+    ) -> List[Dict[str, Any]]:
         valid_metrics = {"sharpe_ratio", "cagr", "total_return_pct", "win_rate", "max_drawdown_pct"}
         sort_col = metric if metric in valid_metrics else "sharpe_ratio"
         if sort_col == "max_drawdown_pct":
@@ -307,13 +351,29 @@ class ExperimentStore:
         else:
             order_clause = f"r.{sort_col} DESC NULLS LAST"
 
+        where_clauses = []
+        if source == "lab":
+            where_clauses.append("h.session_id != 'studio_manual'")
+        elif source == "studio":
+            where_clauses.append("h.session_id = 'studio_manual'")
+
+        if best_only:
+            where_clauses.append("(COALESCE(r.is_best_in_session, 0) = 1 OR h.session_id = 'studio_manual')")
+
+        where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+
         query = f"""
-            SELECT h.id as hypothesis_id, h.session_id, h.hypothesis_text, h.economic_rationale, h.generation,
+            SELECT h.id as hypothesis_id, h.id, h.session_id, h.hypothesis_text, h.economic_rationale, h.generation, h.created_at,
+                   s.goal_prompt as session_goal,
+                   CASE WHEN h.session_id = 'studio_manual' THEN 'STUDIO' ELSE 'LAB' END as source,
                    r.id as run_id, r.sharpe_ratio, r.cagr, r.total_return_pct, r.max_drawdown_pct, r.win_rate, r.total_trades,
+                   COALESCE(r.is_best_in_session, 0) as is_best_in_session,
                    sc.config_json, sc.policy_code
             FROM hypotheses h
             JOIN run_metrics r ON h.id = r.hypothesis_id
+            LEFT JOIN sessions s ON h.session_id = s.id
             LEFT JOIN strategy_configs sc ON h.id = sc.hypothesis_id
+            {where_sql}
             ORDER BY {order_clause}
             LIMIT ?
         """
