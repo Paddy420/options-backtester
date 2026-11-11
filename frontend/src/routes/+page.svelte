@@ -920,6 +920,25 @@
 		}
 	}
 
+	function sanitizeLegsForLab(rawLegs: any[]): any[] {
+		return (rawLegs || []).map((leg, idx) => {
+			const obj: any = {
+				action: leg.action || 'BUY',
+				option_type: leg.option_type || 'P',
+				target_dte: leg.target_dte || 30,
+				contracts: sizingMode === 'STATIC' ? fixedContracts : (leg.contracts || 1)
+			};
+			if (idx === 0 || leg.mode === 'DELTA' || leg.strike_offset === undefined || leg.strike_offset === null) {
+				obj.target_delta = leg.target_delta ?? 0.20;
+				obj.strike_offset = null;
+			} else {
+				obj.strike_offset = leg.strike_offset;
+				obj.target_delta = null;
+			}
+			return obj;
+		});
+	}
+
 	function getEffectiveLabBaseline() {
 		if (labBaselineSource === 'saved' && labSelectedSavedName && savedStrategies[labSelectedSavedName]) {
 			const s = savedStrategies[labSelectedSavedName];
@@ -937,7 +956,7 @@
 				marginMode: s.margin_mode ?? marginMode,
 				maxMarginUsagePct: s.max_margin_usage_pct ?? maxMarginUsagePct,
 				earnInterest: s.earn_interest ?? earnInterest,
-				legs: (s.legs && s.legs.length > 0) ? s.legs : legs,
+				legs: sanitizeLegsForLab((s.legs && s.legs.length > 0) ? s.legs : legs),
 				weekdays: s.entry_filters?.weekdays || weekdays,
 				customEntryRules: s.entry_filters?.custom_entry_rules || [],
 				profitTargetPct: s.exit_rules?.profit_target_pct ?? profitTargetPct,
@@ -996,7 +1015,7 @@
 				marginMode,
 				maxMarginUsagePct,
 				earnInterest,
-				legs: presetLegs,
+				legs: sanitizeLegsForLab(presetLegs),
 				weekdays,
 				customEntryRules: [],
 				profitTargetPct: tp,
@@ -1026,7 +1045,7 @@
 					marginMode: c.margin_mode ?? marginMode,
 					maxMarginUsagePct: c.max_margin_usage_pct ?? maxMarginUsagePct,
 					earnInterest: c.earn_interest ?? earnInterest,
-					legs: (c.legs && c.legs.length > 0) ? c.legs : legs,
+					legs: sanitizeLegsForLab((c.legs && c.legs.length > 0) ? c.legs : legs),
 					weekdays: c.entry_filters?.weekdays || weekdays,
 					customEntryRules: c.entry_filters?.custom_entry_rules || [],
 					profitTargetPct: c.exit_rules?.profit_target_pct ?? profitTargetPct,
@@ -1054,7 +1073,7 @@
 			marginMode,
 			maxMarginUsagePct,
 			earnInterest,
-			legs: $state.snapshot(legs),
+			legs: sanitizeLegsForLab(legs),
 			weekdays: $state.snapshot(weekdays),
 			customEntryRules: customEntryRulesText.split('\n').map((s) => s.trim()).filter(Boolean),
 			profitTargetPct,
@@ -1142,6 +1161,7 @@
 		const baselineCfg = getEffectiveLabBaseline();
 		const basePayload = {
 			strategy_name: baselineCfg.name,
+			symbol: baselineCfg.symbol,
 			start_date: baselineCfg.startDate,
 			end_date: baselineCfg.endDate,
 			initial_capital: baselineCfg.initialCapital,
@@ -1152,9 +1172,9 @@
 			margin_mode: baselineCfg.marginMode,
 			max_margin_usage_pct: baselineCfg.maxMarginUsagePct,
 			earn_interest: baselineCfg.earnInterest,
-			index_file_path: `historical_data/${baselineCfg.symbol}/spx_index_history.parquet`,
+			index_file_path: `historical_data/${baselineCfg.symbol}/${baselineCfg.symbol.toLowerCase()}_index_history.parquet`,
 			options_dir: `historical_data/${baselineCfg.symbol}/parquet`,
-			legs: baselineCfg.legs,
+			legs: sanitizeLegsForLab(baselineCfg.legs),
 			entry_filters: {
 				weekdays: baselineCfg.weekdays,
 				custom_entry_rules: baselineCfg.customEntryRules
@@ -3481,6 +3501,13 @@
 
 									<p class="text-[11px] text-slate-400 italic mb-3">"{r.rationale}"</p>
 
+									{#if r.error}
+										<div class="mb-3 flex items-center gap-2 rounded-lg border border-rose-800/80 bg-rose-950/60 p-2 text-[11px] text-rose-300">
+											<span class="font-bold text-rose-400">Hinweis / Fehler:</span>
+											<span>{r.error}</span>
+										</div>
+									{/if}
+
 									<div class="grid grid-cols-4 gap-2 text-center text-xs border-t border-sky-900/40 pt-2 font-mono">
 										<div class="rounded bg-slate-950/60 p-1.5 border border-slate-800/50">
 											<span class="text-[10px] text-slate-400 block font-sans">Sharpe (Basis)</span>
@@ -3543,6 +3570,13 @@
 									</div>
 
 									<p class="text-[11px] text-slate-400 italic mb-3">"{r.rationale}"</p>
+
+									{#if r.error}
+										<div class="mb-3 flex items-center gap-2 rounded-lg border border-rose-800/80 bg-rose-950/60 p-2 text-[11px] text-rose-300">
+											<span class="font-bold text-rose-400">Hinweis / Fehler:</span>
+											<span>{r.error}</span>
+										</div>
+									{/if}
 
 									<!-- Mutated Parameters Pill Tags -->
 									{#if r.mutations && Object.keys(r.mutations).length > 0}

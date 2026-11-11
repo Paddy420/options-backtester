@@ -150,6 +150,7 @@ def calculate_portfolio_metrics(daily_records: List[Dict[str, Any]], initial_cap
         "final_equity": final_equity,
         "total_return_pct": total_return * 100.0,
         "annualized_return_pct": ann_return * 100.0,
+        "cagr": ann_return * 100.0,
         "annualized_volatility_pct": ann_vol * 100.0,
         "sharpe_ratio": sharpe,
         "max_drawdown_pct": max_dd * 100.0,

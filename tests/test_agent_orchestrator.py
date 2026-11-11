@@ -230,5 +230,69 @@ class TestAgentOrchestrator(unittest.TestCase):
         self.assertIn("config", results[1])
         self.assertIsNotNone(results[1]["delta_vs_baseline"])
 
+    def test_autonomous_sweep_with_conflicting_legs_and_kpi_presence(self):
+        index_file = os.path.join(self.temp_dir, "index_history3.csv")
+        options_dir = os.path.join(self.temp_dir, "options_parquet3")
+        os.makedirs(options_dir, exist_ok=True)
+
+        pl.DataFrame({
+            "quote_date": ["2023-10-02", "2023-10-03"],
+            "underlying_last": [4300.0, 4280.0]
+        }).write_csv(index_file)
+
+        pl.DataFrame([{
+            "quote_date": date(2023, 10, 2),
+            "underlying_last": 4300.0,
+            "expire_date": date(2023, 11, 3),
+            "dte": 32.0,
+            "strike": 4200.0,
+            "option_type": "P",
+            "bid": 4.0,
+            "ask": 4.2,
+            "last": 4.1,
+            "delta": -0.25,
+            "gamma": 0.01,
+            "theta": -0.05,
+            "vega": 0.10,
+            "implied_volatility": 0.20
+        }]).write_parquet(os.path.join(options_dir, "spx_eod_2023.parquet"))
+
+        # Base config with frontend-like conflicting delta & offset, mode field, and top-level overrides
+        base_cfg = {
+            "strategy_name": "SPX Bull Put Spread Raw",
+            "start_date": "2023-10-02",
+            "end_date": "2023-10-03",
+            "initial_capital": 100000.0,
+            "index_file_path": index_file,
+            "options_dir": options_dir,
+            "legs": [
+                {"action": "SELL", "option_type": "P", "mode": "DELTA", "target_delta": 0.20, "target_dte": 30, "contracts": 1},
+                {"action": "BUY", "option_type": "P", "mode": "OFFSET", "target_delta": 0.20, "strike_offset": -25.0, "target_dte": 30, "contracts": 1}
+            ],
+            "entry_filters": {"weekdays": [0]},
+            "exit_rules": {"profit_target_pct": 0.5, "stop_loss_pct": 2.0}
+        }
+
+        s_id = self.store.create_session("Test sanitize loop")
+        results = self.orchestrator.run_autonomous_sweep(
+            session_id=s_id,
+            goal="Optimiere Put Spreads",
+            base_config_dict=base_cfg,
+            max_iterations=1,
+            store=self.store,
+            include_baseline=True
+        )
+
+        self.assertEqual(len(results), 2)
+        for r in results:
+            self.assertIn("cagr", r)
+            self.assertIn("win_rate", r)
+            self.assertIn("sharpe_ratio", r)
+            self.assertIn("max_drawdown_pct", r)
+            # Max drawdown must never be 100.0 or -100.0 when no catastrophic loss occurred
+            self.assertNotEqual(r["max_drawdown_pct"], 100.0)
+            self.assertNotEqual(r["max_drawdown_pct"], -100.0)
+            self.assertIsNone(r.get("error"))
+
 if __name__ == "__main__":
     unittest.main()

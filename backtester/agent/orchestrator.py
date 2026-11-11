@@ -1,6 +1,7 @@
 import os
 import json
 import logging
+import copy
 from typing import Optional, List, Dict, Any, Callable
 from datetime import datetime
 
@@ -16,6 +17,7 @@ from backtester.config import BacktestConfig
 from backtester.engine import BacktestEngine
 from backtester.stress_tester import ShockStressTester
 from backtester.metrics import calculate_portfolio_metrics, calculate_trade_metrics
+from backtester.data_service import DataService
 
 logger = logging.getLogger(__name__)
 
@@ -313,6 +315,74 @@ Output JSON matching:
                 next_hypotheses=[]
             )
 
+    def _prepare_clean_config(self, raw_cfg: Dict[str, Any], valid_keys: set) -> Dict[str, Any]:
+        """
+        Sanitizes and normalizes configuration dict for BacktestConfig:
+        - Resolves relative file paths (index_file_path, options_dir)
+        - Auto-downloads missing index OHLC data if necessary
+        - Sanitizes option legs (removes mode, resolves conflicting delta/offset)
+        - Maps top-level overrides into entry_filters and exit_rules
+        """
+        cfg = copy.deepcopy(raw_cfg)
+
+        # 1. Resolve index_file_path and options_dir
+        idx_path = cfg.get("index_file_path")
+        symbol = cfg.get("symbol") or "SPX"
+        repo_base = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+        if idx_path:
+            if not os.path.isabs(idx_path):
+                cand1 = os.path.abspath(idx_path)
+                cand2 = os.path.join(repo_base, idx_path)
+                if os.path.exists(cand2):
+                    cfg["index_file_path"] = cand2
+                elif os.path.exists(cand1):
+                    cfg["index_file_path"] = cand1
+                else:
+                    cfg["index_file_path"] = cand2
+            
+            # Auto-sync index file if missing or empty
+            if not os.path.exists(cfg["index_file_path"]):
+                try:
+                    ds = DataService()
+                    ds.download_index_from_yahoo(symbol, start_date="2010-01-01")
+                except Exception as sync_err:
+                    logger.warning(f"Could not auto-sync index data for {symbol}: {sync_err}")
+
+        opt_dir = cfg.get("options_dir")
+        if opt_dir and not os.path.isabs(opt_dir):
+            cand1 = os.path.abspath(opt_dir)
+            cand2 = os.path.join(repo_base, opt_dir)
+            cfg["options_dir"] = cand2 if os.path.exists(cand2) else cand1
+
+        # 2. Sanitize legs
+        raw_legs = cfg.get("legs", [])
+        clean_legs = []
+        for idx, leg in enumerate(raw_legs):
+            if isinstance(leg, dict):
+                l_copy = dict(leg)
+                mode = l_copy.pop("mode", None)
+                if idx == 0:
+                    l_copy["target_delta"] = l_copy.get("target_delta") or 0.20
+                    l_copy["strike_offset"] = None
+                else:
+                    if mode == "OFFSET" or (l_copy.get("strike_offset") is not None and mode != "DELTA"):
+                        l_copy["target_delta"] = None
+                        if l_copy.get("strike_offset") is None:
+                            l_copy["strike_offset"] = -25.0 if l_copy.get("option_type") == "P" else 25.0
+                    else:
+                        l_copy["strike_offset"] = None
+                        l_copy["target_delta"] = l_copy.get("target_delta") or 0.20
+                if not l_copy.get("contracts") or l_copy.get("contracts") < 1:
+                    l_copy["contracts"] = 1
+                clean_legs.append(l_copy)
+            else:
+                clean_legs.append(leg)
+        cfg["legs"] = clean_legs
+
+        # 3. Filter valid keys
+        return {k: v for k, v in cfg.items() if k in valid_keys}
+
     def run_autonomous_sweep(
         self,
         session_id: str,
@@ -349,16 +419,32 @@ Output JSON matching:
                 })
 
             try:
-                clean_base_dict = {k: v for k, v in base_config_dict.items() if k in valid_keys}
+                clean_base_dict = self._prepare_clean_config(base_config_dict, valid_keys)
                 base_cfg = BacktestConfig(**clean_base_dict)
                 engine = BacktestEngine(base_cfg)
                 daily_records, closed_trades = engine.run()
-                p_metrics = calculate_portfolio_metrics(daily_records, base_cfg.initial_capital)
+                p_metrics = calculate_portfolio_metrics(
+                    daily_records,
+                    base_cfg.initial_capital,
+                    base_cfg.sharpe_frequency,
+                    base_cfg.max_margin_usage_pct
+                )
                 t_metrics = calculate_trade_metrics(closed_trades)
                 baseline_metrics = {**p_metrics, **t_metrics}
+                if "cagr" not in baseline_metrics:
+                    baseline_metrics["cagr"] = baseline_metrics.get("annualized_return_pct", 0.0)
+                if "win_rate" not in baseline_metrics:
+                    baseline_metrics["win_rate"] = (baseline_metrics.get("win_rate_pct", 0.0) / 100.0) if "win_rate_pct" in baseline_metrics else 0.0
             except Exception as e:
-                logger.error(f"Baseline backtest run failed: {e}")
-                baseline_metrics = {"sharpe_ratio": 0.0, "total_return_pct": 0.0, "max_drawdown_pct": -100.0, "cagr": 0.0, "win_rate": 0.0}
+                logger.exception(f"Baseline backtest run failed: {e}")
+                baseline_metrics = {
+                    "sharpe_ratio": 0.0,
+                    "total_return_pct": 0.0,
+                    "max_drawdown_pct": 0.0,
+                    "cagr": 0.0,
+                    "win_rate": 0.0,
+                    "error": str(e)
+                }
                 closed_trades = []
 
             baseline_hypo_id = exp_store.save_hypothesis(
@@ -388,6 +474,7 @@ Output JSON matching:
                 "max_drawdown_pct": baseline_metrics.get("max_drawdown_pct", 0.0),
                 "win_rate": baseline_metrics.get("win_rate", 0.0),
                 "verdict": "BASELINE",
+                "error": baseline_metrics.get("error"),
                 "is_baseline": True,
                 "policy_synthesized": False,
                 "config": base_config_dict,
@@ -436,7 +523,7 @@ Output JSON matching:
             synthesis = self.synthesize_strategy(hypo, base_config_dict)
 
             # Merge overrides into config cleanly
-            active_cfg_dict = dict(base_config_dict)
+            active_cfg_dict = copy.deepcopy(base_config_dict)
             for k, v in synthesis.config_overrides.items():
                 if k == "entry_filters" and isinstance(v, dict):
                     merged_ef = dict(active_cfg_dict.get("entry_filters", {}))
@@ -446,6 +533,26 @@ Output JSON matching:
                     merged_er = dict(active_cfg_dict.get("exit_rules", {}))
                     merged_er.update(v)
                     active_cfg_dict["exit_rules"] = merged_er
+                elif k in ("profit_target_pct", "stop_loss_pct", "dte_limit", "custom_exit_rules"):
+                    merged_er = dict(active_cfg_dict.get("exit_rules", {}))
+                    merged_er[k] = v
+                    active_cfg_dict["exit_rules"] = merged_er
+                elif k in ("weekdays", "custom_entry_rules"):
+                    merged_ef = dict(active_cfg_dict.get("entry_filters", {}))
+                    merged_ef[k] = v
+                    active_cfg_dict["entry_filters"] = merged_ef
+                elif k == "legs" and isinstance(v, list):
+                    active_cfg_dict["legs"] = v
+                elif k in ("target_delta", "target_dte") and "legs" in active_cfg_dict:
+                    new_legs = copy.deepcopy(active_cfg_dict["legs"])
+                    if new_legs and len(new_legs) > 0:
+                        if k == "target_delta":
+                            new_legs[0]["target_delta"] = float(v)
+                            new_legs[0]["strike_offset"] = None
+                        elif k == "target_dte":
+                            for leg in new_legs:
+                                leg["target_dte"] = int(v)
+                    active_cfg_dict["legs"] = new_legs
                 else:
                     active_cfg_dict[k] = v
             if synthesis.policy_code:
@@ -456,16 +563,32 @@ Output JSON matching:
                 progress_callback({"iteration": iteration + 1, "status": "RUNNING_BACKTEST"})
 
             try:
-                clean_active_dict = {k: v for k, v in active_cfg_dict.items() if k in valid_keys}
+                clean_active_dict = self._prepare_clean_config(active_cfg_dict, valid_keys)
                 cfg = BacktestConfig(**clean_active_dict)
                 engine = BacktestEngine(cfg)
                 daily_records, closed_trades = engine.run()
-                p_metrics = calculate_portfolio_metrics(daily_records, cfg.initial_capital)
+                p_metrics = calculate_portfolio_metrics(
+                    daily_records,
+                    cfg.initial_capital,
+                    cfg.sharpe_frequency,
+                    cfg.max_margin_usage_pct
+                )
                 t_metrics = calculate_trade_metrics(closed_trades)
                 metrics = {**p_metrics, **t_metrics}
+                if "cagr" not in metrics:
+                    metrics["cagr"] = metrics.get("annualized_return_pct", 0.0)
+                if "win_rate" not in metrics:
+                    metrics["win_rate"] = (metrics.get("win_rate_pct", 0.0) / 100.0) if "win_rate_pct" in metrics else 0.0
             except Exception as e:
-                logger.error(f"Backtest iteration {iteration + 1} failed: {e}")
-                metrics = {"sharpe_ratio": 0.0, "total_return_pct": 0.0, "max_drawdown_pct": -100.0, "cagr": 0.0, "win_rate": 0.0}
+                logger.exception(f"Backtest iteration {iteration + 1} failed: {e}")
+                metrics = {
+                    "sharpe_ratio": 0.0,
+                    "total_return_pct": 0.0,
+                    "max_drawdown_pct": 0.0,
+                    "cagr": 0.0,
+                    "win_rate": 0.0,
+                    "error": str(e)
+                }
                 closed_trades = []
 
             # 4. Stress Test
@@ -520,7 +643,8 @@ Output JSON matching:
                 "cagr": metrics.get("cagr", 0.0),
                 "max_drawdown_pct": metrics.get("max_drawdown_pct", 0.0),
                 "win_rate": metrics.get("win_rate", 0.0),
-                "verdict": critique.verdict,
+                "verdict": critique.verdict if "error" not in metrics else "FAILED",
+                "error": metrics.get("error"),
                 "policy_synthesized": synthesis.policy_code is not None,
                 "config": active_cfg_dict,
                 "policy_code": synthesis.policy_code,
