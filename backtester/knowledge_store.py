@@ -149,7 +149,8 @@ class KnowledgeStore:
                 base_dir = seed_dir
 
         self.base_dir = os.path.abspath(base_dir)
-        target_db = db_path or os.environ.get("DB_PATH", "data/experiments.db")
+        default_db = os.path.join(repo_root, "data", "experiments.db")
+        target_db = db_path or os.environ.get("DB_PATH", default_db)
         if os.path.isdir(target_db):
             self.db_path = os.path.join(target_db, "experiments.sqlite")
         else:

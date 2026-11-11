@@ -12,7 +12,9 @@ class ExperimentStore:
     """
 
     def __init__(self, db_path: Optional[str] = None):
-        target_path = db_path or os.environ.get("DB_PATH", "data/experiments.db")
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        default_db = os.path.join(repo_root, "data", "experiments.db")
+        target_path = db_path or os.environ.get("DB_PATH", default_db)
 
         # If Docker mounted a non-existent file as a directory (e.g. /app/experiments.db)
         if os.path.isdir(target_path):

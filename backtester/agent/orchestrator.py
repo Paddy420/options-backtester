@@ -249,6 +249,8 @@ class StrategyAgentOrchestrator:
 
         if policy_code:
             active_cfg_dict["policy_code"] = policy_code
+        elif policy_code == "" or (overrides and "policy_code" in overrides and not overrides["policy_code"]):
+            active_cfg_dict.pop("policy_code", None)
         return active_cfg_dict
 
     def _call_gemini(
@@ -325,6 +327,18 @@ class StrategyAgentOrchestrator:
                     "economic_rationale": "Lower short delta provides a stronger statistical edge and reduces drawdown frequency.",
                     "suggested_changes": {"profit_target_pct": 0.50, "risk_pct": 0.015}
                 })
+        elif "analyze the completed backtest run" in lower_p or "sample loss trades:" in lower_p:
+            return json.dumps({
+                "verdict": "PROMISING",
+                "supports_hypothesis": True,
+                "failure_reason": None,
+                "strengths": ["Consistent volatility risk premium capture with controlled drawdown."],
+                "weaknesses": ["Monitor tail exposure during rapid volatility spikes."],
+                "loss_clusters_analysis": "Losses primarily observed during sharp market pullbacks.",
+                "untested_blindspots": ["High-volatility bear market stress regimes (2020/2022)"],
+                "open_questions": ["Does combining an IV regime filter or delta roll improve tail resilience?"],
+                "next_hypotheses": []
+            })
         elif "synthesize" in lower_p or "policy" in lower_p:
             return json.dumps({
                 "explanation": "Synthesized strategy parameter updates aligning with economic hypothesis.",
@@ -359,10 +373,22 @@ class StrategyAgentOrchestrator:
                 text = msg.get("content", "")
                 history_str += f"{role.upper()}: {text}\n"
 
+        # Retrieve relevant Knowledge Base context (Dead-Ends, Guardrails & Open Explorations) for current strategy
+        kb_section = ""
+        try:
+            strat_slug, _ = classify_strategy(current_config)
+            kb = self._get_kb_store()
+            kb_ctx = kb.get_relevant_context_for_sweep(strategy=strat_slug, max_detailed_files=2)
+            deep_idx = kb_ctx.get("deep_indexes_markdown", "")
+            if deep_idx and "No prior knowledge entries" not in deep_idx:
+                kb_section = f"\nPrior Research Knowledge Base ({strat_slug} & _global — Dead-Ends & Guardrails First):\n{deep_idx[:2500]}\n"
+        except Exception as kb_err:
+            logger.debug(f"Could not attach KB context to discuss_strategy: {kb_err}")
+
         prompt = f"""
 Current Strategy Configuration:
 {json.dumps(current_config, indent=2, default=str)}
-
+{kb_section}
 Recent Conversation:
 {history_str}
 
@@ -370,8 +396,8 @@ User Instruction / Question:
 {user_message}
 
 Task:
-1. Provide a sharp, quantitative answer addressing the user's trading logic.
-2. If you suggest changing or setting specific strategy parameters (e.g. target_dte, target_delta, initial_capital, risk_pct, sizing_mode, margin_mode, max_margin_usage_pct, earn_interest, custom_entry_rules, custom_exit_rules, profit_target_pct, stop_loss_pct, dte_limit, weekdays, legs), output a JSON block with tag ```json:parameters
+1. Provide a sharp, quantitative answer addressing the user's trading logic (and reference prior Knowledge Base findings/guardrails if applicable).
+2. If you suggest changing or setting specific strategy parameters (e.g. target_dte, target_delta, strike_offset, initial_capital, risk_pct, sizing_mode, margin_mode, max_margin_usage_pct, earn_interest, custom_entry_rules, custom_exit_rules, profit_target_pct, stop_loss_pct, dte_limit, weekdays, legs, roll_rules), output a JSON block with tag ```json:parameters
 {{
   "field_name": new_value
 }}
@@ -416,12 +442,21 @@ Return your response in clear markdown format.
                     seg = response_text.split(tag)[1].split("```")[0].strip()
                     parsed = json.loads(seg)
                     if isinstance(parsed, dict) and any(k in parsed for k in valid_param_keys):
-                        suggested_config = parsed
+                        # Normalize nested entry_filters / exit_rules so top-level keys are also accessible to the UI
+                        normalized = dict(parsed)
+                        for nested_key in ("entry_filters", "exit_rules"):
+                            if isinstance(normalized.get(nested_key), dict):
+                                for nk, nv in normalized[nested_key].items():
+                                    if nk in valid_param_keys and nk not in normalized:
+                                        normalized[nk] = nv
+                        suggested_config = normalized
                         break
                 except Exception:
                     pass
 
-        changed_fields = list(suggested_config.keys()) if suggested_config else []
+        changed_fields = [k for k in (suggested_config or {}).keys() if k not in ("entry_filters", "exit_rules")] or (
+            list(suggested_config.keys()) if suggested_config else []
+        )
 
         return {
             "reply": response_text,
@@ -471,8 +506,9 @@ Return your response in clear markdown format.
         prompt += (
             "\nOutput JSON matching format: "
             "{\"hypothesis_text\": \"...\", \"economic_rationale\": \"...\", "
-            "\"suggested_changes\": {...}, \"kb_hypothesis_id\": \"H001 or NEW\", "
-            "\"kb_hypothesis_title\": \"...\", \"primary_domain\": \"01_setup_and_legs\", \"secondary_domains\": []}"
+            "\"suggested_changes\": {...}, \"requires_policy_synthesis\": false, \"policy_code\": null, "
+            "\"kb_hypothesis_id\": \"H001 or NEW\", \"kb_hypothesis_title\": \"...\", "
+            "\"primary_domain\": \"01_setup_and_legs\", \"secondary_domains\": []}"
         )
 
         raw_resp = self._invoke_gemini(prompt, response_schema=HypothesisProposal)
@@ -489,11 +525,45 @@ Return your response in clear markdown format.
     def synthesize_strategy(
         self,
         hypothesis: HypothesisProposal,
-        base_config: Dict[str, Any]
+        base_config: Dict[str, Any],
+        fast_path: bool = False,
+        focus_areas: Optional[List[str]] = None,
     ) -> StrategySynthesis:
         """
         Translates a hypothesis into an executable configuration and validated policy code.
+        When `fast_path=True` (used in `run_autonomous_sweep`), skips the redundant second LLM call
+        whenever `hypothesis.suggested_changes` already defines the mutation and no custom Python
+        policy synthesis is explicitly required.
         """
+        if fast_path:
+            focus_wants_policy = any(
+                k in str(f).lower()
+                for f in (focus_areas or [])
+                for k in ("policy", "06_custom_policy", "code", "python")
+            )
+            inline_policy = getattr(hypothesis, "policy_code", None)
+            if not inline_policy and isinstance(hypothesis.suggested_changes, dict):
+                inline_policy = hypothesis.suggested_changes.get("policy_code")
+
+            needs_policy_llm = (
+                bool(getattr(hypothesis, "requires_policy_synthesis", False))
+                or (focus_wants_policy and not inline_policy)
+                or (not hypothesis.suggested_changes and not inline_policy)
+            )
+            if not needs_policy_llm:
+                validated_policy = None
+                if inline_policy and isinstance(inline_policy, str) and inline_policy.strip():
+                    is_valid, msg, _ = PreFlightValidator.validate(inline_policy)
+                    if is_valid:
+                        validated_policy = inline_policy
+                    else:
+                        logger.warning(f"Inline hypothesis policy failed pre-flight validation: {msg}. Discarding policy_code.")
+                return StrategySynthesis(
+                    explanation=hypothesis.economic_rationale or "Applied structured hypothesis parameters directly.",
+                    config_overrides=dict(hypothesis.suggested_changes or {}),
+                    policy_code=validated_policy,
+                )
+
         prompt = f"""
 Base Strategy Config:
 {json.dumps(base_config, indent=2, default=str)}
@@ -672,7 +742,8 @@ Output JSON matching:
         store: Optional[ExperimentStore] = None,
         progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
         include_baseline: bool = False,
-        focus_areas: Optional[List[str]] = None
+        focus_areas: Optional[List[str]] = None,
+        cancel_event: Optional[Any] = None,
     ) -> List[Dict[str, Any]]:
         """
         Executes a closed-loop research cycle:
@@ -682,6 +753,9 @@ Output JSON matching:
         kb_store = self._get_kb_store(exp_store)
         stress_tester = ShockStressTester()
         history_results = []
+
+        def _is_cancelled() -> bool:
+            return bool(cancel_event is not None and getattr(cancel_event, "is_set", lambda: False)())
 
         valid_keys = set(BacktestConfig.model_fields.keys())
         current_parent_id = None
@@ -714,7 +788,7 @@ Output JSON matching:
                     session_kb_hypo_by_strategy[ent_strat] = entry.get("id")
 
         # 0. Optional Baseline Benchmark Execution
-        if include_baseline:
+        if include_baseline and not _is_cancelled():
             strat_name = base_config_dict.get("strategy_name") or base_strat_label or "Ausgangs-Strategie"
             if progress_callback:
                 progress_callback({
@@ -814,6 +888,10 @@ Output JSON matching:
         )
 
         for iteration in range(max_iterations):
+            if _is_cancelled():
+                logger.info(f"Sweep session {session_id} cancelled before iteration {iteration + 1}.")
+                break
+
             step_info = {"iteration": iteration + 1, "status": "HYPOTHESIZING"}
             if progress_callback:
                 progress_callback(step_info)
@@ -828,6 +906,10 @@ Output JSON matching:
                 knowledge_context=kb_context_str,
                 session_history=history_results
             )
+            if _is_cancelled():
+                logger.info(f"Sweep session {session_id} cancelled after hypothesis generation in iteration {iteration + 1}.")
+                break
+
             hypo_id = exp_store.save_hypothesis(
                 session_id=session_id,
                 hypothesis_text=hypo.hypothesis_text,
@@ -836,10 +918,21 @@ Output JSON matching:
                 generation=iteration + 1
             )
 
-            # 2. Synthesize & Pre-Flight Check
+            # 2. Synthesize & Pre-Flight Check (fast-paths without a 2nd LLM call when structured parameters are already in hypo.suggested_changes)
             if progress_callback:
                 progress_callback({"iteration": iteration + 1, "status": "SYNTHESIZING", "hypothesis": hypo.hypothesis_text})
-            synthesis = self.synthesize_strategy(hypo, parent_config_dict)
+            try:
+                synth_sig = inspect.signature(self.synthesize_strategy)
+                if "fast_path" in synth_sig.parameters:
+                    synthesis = self.synthesize_strategy(hypo, parent_config_dict, fast_path=True, focus_areas=focus_areas)
+                else:
+                    synthesis = self.synthesize_strategy(hypo, parent_config_dict)
+            except Exception:
+                synthesis = self.synthesize_strategy(hypo, parent_config_dict)
+
+            if _is_cancelled():
+                logger.info(f"Sweep session {session_id} cancelled before backtest in iteration {iteration + 1}.")
+                break
 
             # Merge overrides cumulatively onto parent_config_dict
             active_cfg_dict = self._apply_config_overrides(
@@ -1109,8 +1202,9 @@ Output JSON matching:
                     except Exception as ins_err:
                         logger.warning(f"Could not distill insight for {strat_kb_id}: {ins_err}")
 
-        exp_store.update_session_status(session_id, "COMPLETED")
+        final_status = "CANCELLED" if _is_cancelled() else "COMPLETED"
+        exp_store.update_session_status(session_id, final_status)
         if progress_callback:
-            progress_callback({"status": "FINISHED", "total_runs": len(history_results)})
+            progress_callback({"status": "CANCELLED" if _is_cancelled() else "FINISHED", "total_runs": len(history_results)})
 
         return history_results

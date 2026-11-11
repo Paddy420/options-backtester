@@ -556,7 +556,12 @@
 		}
 	});
 
-	function applyAgentConfig(suggested: Record<string, any>, customPolicy?: string) {
+	function applyAgentConfig(rawSuggested: Record<string, any>, customPolicy?: string) {
+		const suggested: Record<string, any> = {
+			...(rawSuggested?.entry_filters && typeof rawSuggested.entry_filters === 'object' ? rawSuggested.entry_filters : {}),
+			...(rawSuggested?.exit_rules && typeof rawSuggested.exit_rules === 'object' ? rawSuggested.exit_rules : {}),
+			...(rawSuggested || {})
+		};
 		const newModified: Record<string, { oldValue: any; newValue: any }> = {};
 
 		if (suggested.start_date !== undefined) {
@@ -570,6 +575,10 @@
 		if (suggested.initial_capital !== undefined) {
 			newModified['Startkapital'] = { oldValue: initialCapital, newValue: suggested.initial_capital };
 			initialCapital = suggested.initial_capital;
+		}
+		if (suggested.slippage !== undefined) {
+			newModified['Slippage'] = { oldValue: slippage, newValue: suggested.slippage };
+			slippage = suggested.slippage;
 		}
 		if (suggested.risk_pct !== undefined) {
 			newModified['Risiko %'] = { oldValue: `${(riskPct * 100).toFixed(1)}%`, newValue: `${(suggested.risk_pct * 100).toFixed(1)}%` };
@@ -640,7 +649,12 @@
 			}
 			if (suggested.target_delta !== undefined) {
 				newModified['Target Delta'] = { oldValue: legs[0]?.target_delta, newValue: suggested.target_delta };
-				legs = legs.map((l, i) => (i === 0 ? { ...l, target_delta: suggested.target_delta } : l));
+				legs = legs.map((l, i) => (i === 0 || (l.action === 'SELL' && l.mode !== 'OFFSET') ? { ...l, target_delta: suggested.target_delta } : l));
+			}
+			if (suggested.strike_offset !== undefined && legs.length > 1) {
+				const offMag = Math.abs(Number(suggested.strike_offset));
+				newModified['Strike Offset'] = { oldValue: legs[1]?.strike_offset, newValue: suggested.strike_offset };
+				legs = legs.map((l, i) => (i > 0 && (l.mode === 'OFFSET' || l.action === 'BUY') ? { ...l, mode: 'OFFSET', strike_offset: l.option_type === 'P' ? -offMag : offMag } : l));
 			}
 		}
 
@@ -1141,6 +1155,11 @@
 
 	function stopSweep() {
 		if (sweepWs) {
+			try {
+				if (sweepWs.readyState === WebSocket.OPEN) {
+					sweepWs.send(JSON.stringify({ type: 'STOP' }));
+				}
+			} catch (_) {}
 			sweepWs.close();
 			sweepWs = null;
 		}

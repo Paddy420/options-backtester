@@ -485,5 +485,121 @@ class TestAgentOrchestrator(unittest.TestCase):
         self.assertIn("sortino_ratio", pm)
         self.assertGreater(pm["sortino_ratio"], 0.0)
 
+    def test_fast_path_skips_redundant_synthesis_llm_call(self):
+        import threading
+        index_file = os.path.join(self.temp_dir, "index_fast.csv")
+        options_dir = os.path.join(self.temp_dir, "options_fast")
+        os.makedirs(options_dir, exist_ok=True)
+
+        pl.DataFrame({
+            "quote_date": ["2023-10-02", "2023-10-03"],
+            "underlying_last": [4300.0, 4280.0]
+        }).write_csv(index_file)
+
+        pl.DataFrame([{
+            "quote_date": date(2023, 10, 2),
+            "underlying_last": 4300.0,
+            "expire_date": date(2023, 11, 3),
+            "dte": 32.0,
+            "strike": 4200.0,
+            "option_type": "P",
+            "bid": 4.0,
+            "ask": 4.2,
+            "last": 4.1,
+            "delta": -0.25,
+            "gamma": 0.01,
+            "theta": -0.05,
+            "vega": 0.10,
+            "implied_volatility": 0.20
+        }]).write_parquet(os.path.join(options_dir, "spx_eod_2023.parquet"))
+
+        base_cfg = {
+            "start_date": "2023-10-02",
+            "end_date": "2023-10-03",
+            "initial_capital": 100000.0,
+            "index_file_path": index_file,
+            "options_dir": options_dir,
+            "legs": [{"action": "SELL", "option_type": "P", "target_delta": 0.25, "target_dte": 30}],
+            "entry_filters": {"weekdays": [0]},
+            "exit_rules": {"profit_target_pct": 0.50}
+        }
+
+        llm_calls = []
+        orig_call = self.orchestrator._call_gemini
+
+        def counting_gemini(prompt, *args, **kwargs):
+            llm_calls.append(prompt)
+            return orig_call(prompt, *args, **kwargs)
+
+        self.orchestrator._call_gemini = counting_gemini
+        try:
+            s_id = self.store.create_session("Fast path LLM count test")
+            results = self.orchestrator.run_autonomous_sweep(
+                session_id=s_id,
+                goal="Optimize Sharpe ratio",
+                base_config_dict=base_cfg,
+                max_iterations=2,
+                store=self.store,
+                include_baseline=False,
+                focus_areas=["deltas", "exit_rules"]
+            )
+            self.assertEqual(len(results), 2)
+            # Only 2 LLM calls per iteration (Hypothesize + Critique = 4 calls for 2 iterations, NOT 6)
+            self.assertEqual(len(llm_calls), 4)
+        finally:
+            self.orchestrator._call_gemini = orig_call
+
+    def test_sweep_cancellation_and_policy_clearing_and_nested_chat_params(self):
+        import threading
+        # 1. Policy clearing in _apply_config_overrides
+        cfg_with_pol = {"initial_capital": 100000.0, "policy_code": "class OldPolicy:\n    pass"}
+        cleared = self.orchestrator._apply_config_overrides(cfg_with_pol, {"policy_code": None, "risk_pct": 0.02})
+        self.assertNotIn("policy_code", cleared)
+        self.assertEqual(cleared["risk_pct"], 0.02)
+
+        # 2. Nested entry_filters / exit_rules normalization in discuss_strategy
+        nested_reply = """Hier sind die angepassten Filter- und Exit-Parameter:
+```json:parameters
+{
+  "entry_filters": {
+    "custom_entry_rules": ["vix < 24"]
+  },
+  "exit_rules": {
+    "profit_target_pct": 0.65,
+    "stop_loss_pct": 1.75
+  }
+}
+```
+"""
+        orig_call = self.orchestrator._call_gemini
+        self.orchestrator._call_gemini = lambda p: nested_reply
+        try:
+            res = self.orchestrator.discuss_strategy("Passe Filter und Exit an", {"initial_capital": 100000.0})
+            self.assertEqual(res["suggested_config"]["profit_target_pct"], 0.65)
+            self.assertEqual(res["suggested_config"]["stop_loss_pct"], 1.75)
+            self.assertEqual(res["suggested_config"]["custom_entry_rules"], ["vix < 24"])
+            self.assertIn("profit_target_pct", res["changed_fields"])
+            self.assertIn("custom_entry_rules", res["changed_fields"])
+        finally:
+            self.orchestrator._call_gemini = orig_call
+
+        # 3. Sweep cancellation via cancel_event
+        cancel_ev = threading.Event()
+        cancel_ev.set()
+        s_id = self.store.create_session("Cancelled sweep test")
+        results = self.orchestrator.run_autonomous_sweep(
+            session_id=s_id,
+            goal="Should stop immediately",
+            base_config_dict={"initial_capital": 100000.0, "legs": []},
+            max_iterations=5,
+            store=self.store,
+            cancel_event=cancel_ev,
+        )
+        self.assertEqual(len(results), 0)
+        with self.store._get_connection() as conn:
+            row = conn.execute("SELECT status FROM sessions WHERE id = ?", (s_id,)).fetchone()
+            self.assertEqual(row["status"], "CANCELLED")
+
+
 if __name__ == "__main__":
     unittest.main()

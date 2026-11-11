@@ -3,6 +3,7 @@ import json
 import asyncio
 import logging
 import tempfile
+import threading
 from contextlib import asynccontextmanager
 from typing import Optional, List, Dict, Any
 import polars as pl
@@ -27,12 +28,14 @@ from server.auth import BasicAuthASGIMiddleware
 
 logger = logging.getLogger(__name__)
 
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
 # Global instances
 store = ExperimentStore()
 kb_store = KnowledgeStore(db_path=store.db_path)
 orchestrator = StrategyAgentOrchestrator(kb_store=kb_store)
 stress_tester = ShockStressTester()
-data_service = DataService(base_data_dir=os.getenv("HISTORICAL_DATA_DIR", "historical_data"))
+data_service = DataService(base_data_dir=os.getenv("HISTORICAL_DATA_DIR", os.path.join(REPO_ROOT, "historical_data")))
 
 
 @asynccontextmanager
@@ -116,11 +119,27 @@ def health():
 @app.post("/api/backtest/run")
 def run_backtest(config: BacktestConfig):
     try:
-        # Auto-heal / sync OHLC index data if missing or lacking high/low
-        has_atr = any("atr(" in r.lower() for r in (config.entry_filters.custom_entry_rules + config.exit_rules.custom_exit_rules))
+        # Resolve relative index_file_path and options_dir against REPO_ROOT if not found in CWD
         idx_path = config.index_file_path
         if not os.path.isabs(idx_path):
-            idx_path = os.path.abspath(idx_path)
+            cand_cwd = os.path.abspath(idx_path)
+            cand_repo = os.path.join(REPO_ROOT, idx_path)
+            idx_path = cand_cwd if os.path.exists(cand_cwd) else cand_repo
+
+        opt_dir = config.options_dir
+        if not os.path.isabs(opt_dir):
+            cand_cwd = os.path.abspath(opt_dir)
+            cand_repo = os.path.join(REPO_ROOT, opt_dir)
+            opt_dir = cand_cwd if os.path.exists(cand_cwd) else cand_repo
+
+        if idx_path != config.index_file_path or opt_dir != config.options_dir:
+            cfg_dict = config.model_dump()
+            cfg_dict["index_file_path"] = idx_path
+            cfg_dict["options_dir"] = opt_dir
+            config = BacktestConfig(**cfg_dict)
+
+        # Auto-heal / sync OHLC index data if missing or lacking high/low
+        has_atr = any("atr(" in r.lower() for r in (config.entry_filters.custom_entry_rules + config.exit_rules.custom_exit_rules))
 
         needs_sync = not os.path.exists(idx_path)
         if not needs_sync and has_atr:
@@ -249,6 +268,7 @@ def run_backtest(config: BacktestConfig):
 def _load_saved_strategies_file() -> Dict[str, Any]:
     paths = [
         os.path.join(os.getenv("DATA_DIR", "/app/data"), "saved_strategies.json"),
+        os.path.join(REPO_ROOT, "saved_strategies.json"),
         "saved_strategies.json"
     ]
     for p in paths:
@@ -263,6 +283,7 @@ def _load_saved_strategies_file() -> Dict[str, Any]:
 def _save_saved_strategies_file(strategies: Dict[str, Any]):
     paths = [
         os.path.join(os.getenv("DATA_DIR", "/app/data"), "saved_strategies.json"),
+        os.path.join(REPO_ROOT, "saved_strategies.json"),
         "saved_strategies.json"
     ]
     target = None
@@ -272,7 +293,7 @@ def _save_saved_strategies_file(strategies: Dict[str, Any]):
             target = p
             break
     if not target:
-        target = "saved_strategies.json"
+        target = os.path.join(REPO_ROOT, "saved_strategies.json")
     with open(target, "w", encoding="utf-8") as f:
         json.dump(strategies, f, indent=2, default=str)
 
@@ -599,6 +620,8 @@ async def websocket_chat(websocket: WebSocket):
 @app.websocket("/ws/research/sweep")
 async def websocket_sweep(websocket: WebSocket):
     await websocket.accept()
+    cancel_event = threading.Event()
+    watch_task = None
     try:
         init_data_raw = await websocket.receive_text()
         req = json.loads(init_data_raw)
@@ -614,13 +637,38 @@ async def websocket_sweep(websocket: WebSocket):
         loop = asyncio.get_event_loop()
 
         def on_progress(event):
-            # Send live progress update over websocket
-            asyncio.run_coroutine_threadsafe(
+            if cancel_event.is_set():
+                return
+            fut = asyncio.run_coroutine_threadsafe(
                 websocket.send_json({"type": "PROGRESS", "data": event}),
                 loop
             )
+            def _check_send_err(f):
+                try:
+                    f.result()
+                except Exception:
+                    cancel_event.set()
+            fut.add_done_callback(_check_send_err)
 
-        # Run sweep in executor
+        async def _watch_client_disconnect():
+            try:
+                while not cancel_event.is_set():
+                    msg_raw = await websocket.receive_text()
+                    try:
+                        msg_obj = json.loads(msg_raw)
+                        if isinstance(msg_obj, dict) and msg_obj.get("type") in ("STOP", "CANCEL"):
+                            cancel_event.set()
+                            break
+                    except Exception:
+                        pass
+            except WebSocketDisconnect:
+                cancel_event.set()
+            except Exception:
+                cancel_event.set()
+
+        watch_task = asyncio.create_task(_watch_client_disconnect())
+
+        # Run sweep in executor with cooperative cancel_event
         results = await loop.run_in_executor(
             None,
             lambda: orchestrator.run_autonomous_sweep(
@@ -631,17 +679,24 @@ async def websocket_sweep(websocket: WebSocket):
                 store=store,
                 progress_callback=on_progress,
                 include_baseline=include_baseline,
-                focus_areas=focus_areas
+                focus_areas=focus_areas,
+                cancel_event=cancel_event,
             )
         )
-        await websocket.send_json({"type": "COMPLETED", "session_id": s_id, "results": results})
+        if not cancel_event.is_set():
+            await websocket.send_json({"type": "COMPLETED", "session_id": s_id, "results": results})
     except WebSocketDisconnect:
-        pass
+        cancel_event.set()
     except Exception as e:
+        cancel_event.set()
         try:
             await websocket.send_json({"type": "ERROR", "error": str(e)})
         except Exception:
             pass
+    finally:
+        cancel_event.set()
+        if watch_task is not None and not watch_task.done():
+            watch_task.cancel()
 
 # ---------------------------------------------------------------------------
 # Static SPA Frontend Mounting (for Production Dokploy Deployment)

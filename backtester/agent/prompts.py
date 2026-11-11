@@ -55,7 +55,9 @@ Previous Performance Baseline (if any): {previous_metrics}
 
 Requirements:
 - Ground the hypothesis in economic market mechanisms (e.g. Volatility Risk Premium harvest, IV skew asymmetry, gamma risk mitigation near expiration).
-- Clearly define the rationale and the specific parameter or policy adjustments proposed in `suggested_changes`.
+- Clearly define the rationale and put the COMPLETE, directly executable parameter, filter, exit, leg, or roll adjustments in `suggested_changes` (e.g. `target_dte`, `target_delta`, `strike_offset`, `risk_pct`, `profit_target_pct`, `stop_loss_pct`, `dte_limit`, `custom_entry_rules`, `custom_exit_rules`, `roll_rules`, `legs`).
+- Prefer declarative parameters and concise `custom_entry_rules` / `custom_exit_rules` / `roll_rules` in `suggested_changes`. Set `requires_policy_synthesis: false` unless a custom Python `AdjustmentPolicy`/`SizingPolicy`/`FilterPolicy` class is strictly required for logic that cannot be expressed via configuration parameters.
+- If a previously active `policy_code` should be removed to test pure parameter/rule behavior, include `"policy_code": null` in `suggested_changes`.
 - Take the baseline strategy into account and propose targeted modifications that advance the objective.
 - If specific focus areas are requested, prioritize mutating those parameters (e.g. strike deltas, dte, profit targets, indicators/filters, sizing).
 """

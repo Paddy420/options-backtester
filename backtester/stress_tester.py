@@ -77,14 +77,19 @@ class ShockStressTester:
                     })
                     continue
 
-                metrics = calculate_portfolio_metrics(daily_records, stress_cfg.initial_capital)
+                metrics = calculate_portfolio_metrics(
+                    daily_records,
+                    stress_cfg.initial_capital,
+                    stress_cfg.sharpe_frequency,
+                    stress_cfg.max_margin_usage_pct,
+                )
                 results.append({
                     "shock_name": shock_name,
                     "start_date": str(p_start),
                     "end_date": str(p_end),
                     "max_drawdown_pct": round(metrics.get("max_drawdown_pct", 0.0), 2),
                     "return_pct": round(metrics.get("total_return_pct", 0.0), 2),
-                    "trades_count": len(closed_trades),
+                    "trades_count": len(closed_trades) + len(engine.portfolio.active_trades),
                     "status": "COMPLETED"
                 })
             except Exception as e:

@@ -5,6 +5,8 @@ class HypothesisProposal(BaseModel):
     hypothesis_text: str = Field(..., description="Concise statement of the hypothesis (e.g. 'Defend 20 delta put spreads by rolling down and out when delta touches 0.35')")
     economic_rationale: str = Field(..., description="Economic reasoning (e.g. 'Gamma acceleration increases non-linearly; rolling early reduces tail loss clusters')")
     suggested_changes: Dict[str, Any] = Field(default_factory=dict, description="Key parameters to mutate (e.g. {'target_dte': 35, 'risk_pct': 0.015})")
+    policy_code: Optional[str] = Field(None, description="Optional standalone Python policy class if custom programmatic logic is required")
+    requires_policy_synthesis: bool = Field(False, description="True ONLY if a custom Python policy class must be synthesized in a separate step")
     kb_hypothesis_id: Optional[str] = Field(None, description="Existing KB hypothesis ID (e.g. 'H001') if continuing an open exploration, or 'NEW'")
     kb_hypothesis_title: Optional[str] = Field(None, description="Short canonical title for the KB hypothesis dossier")
     primary_domain: str = Field("00_strategy_general", description="Primary domain folder (00_strategy_general to 07_multi_factor)")
