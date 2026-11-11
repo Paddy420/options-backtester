@@ -62,30 +62,52 @@ class TestAusbaustufe1(unittest.TestCase):
         # Long option: cost = price * 100 * contracts = 15 * 100 * 2 = 3000
         self.assertEqual(trade_long.get_margin_requirement("REG_T", 4010.0), 3000.0)
         
-        # 2. Test Cash-Secured Short Put
+        # 2. Test Cash-Secured Short Put (Single Naked Leg)
         leg_short_put = Leg(action="SELL", option_type="P", strike=3900.0, expire_date=date(2023, 1, 15), entry_price=10.0, contracts=1)
         trade_csp = Trade("T2", date(2023, 1, 1), [leg_short_put], underlying_last=4010.0)
         # Cash-secured: strike * 100 * contracts = 3900 * 100 * 1 = 390000
         self.assertEqual(trade_csp.get_margin_requirement("CASH_SECURED", 4010.0), 390000.0)
         
-        # 3. Test Vertical Credit Spread
+        # 3. Test Vertical Credit Spread (in both REG_T and CASH_SECURED)
         leg1 = Leg(action="SELL", option_type="P", strike=3900.0, expire_date=date(2023, 1, 15), entry_price=10.0, contracts=1)
         leg2 = Leg(action="BUY", option_type="P", strike=3880.0, expire_date=date(2023, 1, 15), entry_price=6.0, contracts=1)
         trade_spread = Trade("T3", date(2023, 1, 1), [leg1, leg2], underlying_last=4010.0)
-        # Reg-T Credit Spread Margin = strike difference * 100 * contracts = (3900 - 3880) * 100 * 1 = 2000
+        # Defined-risk spread margin = strike difference * 100 * contracts = (3900 - 3880) * 100 * 1 = 2000
         self.assertEqual(trade_spread.get_margin_requirement("REG_T", 4010.0), 2000.0)
+        self.assertEqual(trade_spread.get_margin_requirement("CASH_SECURED", 4010.0), 2000.0)
         
-        # 4. Test Reg-T Naked Short Put
-        # Put strike = 3900, Spot = 3850 (ITM). Option price = 60.
-        # Naked Short Put Margin is maximum of:
-        # A. 10% of strike = 390
-        # B. premium + 20% of spot - OTM = 60 + 0.20 * 3850 - 50 = 60 + 770 - 50 = 780
-        # C. premium + 10% of strike = 60 + 390 = 450
-        # Max of these is 780. Margined value = 780 * 100 * 1 = 78000.
-        leg_naked = Leg(action="SELL", option_type="P", strike=3900.0, expire_date=date(2023, 1, 15), entry_price=60.0, contracts=1)
-        trade_naked = Trade("T4", date(2023, 1, 1), [leg_naked], underlying_last=3850.0)
-        margin = trade_naked.get_margin_requirement("REG_T", 3850.0)
-        self.assertEqual(margin, 78000.0)
+        # 4. Test Iron Condor (4 legs)
+        leg_p_sell = Leg(action="SELL", option_type="P", strike=3900.0, expire_date=date(2023, 1, 15), entry_price=10.0, contracts=1)
+        leg_p_buy = Leg(action="BUY", option_type="P", strike=3880.0, expire_date=date(2023, 1, 15), entry_price=6.0, contracts=1)
+        leg_c_sell = Leg(action="SELL", option_type="C", strike=4100.0, expire_date=date(2023, 1, 15), entry_price=10.0, contracts=1)
+        leg_c_buy = Leg(action="BUY", option_type="C", strike=4120.0, expire_date=date(2023, 1, 15), entry_price=6.0, contracts=1)
+        trade_condor = Trade("T_IC", date(2023, 1, 1), [leg_p_sell, leg_p_buy, leg_c_sell, leg_c_buy], underlying_last=4000.0)
+        # Iron Condor margin is max(put_spread_width, call_spread_width) * 100 * contracts = max(20, 20) * 100 * 1 = 2000
+        self.assertEqual(trade_condor.get_margin_requirement("REG_T", 4000.0), 2000.0)
+        self.assertEqual(trade_condor.get_margin_requirement("CASH_SECURED", 4000.0), 2000.0)
+
+        # 5. Test Reg-T Naked Short Put (ITM vs OTM)
+        # A. Put strike = 3900, Spot = 3850 (ITM). Option price = 60.
+        # Since spot < strike, this put is ITM (OTM amount is 0).
+        # Margin is max of:
+        # 10% of strike = 390
+        # premium + 20% of spot - OTM = 60 + 0.20 * 3850 - 0 = 60 + 770 = 830
+        # premium + 10% of strike = 60 + 390 = 450
+        # Max = 830 * 100 * 1 = 83000.
+        leg_naked_itm = Leg(action="SELL", option_type="P", strike=3900.0, expire_date=date(2023, 1, 15), entry_price=60.0, contracts=1)
+        trade_naked_itm = Trade("T4", date(2023, 1, 1), [leg_naked_itm], underlying_last=3850.0)
+        self.assertEqual(trade_naked_itm.get_margin_requirement("REG_T", 3850.0), 83000.0)
+
+        # B. Put strike = 3800, Spot = 3850 (OTM by 50 points). Option price = 30.
+        # Since spot > strike, OTM amount = 3850 - 3800 = 50.
+        # Margin is max of:
+        # 10% of strike = 380
+        # premium + 20% of spot - OTM = 30 + 0.20 * 3850 - 50 = 30 + 770 - 50 = 750
+        # premium + 10% of strike = 30 + 380 = 410
+        # Max = 750 * 100 * 1 = 75000.
+        leg_naked_otm = Leg(action="SELL", option_type="P", strike=3800.0, expire_date=date(2023, 1, 15), entry_price=30.0, contracts=1)
+        trade_naked_otm = Trade("T5", date(2023, 1, 1), [leg_naked_otm], underlying_last=3850.0)
+        self.assertEqual(trade_naked_otm.get_margin_requirement("REG_T", 3850.0), 75000.0)
 
     def test_dynamic_sizing_and_margin_enforcement(self):
         # Test sizing and margin tracking on Portfolio class

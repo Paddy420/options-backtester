@@ -582,6 +582,9 @@ class BacktestEngine:
             contracts = max(1, contracts)
         elif self.config.sizing_mode == "RISK_PCT":
             is_vertical = False
+            is_condor = False
+            spread_width = 0.0
+
             if len(selected_legs_data) == 2:
                 leg0 = selected_legs_data[0]
                 leg1 = selected_legs_data[1]
@@ -589,9 +592,21 @@ class BacktestEngine:
                     leg0["cfg"].option_type == leg1["cfg"].option_type and
                     leg0["cfg"].action != leg1["cfg"].action):
                     is_vertical = True
+                    spread_width = abs(leg0["row"]["strike"] - leg1["row"]["strike"])
+            elif len(selected_legs_data) == 4:
+                # Iron Condor check: same expiration, 2 Puts (1 BUY, 1 SELL), 2 Calls (1 BUY, 1 SELL)
+                same_exp = len({l["row"]["expire_date"] for l in selected_legs_data}) == 1
+                if same_exp:
+                    puts = [l for l in selected_legs_data if l["cfg"].option_type == "P"]
+                    calls = [l for l in selected_legs_data if l["cfg"].option_type == "C"]
+                    if (len(puts) == 2 and puts[0]["cfg"].action != puts[1]["cfg"].action and
+                        len(calls) == 2 and calls[0]["cfg"].action != calls[1]["cfg"].action):
+                        is_condor = True
+                        put_w = abs(puts[0]["row"]["strike"] - puts[1]["row"]["strike"])
+                        call_w = abs(calls[0]["row"]["strike"] - calls[1]["row"]["strike"])
+                        spread_width = max(put_w, call_w)
                     
-            if is_vertical:
-                spread_width = abs(selected_legs_data[0]["row"]["strike"] - selected_legs_data[1]["row"]["strike"])
+            if is_vertical or is_condor:
                 risk_per_contract = spread_width * 100.0
             else:
                 # Estimate margin for 1 contract as the risk per contract
@@ -608,11 +623,13 @@ class BacktestEngine:
                             risk_per_contract += strike * 100.0
                         else:  # REG_T short or short call in CASH_SECURED
                             if cfg.option_type == "P":
-                                otm = max(0.0, strike - spot_price)
+                                # Put is OTM when spot_price > strike
+                                otm = max(0.0, spot_price - strike)
                                 naked = max(0.10 * strike, mid + 0.20 * spot_price - otm, mid + 0.10 * strike)
                                 risk_per_contract += naked * 100.0
                             else:  # C
-                                otm = max(0.0, spot_price - strike)
+                                # Call is OTM when spot_price < strike
+                                otm = max(0.0, strike - spot_price)
                                 naked = max(0.10 * strike, mid + 0.20 * spot_price - otm, mid + 0.10 * spot_price)
                                 risk_per_contract += naked * 100.0
                                 

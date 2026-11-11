@@ -166,50 +166,96 @@ class Trade:
         if not self.legs:
             return 0.0
 
-        if margin_mode == "CASH_SECURED":
-            margin = 0.0
-            for leg in self.legs:
-                if leg.action == "BUY":
-                    margin += leg.entry_price * 100.0 * leg.contracts
-                else:  # SELL
-                    if leg.option_type == "P":
-                        margin += leg.strike * 100.0 * leg.contracts
-                    else:  # Short Call (fallback to Reg-T naked call margin)
-                        otm = max(0.0, spot_price - leg.strike)
-                        naked = max(0.10 * leg.strike, leg.current_price + 0.20 * spot_price - otm, leg.current_price + 0.10 * spot_price)
-                        margin += naked * 100.0 * leg.contracts
-            return margin
+        def _leg_price(l: Leg) -> float:
+            p = getattr(l, "current_price", None)
+            return p if (p is not None and p > 0) else l.entry_price
 
-        # REG_T Mode
-        # 1. Check if it is a Vertical Spread: 2 legs, same expiration, same option type, same contracts, one BUY and one SELL
+        # 1. Vertical Spread: 2 legs, same expiration, same option type, same contracts, opposite actions
         if (len(self.legs) == 2 and 
             self.legs[0].expire_date == self.legs[1].expire_date and 
             self.legs[0].option_type == self.legs[1].option_type and 
             self.legs[0].contracts == self.legs[1].contracts and 
             self.legs[0].action != self.legs[1].action):
-            # Margin is the strike difference * 100 * contracts
+            # Defined-risk spread margin is strike difference * 100 * contracts (in both REG_T and CASH_SECURED)
             return abs(self.legs[0].strike - self.legs[1].strike) * 100.0 * self.legs[0].contracts
 
-        # 2. General case (naked legs / sum of individual margin requirements)
+        # 2. Iron Condor: 4 legs, same expiration, same contracts, 2 Puts (1 BUY, 1 SELL) and 2 Calls (1 BUY, 1 SELL)
+        if len(self.legs) == 4:
+            same_exp = len({leg.expire_date for leg in self.legs}) == 1
+            same_contracts = len({leg.contracts for leg in self.legs}) == 1
+            if same_exp and same_contracts:
+                puts = [l for l in self.legs if l.option_type == "P"]
+                calls = [l for l in self.legs if l.option_type == "C"]
+                if (len(puts) == 2 and puts[0].action != puts[1].action and
+                    len(calls) == 2 and calls[0].action != calls[1].action):
+                    put_width = abs(puts[0].strike - puts[1].strike)
+                    call_width = abs(calls[0].strike - calls[1].strike)
+                    # Margin is max of the two wings * 100 * contracts (valid for both REG_T and CASH_SECURED)
+                    return max(put_width, call_width) * 100.0 * self.legs[0].contracts
+
+        # 3. Short Strangle in REG_T: 2 short legs (1 Call, 1 Put), same expiration, same contracts
+        if (margin_mode == "REG_T" and len(self.legs) == 2 and
+            self.legs[0].expire_date == self.legs[1].expire_date and
+            self.legs[0].contracts == self.legs[1].contracts and
+            self.legs[0].action == "SELL" and self.legs[1].action == "SELL" and
+            {self.legs[0].option_type, self.legs[1].option_type} == {"P", "C"}):
+            put_leg = self.legs[0] if self.legs[0].option_type == "P" else self.legs[1]
+            call_leg = self.legs[1] if self.legs[0].option_type == "P" else self.legs[0]
+            
+            p_price = _leg_price(put_leg)
+            p_otm = max(0.0, spot_price - put_leg.strike)
+            p_naked = max(0.10 * put_leg.strike, p_price + 0.20 * spot_price - p_otm, p_price + 0.10 * put_leg.strike)
+            
+            c_price = _leg_price(call_leg)
+            c_otm = max(0.0, call_leg.strike - spot_price)
+            c_naked = max(0.10 * call_leg.strike, c_price + 0.20 * spot_price - c_otm, c_price + 0.10 * spot_price)
+            
+            # Greater requirement + premium of other leg
+            if p_naked >= c_naked:
+                return (p_naked + c_price) * 100.0 * put_leg.contracts
+            else:
+                return (c_naked + p_price) * 100.0 * call_leg.contracts
+
+        # 4. Mode: CASH_SECURED (for single or non-spread legs)
+        if margin_mode == "CASH_SECURED":
+            margin = 0.0
+            for leg in self.legs:
+                price = _leg_price(leg)
+                if leg.action == "BUY":
+                    margin += price * 100.0 * leg.contracts
+                else:  # SELL
+                    if leg.option_type == "P":
+                        # Cash-secured put = 100% of strike
+                        margin += leg.strike * 100.0 * leg.contracts
+                    else:  # Short Call fallback to Reg-T naked call margin
+                        otm = max(0.0, leg.strike - spot_price)
+                        naked = max(0.10 * leg.strike, price + 0.20 * spot_price - otm, price + 0.10 * spot_price)
+                        margin += naked * 100.0 * leg.contracts
+            return margin
+
+        # 5. REG_T Mode: General case (sum of individual leg requirements)
         margin = 0.0
         for leg in self.legs:
+            price = _leg_price(leg)
             if leg.action == "BUY":
-                margin += leg.entry_price * 100.0 * leg.contracts
+                margin += price * 100.0 * leg.contracts
             else:  # SELL (Short option)
                 if leg.option_type == "P":
-                    otm = max(0.0, leg.strike - spot_price)
-                    naked = max(
-                        0.10 * leg.strike,
-                        leg.current_price + 0.20 * spot_price - otm,
-                        leg.current_price + 0.10 * leg.strike
-                    )
-                    margin += naked * 100.0 * leg.contracts
-                else:  # C
+                    # Put is OTM when spot_price > strike
                     otm = max(0.0, spot_price - leg.strike)
                     naked = max(
                         0.10 * leg.strike,
-                        leg.current_price + 0.20 * spot_price - otm,
-                        leg.current_price + 0.10 * spot_price
+                        price + 0.20 * spot_price - otm,
+                        price + 0.10 * leg.strike
+                    )
+                    margin += naked * 100.0 * leg.contracts
+                else:  # C
+                    # Call is OTM when spot_price < strike
+                    otm = max(0.0, leg.strike - spot_price)
+                    naked = max(
+                        0.10 * leg.strike,
+                        price + 0.20 * spot_price - otm,
+                        price + 0.10 * spot_price
                     )
                     margin += naked * 100.0 * leg.contracts
         return margin
