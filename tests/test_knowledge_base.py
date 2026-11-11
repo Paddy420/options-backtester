@@ -94,17 +94,22 @@ def test_dead_ends_and_open_loops_first_without_contradictions(tmp_path):
     assert "## CROSS-REFERENCES" in sec_idx_md
     assert "[H001] 50% Profit Target Reduces Tail Exposure" in sec_idx_md
 
-    # Verify session-spanning update merges run IDs and preserves single file
+    # Verify session-spanning update merges run IDs, appends body observations, and merges tested_scope
     updated_h3 = kb.upsert_hypothesis(
         entry_id="H003",
         strategy="naked_put",
         title="Delta Roll Trigger at 0.35",
         primary_domain="03_exit_and_rolling",
         supporting_runs=[17, 18],
+        tested_scope="SPX 2022 Bear Market",
         open_questions=[],
+        body="## Empirical Observation (Run #17 & #18)\n- Verified resilience in 2022 bear market.",
+        append_body=True,
     )
     assert updated_h3["supporting_runs"] == [16, 17, 18]
     assert updated_h3["bucket"] == "SUPPORTED"
+    assert "SPX 2023 Bull Market; SPX 2022 Bear Market" == updated_h3["tested_scope"]
+    assert "Empirical Observation (Run #17 & #18)" in updated_h3["body"]
 
 
 def test_insight_derivation_and_refinement(tmp_path):
@@ -134,6 +139,20 @@ def test_insight_derivation_and_refinement(tmp_path):
     )
     assert ins["id"] == "I001"
     assert ins["bucket"] == "GUARDRAIL"
+
+    # Subsequent distillation without entry_id for the same (strategy, domain, derived_from) refines I001 in-place
+    ins_refined = kb.upsert_insight(
+        strategy="naked_put",
+        title="Avoid 100% Stop-Loss on 45 DTE Puts",
+        derived_from=["H002"],
+        primary_domain="03_exit_and_rolling",
+        insight_type="GUARDRAIL",
+        supporting_runs_count=5,
+        tested_scope="SPX 2020-2024",
+        boundary_conditions="Applies to unhedged 30-45 DTE short puts across all VIX regimes.",
+    )
+    assert ins_refined["id"] == "I001"
+    assert ins_refined["supporting_runs_count"] == 5
 
     # Cross-reference in related strategy (`put_credit_spread`)
     pcs_ins_idx = kb.get_domain_index_markdown("put_credit_spread", "03_exit_and_rolling", "insights")

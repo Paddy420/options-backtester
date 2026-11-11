@@ -74,5 +74,5 @@ Sample Loss Trades:
 Task:
 1. Identify the primary driver of drawdowns and underperformance (e.g. gamma spikes near expiration, unhedged downside velocity, excessive position sizing).
 2. Assess behavior during the 2018, 2020, and 2022 market shocks.
-3. Suggest 1-2 concrete, testable hypotheses for the next generation to mitigate these risks while preserving edge.
+3. Explicitly state whether the empirical metrics support or contradict the tested hypothesis (`supports_hypothesis`), document any specific root cause if it failed (`failure_reason`), list remaining untested regimes or parameter edge cases (`untested_blindspots`), and formulate concrete open research questions (`open_questions`) as well as 1-2 testable hypotheses for the next generation.
 """

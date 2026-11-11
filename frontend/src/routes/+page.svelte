@@ -3426,7 +3426,7 @@
 											DTE Exit: <strong class="text-sky-400">{effectiveBaseline.dteLimit || 21}d</strong>
 										</span>
 										<span class="rounded bg-slate-900 border border-slate-800 px-2 py-0.5 text-slate-300 font-mono">
-											Tage: {effectiveBaseline.weekdays.map(d => weekdayLabels.find(l => l.id === d)?.label).filter(Boolean).join(', ')}
+											Tage: {effectiveBaseline.weekdays.map((d: number) => weekdayLabels.find((l) => l.id === d)?.label).filter(Boolean).join(', ')}
 										</span>
 										<span class="rounded bg-slate-900 border border-slate-800 px-2 py-0.5 text-slate-300 font-mono">
 											Risiko: <strong>{((effectiveBaseline.riskPct || 0.015) * 100).toFixed(1)}%</strong>

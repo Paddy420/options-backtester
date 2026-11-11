@@ -93,6 +93,15 @@ def test_combinations_and_ratios():
     ]
     assert classify_strategy(ic)[0] == "iron_condor"
 
+    # Reverse / Debit 4-Leg structure (BUY closer to ATM, SELL further OTM) -> custom, not iron_condor
+    reverse_ic = [
+        {"action": "BUY", "option_type": "P", "target_delta": 0.25, "contracts": 1},
+        {"action": "SELL", "option_type": "P", "strike_offset": -25.0, "contracts": 1},
+        {"action": "BUY", "option_type": "C", "target_delta": 0.25, "contracts": 1},
+        {"action": "SELL", "option_type": "C", "strike_offset": 25.0, "contracts": 1},
+    ]
+    assert classify_strategy(reverse_ic)[0] == "custom"
+
 
 def test_run_level_strategy_filtering_in_leaderboard(tmp_path):
     db_file = str(tmp_path / "test_strat_leaderboard.db")

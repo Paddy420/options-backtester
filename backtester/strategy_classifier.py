@@ -176,9 +176,9 @@ def classify_strategy(config_or_legs: Union[Dict[str, Any], List[Any], Any]) -> 
         puts = [l for l in legs if str(l.get("option_type", "")).upper() == "P"]
         calls = [l for l in legs if str(l.get("option_type", "")).upper() == "C"]
         if len(puts) == 2 and len(calls) == 2:
-            p_actions = {str(l.get("action", "")).upper() for l in puts}
-            c_actions = {str(l.get("action", "")).upper() for l in calls}
-            if p_actions == {"BUY", "SELL"} and c_actions == {"BUY", "SELL"}:
+            put_spread_type = _classify_two_same_type_legs(puts[0], puts[1], "P")
+            call_spread_type = _classify_two_same_type_legs(calls[0], calls[1], "C")
+            if put_spread_type == "put_credit_spread" and call_spread_type == "call_credit_spread":
                 short_legs = [l for l in legs if str(l.get("action", "")).upper() == "SELL"]
                 short_deltas = [
                     abs(float(l["target_delta"]))

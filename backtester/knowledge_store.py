@@ -4,7 +4,7 @@ import json
 import shutil
 import sqlite3
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional, Tuple
 
 from backtester.strategy_classifier import (
@@ -308,6 +308,7 @@ class KnowledgeStore:
         open_questions: Optional[List[str]] = None,
         body: str = "",
         entry_id: Optional[str] = None,
+        append_body: bool = False,
     ) -> Dict[str, Any]:
         """
         Creates or updates a session-spanning hypothesis (`Hxxx`) in
@@ -322,7 +323,7 @@ class KnowledgeStore:
                     existing = e
                     break
 
-        now_str = datetime.utcnow().strftime("%Y-%m-%d")
+        now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         norm_domain = self._normalize_domain(primary_domain or (existing.get("primary_domain") if existing else None))
         target_strategy = (strategy or (existing.get("strategy") if existing else "_global")).strip().lower()
         self.ensure_strategy_structure(target_strategy)
@@ -338,15 +339,36 @@ class KnowledgeStore:
             merged_supp = sorted(list(set(prev_supp + new_supp)))
             merged_contra = sorted(list(set(prev_contra + new_contra)))
 
-            sec_doms = secondary_domains if secondary_domains is not None else (existing.get("secondary_domains") or [])
-            rel_strats = related_strategies if related_strategies is not None else (existing.get("related_strategies") or [])
+            prev_sec = existing.get("secondary_domains") or []
+            sec_doms = list(set(prev_sec + (secondary_domains or []))) if secondary_domains is not None else prev_sec
+            prev_rel = existing.get("related_strategies") or []
+            rel_strats = list(set(prev_rel + (related_strategies or []))) if related_strategies is not None else prev_rel
             blindspots = untested_blindspots if untested_blindspots is not None else (existing.get("untested_blindspots") or [])
             questions = open_questions if open_questions is not None else (existing.get("open_questions") or [])
             final_title = title or existing.get("title", hid)
-            final_scope = tested_scope or existing.get("tested_scope", "")
+
+            prev_scope = existing.get("tested_scope", "")
+            if tested_scope and prev_scope and append_body and tested_scope not in prev_scope:
+                final_scope = f"{prev_scope}; {tested_scope}"
+            else:
+                final_scope = tested_scope or prev_scope
+
             final_finding = key_finding or existing.get("key_finding", "")
             final_failure = failure_reason if failure_reason is not None else existing.get("failure_reason")
-            final_body = body.strip() if body.strip() else existing.get("body", "")
+
+            prev_body = (existing.get("body") or "").strip()
+            new_body = body.strip()
+            if append_body and prev_body and new_body:
+                # Strip leading H1 header from the appended chunk if existing body already has a title
+                lines_new = new_body.splitlines()
+                if lines_new and lines_new[0].startswith("# "):
+                    new_body = "\n".join(lines_new[1:]).strip()
+                if new_body and new_body not in prev_body:
+                    final_body = f"{prev_body}\n\n{new_body}"
+                else:
+                    final_body = prev_body
+            else:
+                final_body = new_body if new_body else prev_body
         else:
             hid = entry_id.upper() if (entry_id and entry_id.upper() != "NEW") else self._next_id("H")
             created_at = now_str
@@ -437,14 +459,29 @@ class KnowledgeStore:
             raise ValueError("Insights must reference at least one hypothesis ID in `derived_from` (e.g. ['H001']).")
 
         all_entries = self._scan_all_files()
+        now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        norm_domain = self._normalize_domain(primary_domain)
+        target_strategy = (strategy or "_global").strip().lower()
+        target_derived = sorted(list({str(x).upper() for x in derived_from if x}))
+
         existing = None
         if entry_id and entry_id.upper() != "NEW":
             for e in all_entries:
                 if str(e.get("id", "")).upper() == entry_id.upper():
                     existing = e
                     break
+        else:
+            # Deduplicate: if an insight already exists for the exact same strategy, domain, and derived_from set, refine it in place
+            for e in all_entries:
+                if (
+                    e.get("category") == "insights"
+                    and e.get("strategy") == target_strategy
+                    and e.get("primary_domain") == norm_domain
+                    and sorted(list({str(x).upper() for x in (e.get("derived_from") or []) if x})) == target_derived
+                ):
+                    existing = e
+                    break
 
-        now_str = datetime.utcnow().strftime("%Y-%m-%d")
         norm_domain = self._normalize_domain(primary_domain or (existing.get("primary_domain") if existing else None))
         target_strategy = (strategy or (existing.get("strategy") if existing else "_global")).strip().lower()
         self.ensure_strategy_structure(target_strategy)
