@@ -30,7 +30,7 @@ class MockLeg:
         self.current_price = 2.0
 
 class MockTrade:
-    def __init__(self, pnl=50.0, dte=20, short_delta=0.35, net_credit=2.0):
+    def __init__(self, pnl=50.0, dte=20, short_delta=0.35, net_credit=200.0):
         self.id = "T_MOCK_1"
         self.legs = [
             MockLeg("SELL", "P", 4000.0, date(2023, 11, 3), short_delta),
@@ -98,8 +98,8 @@ class TestPolicies(unittest.TestCase):
         quote_date = date(2023, 10, 13)
         chain = pl.DataFrame()
 
-        # Profit target exit: initial credit $2.00, target 50% -> pnl >= $100
-        trade_winning = MockTrade(pnl=120.0, dte=25, short_delta=0.15, net_credit=2.0)
+        # Profit target exit: initial credit $200.00 (2.00 pts * 100), target 50% -> pnl >= $100
+        trade_winning = MockTrade(pnl=120.0, dte=25, short_delta=0.15, net_credit=200.0)
         exit_policy = StandardExitPolicy(profit_target_pct=0.50, stop_loss_pct=2.00, dte_limit=2)
         actions = exit_policy.evaluate(trade_winning, quote_date, chain, {})
         self.assertEqual(len(actions), 1)
@@ -107,7 +107,7 @@ class TestPolicies(unittest.TestCase):
         self.assertIn("Profit Target", actions[0].reason)
 
         # Delta trigger roll
-        trade_threatened = MockTrade(pnl=-50.0, dte=25, short_delta=0.36, net_credit=2.0)
+        trade_threatened = MockTrade(pnl=-50.0, dte=25, short_delta=0.36, net_credit=200.0)
         delta_roll = DeltaTriggerRollPolicy(trigger_delta=0.30, target_dte=35, roll_action="RECENTER")
         actions = delta_roll.evaluate(trade_threatened, quote_date, chain, {})
         self.assertEqual(len(actions), 1)
@@ -162,6 +162,31 @@ class EvalPolicy:
         is_valid, msg, _ = PreFlightValidator.validate(bad_code_eval)
         self.assertFalse(is_valid)
         self.assertIn("Forbidden function call", msg)
+
+        # Test forbidden dunder attribute access
+        bad_code_dunder = """
+class DunderEscapePolicy:
+    def evaluate(self, trade, quote_date, chain, market_data):
+        x = ().__class__.__bases__
+        return []
+"""
+        is_valid, msg, _ = PreFlightValidator.validate(bad_code_dunder)
+        self.assertFalse(is_valid)
+        self.assertIn("Forbidden dunder attribute access", msg)
+
+    def test_standard_exit_policy_with_real_trade(self):
+        from backtester.portfolio import Leg, Trade
+        leg = Leg(action="SELL", option_type="P", strike=4000.0, expire_date=date(2023, 11, 3), entry_price=2.0, contracts=1)
+        leg.current_price = 1.0  # +$100 PnL on $200 initial credit (50% profit)
+        real_trade = Trade("T_REAL_1", date(2023, 10, 2), [leg])
+        self.assertEqual(real_trade.initial_net_premium, 200.0)
+        self.assertEqual(real_trade.get_m2m_pnl(), 100.0)
+
+        exit_policy = StandardExitPolicy(profit_target_pct=0.50, stop_loss_pct=2.00, dte_limit=2)
+        actions = exit_policy.evaluate(real_trade, date(2023, 10, 13), pl.DataFrame(), {})
+        self.assertEqual(len(actions), 1)
+        self.assertIsInstance(actions[0], CloseTradeAction)
+        self.assertIn("Profit Target (50%)", actions[0].reason)
 
     def test_preflight_validator_runtime_crash_caught(self):
         # Runtime division by zero

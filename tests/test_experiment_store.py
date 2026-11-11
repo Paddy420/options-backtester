@@ -236,5 +236,11 @@ class TestExperimentStoreAndStress(unittest.TestCase):
         self.assertEqual(best_runs[0]["hypothesis_id"], h_lab2)
         self.assertEqual(best_runs[0]["sharpe_ratio"], 2.2)
 
+        # Re-initializing ExperimentStore on the same DB must preserve the single best run per session
+        reopened_store = ExperimentStore(self.db_path)
+        best_after_reopen = reopened_store.get_top_hypotheses(source="lab", best_only=True, limit=50)
+        self.assertEqual(len(best_after_reopen), 1)
+        self.assertEqual(best_after_reopen[0]["hypothesis_id"], h_lab2)
+
 if __name__ == "__main__":
     unittest.main()

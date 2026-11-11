@@ -294,5 +294,104 @@ class TestAgentOrchestrator(unittest.TestCase):
             self.assertNotEqual(r["max_drawdown_pct"], -100.0)
             self.assertIsNone(r.get("error"))
 
+    def test_cumulative_evolution_across_sweep_iterations(self):
+        index_file = os.path.join(self.temp_dir, "index_history_cum.csv")
+        options_dir = os.path.join(self.temp_dir, "options_parquet_cum")
+        os.makedirs(options_dir, exist_ok=True)
+
+        pl.DataFrame({
+            "quote_date": ["2023-10-02", "2023-10-03"],
+            "underlying_last": [4300.0, 4280.0]
+        }).write_csv(index_file)
+
+        pl.DataFrame([{
+            "quote_date": date(2023, 10, 2),
+            "underlying_last": 4300.0,
+            "expire_date": date(2023, 11, 3),
+            "dte": 32.0,
+            "strike": 4200.0,
+            "option_type": "P",
+            "bid": 4.0,
+            "ask": 4.2,
+            "last": 4.1,
+            "delta": -0.25,
+            "gamma": 0.01,
+            "theta": -0.05,
+            "vega": 0.10,
+            "implied_volatility": 0.20
+        }]).write_parquet(os.path.join(options_dir, "spx_eod_2023.parquet"))
+
+        base_cfg = {
+            "start_date": "2023-10-02",
+            "end_date": "2023-10-03",
+            "initial_capital": 100000.0,
+            "index_file_path": index_file,
+            "options_dir": options_dir,
+            "legs": [{"action": "SELL", "option_type": "P", "target_delta": 0.25, "target_dte": 30}],
+            "entry_filters": {"weekdays": [0]},
+            "exit_rules": {"profit_target_pct": 0.50}
+        }
+
+        # Iteration 1 mutates target_dte -> 45; Iteration 2 mutates profit_target_pct -> 0.65
+        syntheses = [
+            StrategySynthesis(explanation="Set DTE to 45", config_overrides={"target_dte": 45}),
+            StrategySynthesis(explanation="Set Profit Target to 65%", config_overrides={"profit_target_pct": 0.65}),
+        ]
+        call_idx = {"i": 0}
+        orig_synth = self.orchestrator.synthesize_strategy
+
+        def mock_synth(hypo, cfg):
+            idx = call_idx["i"]
+            call_idx["i"] += 1
+            return syntheses[min(idx, len(syntheses) - 1)]
+
+        self.orchestrator.synthesize_strategy = mock_synth
+        try:
+            s_id = self.store.create_session("Test cumulative evolution")
+            results = self.orchestrator.run_autonomous_sweep(
+                session_id=s_id,
+                goal="Test cumulative evolution",
+                base_config_dict=base_cfg,
+                max_iterations=2,
+                store=self.store,
+                include_baseline=False
+            )
+            self.assertEqual(len(results), 2)
+            # Iteration 1 should have target_dte == 45
+            self.assertEqual(results[0]["config"]["legs"][0]["target_dte"], 45)
+            # Iteration 2 should retain target_dte == 45 from Iteration 1 AND apply profit_target_pct == 0.65
+            self.assertEqual(results[1]["config"]["legs"][0]["target_dte"], 45)
+            self.assertEqual(results[1]["config"]["exit_rules"]["profit_target_pct"], 0.65)
+        finally:
+            self.orchestrator.synthesize_strategy = orig_synth
+
+    def test_discuss_strategy_roll_rules_and_json_parsing(self):
+        # Verify _parse_json_object handles surrounding prose
+        prose_wrapped = 'Here is my analysis:\n```json\n{"hypothesis_text": "Test", "economic_rationale": "VRP", "suggested_changes": {"risk_pct": 0.02}}\n```\nLet me know!'
+        parsed = self.orchestrator._parse_json_object(prose_wrapped)
+        self.assertEqual(parsed["hypothesis_text"], "Test")
+        self.assertEqual(parsed["suggested_changes"]["risk_pct"], 0.02)
+
+        # Verify discuss_strategy extracts roll_rules and min_entry_premium
+        mock_reply = """Ich empfehle eine Roll-Regel bei 21 DTE:
+```json:parameters
+{
+  "min_entry_premium": 1.25,
+  "roll_rules": [
+    {"trigger_event": "DTE", "trigger_value": 21, "roll_action": "ROLL_OUT", "target_dte": 45}
+  ]
+}
+```
+"""
+        orig_call = self.orchestrator._call_gemini
+        self.orchestrator._call_gemini = lambda p: mock_reply
+        try:
+            res = self.orchestrator.discuss_strategy("Füge eine Roll-Regel hinzu", {"initial_capital": 100000.0})
+            self.assertIsNotNone(res["suggested_config"])
+            self.assertIn("roll_rules", res["changed_fields"])
+            self.assertIn("min_entry_premium", res["changed_fields"])
+        finally:
+            self.orchestrator._call_gemini = orig_call
+
 if __name__ == "__main__":
     unittest.main()

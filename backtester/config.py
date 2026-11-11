@@ -1,8 +1,10 @@
 from datetime import date
 from typing import List, Literal, Optional, Dict, Any
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, ConfigDict, model_validator
 
 class LegConfig(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
     action: Literal["BUY", "SELL"]
     option_type: Literal["C", "P"]
     target_delta: Optional[float] = Field(None, description="Target delta (absolute value between 0.0 and 1.0)")
@@ -18,11 +20,9 @@ class LegConfig(BaseModel):
             raise ValueError("Cannot specify both target_delta and strike_offset.")
         return self
 
-    class Config:
-        frozen = True
-        extra = "ignore"
-
 class EntryFilters(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
     weekdays: List[int] = Field(default_factory=list, description="Days of the week to allow trade entry (0=Monday, 6=Sunday)")
     min_underlying_price: Optional[float] = Field(None, ge=0.0, description="Minimum price of underlying index to enter trades")
     sma_period: int = Field(50, ge=1, description="Simple Moving Average period for the price trend")
@@ -33,21 +33,17 @@ class EntryFilters(BaseModel):
     custom_filters: Optional[Dict[str, Any]] = Field(None, description="Optional custom signal parameters")
     min_entry_premium: Optional[float] = Field(None, description="Minimum net premium points required to enter a trade (positive for credit, negative for debit)")
 
-    class Config:
-        frozen = True
-        extra = "ignore"
-
 class ExitRules(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
     profit_target_pct: Optional[float] = Field(0.50, description="Take profit target as a fraction of initial net premium (e.g., 0.50 = 50% profit)")
     stop_loss_pct: Optional[float] = Field(2.00, description="Stop loss limit as a multiple of initial net premium (e.g., 2.00 = 200% loss)")
     dte_limit: Optional[int] = Field(2, ge=0, description="Exit when minimum DTE of active legs drops to or below this value")
     custom_exit_rules: List[str] = Field(default_factory=list, description="Custom text-based rules for exit (e.g. close < ema(21))")
 
-    class Config:
-        frozen = True
-        extra = "ignore"
-
 class RollRule(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     trigger_event: Literal["DTE", "PROFIT", "LOSS", "UNDERLYING_TOUCH", "DELTA", "CUSTOM"]
     trigger_value: Optional[float] = Field(None, description="Numeric threshold value for trigger (e.g. 21.0 for DTE, 0.5 for PROFIT, 0.35 for DELTA)")
     trigger_rule: Optional[str] = Field(None, description="Custom expression string for CUSTOM trigger event")
@@ -73,10 +69,9 @@ class RollRule(BaseModel):
             raise ValueError(f"trigger_value must be specified for trigger_event '{self.trigger_event}'.")
         return self
 
-    class Config:
-        frozen = True
-
 class BacktestConfig(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
     symbol: str = Field("SPX", description="Ticker symbol of the underlying asset (e.g. SPX, QQQ)")
     start_date: date
     end_date: date
@@ -103,7 +98,3 @@ class BacktestConfig(BaseModel):
             if self.legs[0].strike_offset is not None:
                 raise ValueError("The first option leg cannot have a strike_offset. It must be defined by target_delta.")
         return self
-
-    class Config:
-        frozen = True
-        extra = "ignore"

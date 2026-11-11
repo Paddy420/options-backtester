@@ -1,5 +1,7 @@
 import os
+import re
 import json
+import inspect
 import logging
 import copy
 from typing import Optional, List, Dict, Any, Callable, Tuple
@@ -34,15 +36,17 @@ class StrategyAgentOrchestrator:
             self.api_key = api_key
         else:
             self.api_key = os.environ.get("GEMINI_API_KEY")
-        self.model = model
+        self.model = os.environ.get("GEMINI_MODEL", model)
         self.client = None
         self.kb_store = kb_store
+        self.last_api_error: Optional[str] = None
 
         if self.api_key:
             try:
                 from google import genai
                 self.client = genai.Client(api_key=self.api_key)
             except Exception as e:
+                self.last_api_error = str(e)
                 logger.warning(f"Could not initialize Google GenAI Client: {e}")
 
     def _get_kb_store(self, exp_store: Optional[ExperimentStore] = None) -> KnowledgeStore:
@@ -126,24 +130,149 @@ class StrategyAgentOrchestrator:
     def is_live(self) -> bool:
         return self.client is not None
 
-    def _call_gemini(self, prompt: str, system_instruction: str = SYSTEM_ORCHESTRATOR_PROMPT) -> str:
+    @staticmethod
+    def _parse_json_object(raw_text: str) -> Dict[str, Any]:
+        """
+        Robustly parses a JSON dictionary from LLM output even if wrapped in markdown fences or prose.
+        """
+        text = (raw_text or "").strip()
+        if not text:
+            raise ValueError("Empty response text")
+
+        # 1. Try fenced ```json ... ``` block first
+        for tag in ("```json:parameters", "```json", "```"):
+            if tag in text:
+                candidate = text.split(tag, 1)[1].split("```", 1)[0].strip()
+                try:
+                    parsed = json.loads(candidate)
+                    if isinstance(parsed, dict):
+                        return parsed
+                except Exception:
+                    pass
+
+        # 2. Try direct json.loads
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+
+        # 3. Extract outermost { ... } object
+        start_idx = text.find("{")
+        end_idx = text.rfind("}")
+        if start_idx != -1 and end_idx != -1 and end_idx > start_idx:
+            parsed = json.loads(text[start_idx : end_idx + 1])
+            if isinstance(parsed, dict):
+                return parsed
+
+        raise ValueError("Could not extract valid JSON object from response")
+
+    @staticmethod
+    def _apply_config_overrides(
+        base_cfg_dict: Dict[str, Any],
+        overrides: Optional[Dict[str, Any]],
+        policy_code: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Merges flat or nested strategy overrides cleanly into a copy of `base_cfg_dict`.
+        """
+        active_cfg_dict = copy.deepcopy(base_cfg_dict)
+        for k, v in (overrides or {}).items():
+            if k == "entry_filters" and isinstance(v, dict):
+                merged_ef = dict(active_cfg_dict.get("entry_filters", {}))
+                merged_ef.update(v)
+                active_cfg_dict["entry_filters"] = merged_ef
+            elif k == "exit_rules" and isinstance(v, dict):
+                merged_er = dict(active_cfg_dict.get("exit_rules", {}))
+                merged_er.update(v)
+                active_cfg_dict["exit_rules"] = merged_er
+            elif k in ("profit_target_pct", "stop_loss_pct", "dte_limit", "custom_exit_rules"):
+                merged_er = dict(active_cfg_dict.get("exit_rules", {}))
+                merged_er[k] = v
+                active_cfg_dict["exit_rules"] = merged_er
+            elif k in (
+                "weekdays",
+                "custom_entry_rules",
+                "min_entry_premium",
+                "min_underlying_price",
+                "sma_period",
+                "atr_period",
+                "distance_to_sma_atr_min",
+                "distance_to_sma_atr_max",
+            ):
+                merged_ef = dict(active_cfg_dict.get("entry_filters", {}))
+                merged_ef[k] = v
+                active_cfg_dict["entry_filters"] = merged_ef
+            elif k == "legs" and isinstance(v, list):
+                active_cfg_dict["legs"] = copy.deepcopy(v)
+            elif k == "roll_rules" and isinstance(v, list):
+                active_cfg_dict["roll_rules"] = copy.deepcopy(v)
+            elif k in ("target_delta", "target_dte", "strike_offset") and "legs" in active_cfg_dict:
+                new_legs = copy.deepcopy(active_cfg_dict["legs"])
+                if new_legs and len(new_legs) > 0:
+                    if k == "target_delta":
+                        new_legs[0]["target_delta"] = float(v)
+                        new_legs[0]["strike_offset"] = None
+                    elif k == "target_dte":
+                        for leg in new_legs:
+                            leg["target_dte"] = int(v)
+                    elif k == "strike_offset" and len(new_legs) > 1:
+                        new_legs[1]["strike_offset"] = float(v)
+                        new_legs[1]["target_delta"] = None
+                active_cfg_dict["legs"] = new_legs
+            else:
+                active_cfg_dict[k] = v
+
+        if policy_code:
+            active_cfg_dict["policy_code"] = policy_code
+        return active_cfg_dict
+
+    def _call_gemini(
+        self,
+        prompt: str,
+        system_instruction: str = SYSTEM_ORCHESTRATOR_PROMPT,
+        response_schema: Any = None,
+    ) -> str:
         """Invokes Gemini model or returns fallback if API key is not configured."""
         if not self.is_live():
             return self._offline_fallback_response(prompt)
 
         try:
+            gen_config: Dict[str, Any] = {
+                "system_instruction": system_instruction,
+                "temperature": 0.4,
+            }
+            if response_schema is not None:
+                gen_config["response_mime_type"] = "application/json"
+                gen_config["response_schema"] = response_schema
+
             response = self.client.models.generate_content(
                 model=self.model,
                 contents=prompt,
-                config={
-                    "system_instruction": system_instruction,
-                    "temperature": 0.4
-                }
+                config=gen_config,
             )
+            self.last_api_error = None
             return response.text or ""
         except Exception as e:
+            self.last_api_error = str(e)
             logger.error(f"Gemini API invocation failed: {e}")
             return self._offline_fallback_response(prompt)
+
+    def _invoke_gemini(self, prompt: str, response_schema: Any = None) -> str:
+        """
+        Calls `self._call_gemini`, passing `response_schema` when supported while remaining
+        backward-compatible with 1-arg test mocks (`orchestrator._call_gemini = lambda p: ...`).
+        """
+        try:
+            sig = inspect.signature(self._call_gemini)
+            if len(sig.parameters) >= 3 or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                return self._call_gemini(prompt, response_schema=response_schema)
+        except Exception:
+            pass
+        return self._call_gemini(prompt)
 
     def _offline_fallback_response(self, prompt: str) -> str:
         """Deterministic offline mock when GEMINI_API_KEY is not set."""
@@ -246,19 +375,24 @@ Return your response in clear markdown format.
                     logger.warning(f"Extracted policy code failed pre-flight: {msg}")
 
         # Extract structured parameter updates if present
+        valid_param_keys = {
+            "target_dte", "target_delta", "strike_offset", "initial_capital", "risk_pct",
+            "profit_target_pct", "stop_loss_pct", "dte_limit", "weekdays",
+            "legs", "roll_rules", "entry_filters", "exit_rules",
+            "sizing_mode", "margin_mode", "max_margin_usage_pct",
+            "earn_interest", "custom_entry_rules", "custom_exit_rules",
+            "min_entry_premium", "min_underlying_price", "sma_period", "atr_period",
+            "distance_to_sma_atr_min", "distance_to_sma_atr_max",
+            "start_date", "end_date", "slippage", "sharpe_frequency",
+            "close_open_trades_on_end", "symbol", "policy_code",
+        }
         suggested_config = None
         for tag in ["```json:parameters", "```json"]:
             if tag in response_text:
                 try:
                     seg = response_text.split(tag)[1].split("```")[0].strip()
                     parsed = json.loads(seg)
-                    if isinstance(parsed, dict) and any(k in parsed for k in [
-                        "target_dte", "target_delta", "initial_capital", "risk_pct", 
-                        "profit_target_pct", "stop_loss_pct", "dte_limit", "weekdays", 
-                        "legs", "sizing_mode", "margin_mode", "max_margin_usage_pct",
-                        "earn_interest", "custom_entry_rules", "custom_exit_rules",
-                        "start_date", "end_date", "slippage"
-                    ]):
+                    if isinstance(parsed, dict) and any(k in parsed for k in valid_param_keys):
                         suggested_config = parsed
                         break
                 except Exception:
@@ -318,11 +452,9 @@ Return your response in clear markdown format.
             "\"kb_hypothesis_title\": \"...\", \"primary_domain\": \"01_setup_and_legs\", \"secondary_domains\": []}"
         )
 
-        raw_resp = self._call_gemini(prompt)
+        raw_resp = self._invoke_gemini(prompt, response_schema=HypothesisProposal)
         try:
-            # Strip any markdown formatting
-            clean_json = raw_resp.replace("```json", "").replace("```", "").strip()
-            data = json.loads(clean_json)
+            data = self._parse_json_object(raw_resp)
             return HypothesisProposal(**data)
         except Exception:
             return HypothesisProposal(
@@ -357,10 +489,9 @@ Produce a StrategySynthesis with:
 Output JSON matching:
 {{"explanation": "...", "config_overrides": {{...}}, "policy_code": "..."}}
 """
-        raw_resp = self._call_gemini(prompt)
+        raw_resp = self._invoke_gemini(prompt, response_schema=StrategySynthesis)
         try:
-            clean_json = raw_resp.replace("```json", "").replace("```", "").strip()
-            data = json.loads(clean_json)
+            data = self._parse_json_object(raw_resp)
             synthesis = StrategySynthesis(**data)
 
             # Validate synthesized policy code if present
@@ -411,10 +542,9 @@ Output JSON matching:
             "\"open_questions\": [...], \"next_hypotheses\": [...]}"
         )
 
-        raw_resp = self._call_gemini(prompt)
+        raw_resp = self._invoke_gemini(prompt, response_schema=StrategyCritique)
         try:
-            clean_json = raw_resp.replace("```json", "").replace("```", "").strip()
-            data = json.loads(clean_json)
+            data = self._parse_json_object(raw_resp)
             return StrategyCritique(**data)
         except Exception:
             sharpe = metrics.get("sharpe_ratio", 0.0)
@@ -640,17 +770,24 @@ Output JSON matching:
                     "max_drawdown_pct": baseline_metrics.get("max_drawdown_pct", 0.0)
                 })
 
+        parent_config_dict = copy.deepcopy(base_config_dict)
+        parent_sharpe = (
+            baseline_metrics.get("sharpe_ratio", -999.0)
+            if (baseline_metrics and "error" not in baseline_metrics)
+            else -999.0
+        )
+
         for iteration in range(max_iterations):
             step_info = {"iteration": iteration + 1, "status": "HYPOTHESIZING"}
             if progress_callback:
                 progress_callback(step_info)
 
-            # 1. Hypothesize (with Knowledge Base context & full session run history)
+            # 1. Hypothesize (building cumulatively on parent_config_dict, KB context, & full session history)
             hypo = self.generate_hypothesis(
                 goal=goal,
                 parent_hypothesis={"text": last_hypothesis.hypothesis_text} if last_hypothesis else None,
                 previous_metrics=last_metrics,
-                base_config=base_config_dict,
+                base_config=parent_config_dict,
                 focus_areas=focus_areas,
                 knowledge_context=kb_context_str,
                 session_history=history_results
@@ -666,43 +803,14 @@ Output JSON matching:
             # 2. Synthesize & Pre-Flight Check
             if progress_callback:
                 progress_callback({"iteration": iteration + 1, "status": "SYNTHESIZING", "hypothesis": hypo.hypothesis_text})
-            synthesis = self.synthesize_strategy(hypo, base_config_dict)
+            synthesis = self.synthesize_strategy(hypo, parent_config_dict)
 
-            # Merge overrides into config cleanly
-            active_cfg_dict = copy.deepcopy(base_config_dict)
-            for k, v in synthesis.config_overrides.items():
-                if k == "entry_filters" and isinstance(v, dict):
-                    merged_ef = dict(active_cfg_dict.get("entry_filters", {}))
-                    merged_ef.update(v)
-                    active_cfg_dict["entry_filters"] = merged_ef
-                elif k == "exit_rules" and isinstance(v, dict):
-                    merged_er = dict(active_cfg_dict.get("exit_rules", {}))
-                    merged_er.update(v)
-                    active_cfg_dict["exit_rules"] = merged_er
-                elif k in ("profit_target_pct", "stop_loss_pct", "dte_limit", "custom_exit_rules"):
-                    merged_er = dict(active_cfg_dict.get("exit_rules", {}))
-                    merged_er[k] = v
-                    active_cfg_dict["exit_rules"] = merged_er
-                elif k in ("weekdays", "custom_entry_rules"):
-                    merged_ef = dict(active_cfg_dict.get("entry_filters", {}))
-                    merged_ef[k] = v
-                    active_cfg_dict["entry_filters"] = merged_ef
-                elif k == "legs" and isinstance(v, list):
-                    active_cfg_dict["legs"] = v
-                elif k in ("target_delta", "target_dte") and "legs" in active_cfg_dict:
-                    new_legs = copy.deepcopy(active_cfg_dict["legs"])
-                    if new_legs and len(new_legs) > 0:
-                        if k == "target_delta":
-                            new_legs[0]["target_delta"] = float(v)
-                            new_legs[0]["strike_offset"] = None
-                        elif k == "target_dte":
-                            for leg in new_legs:
-                                leg["target_dte"] = int(v)
-                    active_cfg_dict["legs"] = new_legs
-                else:
-                    active_cfg_dict[k] = v
-            if synthesis.policy_code:
-                active_cfg_dict["policy_code"] = synthesis.policy_code
+            # Merge overrides cumulatively onto parent_config_dict
+            active_cfg_dict = self._apply_config_overrides(
+                parent_config_dict,
+                synthesis.config_overrides,
+                synthesis.policy_code,
+            )
 
             # Run-level strategy classification (detects mid-sweep leg mutations!)
             run_strat_slug, run_strat_label = classify_strategy(active_cfg_dict)
@@ -903,10 +1011,18 @@ Output JSON matching:
             }
             history_results.append(result_summary)
 
-            # Update loop pointers
-            current_parent_id = hypo_id
-            last_metrics = metrics
-            last_hypothesis = hypo
+            # Update loop pointers cumulatively if this run succeeded and did not degrade parent Sharpe
+            run_sharpe = metrics.get("sharpe_ratio", 0.0)
+            if "error" not in metrics and (run_sharpe >= parent_sharpe or verdict_str == "PROMISING"):
+                parent_config_dict = copy.deepcopy(active_cfg_dict)
+                parent_sharpe = max(parent_sharpe, run_sharpe)
+                current_parent_id = hypo_id
+                last_metrics = metrics
+                last_hypothesis = hypo
+            elif current_parent_id is None:
+                current_parent_id = hypo_id
+                last_metrics = metrics
+                last_hypothesis = hypo
 
         # Automatically identify and mark the best run of this research session
         if history_results and exp_store:

@@ -95,6 +95,11 @@ class PreFlightValidator:
                 if isinstance(node.func, ast.Name) and node.func.id in FORBIDDEN_CALL_NAMES:
                     raise PreFlightValidationError(f"Forbidden function call: '{node.func.id}()'")
 
+            # Check dunder attribute traversal (prevent sandbox escape via __class__, __subclasses__, etc.)
+            if isinstance(node, ast.Attribute):
+                if node.attr.startswith("__") and node.attr.endswith("__"):
+                    raise PreFlightValidationError(f"Forbidden dunder attribute access: '{node.attr}'")
+
     @classmethod
     def compile_policy(cls, code: str) -> Any:
         """Compiles code in a restricted namespace and returns the instantiated policy."""
@@ -187,7 +192,7 @@ class PreFlightValidator:
                     MockLeg("SELL", "P", 4000.0, date(2023, 11, 3), -0.28),
                     MockLeg("BUY", "P", 3950.0, date(2023, 11, 3), -0.12),
                 ]
-                self.initial_net_premium = 2.0
+                self.initial_net_premium = 200.0
                 self.underlying_last = 4100.0
 
             def get_m2m_pnl(self):

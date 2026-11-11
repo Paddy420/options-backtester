@@ -3,7 +3,9 @@ import json
 import asyncio
 import logging
 import tempfile
+from contextlib import asynccontextmanager
 from typing import Optional, List, Dict, Any
+import polars as pl
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, BackgroundTasks, UploadFile, File, Form, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -23,10 +25,40 @@ from backtester.data_service import DataService
 from server.auth import BasicAuthASGIMiddleware
 
 
+logger = logging.getLogger(__name__)
+
+# Global instances
+store = ExperimentStore()
+kb_store = KnowledgeStore(db_path=store.db_path)
+orchestrator = StrategyAgentOrchestrator(kb_store=kb_store)
+stress_tester = ShockStressTester()
+data_service = DataService(base_data_dir=os.getenv("HISTORICAL_DATA_DIR", "historical_data"))
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    try:
+        spx_path = os.path.join(data_service.base_data_dir, "SPX", "spx_index_history.parquet")
+        needs_sync = False
+        if not os.path.exists(spx_path):
+            needs_sync = True
+        else:
+            schema = pl.scan_parquet(spx_path).collect_schema()
+            if "high" not in schema or "low" not in schema:
+                needs_sync = True
+        if needs_sync:
+            logger.info("Startup: SPX index history missing or lacks OHLC. Downloading from Yahoo Finance...")
+            data_service.download_index_from_yahoo("SPX", start_date="2010-01-01")
+    except Exception as e:
+        logger.warning(f"Startup index sync check failed: {e}")
+    yield
+
+
 app = FastAPI(
     title="Agentic Options Backtester API",
     version="1.0.0",
-    description="Deterministic options engine, cognitive agent layer, and WebSocket streaming server."
+    description="Deterministic options engine, cognitive agent layer, and WebSocket streaming server.",
+    lifespan=lifespan,
 )
 
 app.add_middleware(BasicAuthASGIMiddleware)
@@ -37,15 +69,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-logger = logging.getLogger(__name__)
-
-# Global instances
-store = ExperimentStore()
-kb_store = KnowledgeStore(db_path=store.db_path)
-orchestrator = StrategyAgentOrchestrator(kb_store=kb_store)
-stress_tester = ShockStressTester()
-data_service = DataService(base_data_dir=os.getenv("HISTORICAL_DATA_DIR", "historical_data"))
 
 # ---------------------------------------------------------------------------
 # Request / Response Schemas
@@ -81,29 +104,13 @@ class ExtractIndexRequest(BaseModel):
 # REST Endpoints
 # ---------------------------------------------------------------------------
 
-@app.on_event("startup")
-def startup_event():
-    try:
-        spx_path = os.path.join(data_service.base_data_dir, "SPX", "spx_index_history.parquet")
-        needs_sync = False
-        if not os.path.exists(spx_path):
-            needs_sync = True
-        else:
-            schema = pl.scan_parquet(spx_path).collect_schema()
-            if "high" not in schema or "low" not in schema:
-                needs_sync = True
-        if needs_sync:
-            logger.info("Startup: SPX index history missing or lacks OHLC. Downloading from Yahoo Finance...")
-            data_service.download_index_from_yahoo("SPX", start_date="2010-01-01")
-    except Exception as e:
-        logger.warning(f"Startup index sync check failed: {e}")
-
 @app.get("/api/health")
 def health():
     return {
         "status": "healthy",
         "agent_live": orchestrator.is_live(),
-        "model": orchestrator.model
+        "model": orchestrator.model,
+        "agent_last_error": getattr(orchestrator, "last_api_error", None),
     }
 
 @app.post("/api/backtest/run")

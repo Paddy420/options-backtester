@@ -31,6 +31,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Copy backtester engine, data scripts, and server code
 COPY backtester/ ./backtester/
 COPY server/ ./server/
+COPY knowledge_base/ ./knowledge_base/
 COPY saved_strategies.json ./
 COPY pull_thetadata.py fill_missing_data.py process_optionsdx.py ./
 COPY scripts/ ./scripts/

@@ -150,6 +150,7 @@ class KnowledgeStore:
 
         self.base_dir = os.path.abspath(base_dir)
         self.db_path = db_path or os.environ.get("DB_PATH", "experiments.db")
+        self._entries_cache: Optional[List[Dict[str, Any]]] = None
 
         # Seed persistent volume from repo seed_dir only when using default production directory
         if is_default_dir and self.base_dir != os.path.abspath(seed_dir) and os.path.exists(seed_dir):
@@ -239,11 +240,14 @@ class KnowledgeStore:
                 max_num = max(max_num, int(m.group(1)))
         return f"{prefix.upper()}{max_num + 1:03d}"
 
-    def _scan_all_files(self) -> List[Dict[str, Any]]:
+    def _scan_all_files(self, use_cache: bool = True) -> List[Dict[str, Any]]:
         """
         Scans all `.md` files (excluding `_index.md`, `index.md`, `README.md`) across `base_dir`
         and parses their YAML frontmatter + body.
         """
+        if use_cache and self._entries_cache is not None:
+            return [dict(e) for e in self._entries_cache]
+
         entries: List[Dict[str, Any]] = []
         if not os.path.exists(self.base_dir):
             return entries
@@ -290,6 +294,7 @@ class KnowledgeStore:
                     "file_path": rel_path,
                     "abs_path": full_path,
                 })
+        self._entries_cache = [dict(e) for e in entries]
         return entries
 
     def upsert_hypothesis(
@@ -315,7 +320,8 @@ class KnowledgeStore:
         `<strategy>/<primary_domain>/hypotheses/Hxxx_<slug>.md`.
         Automatically merges run IDs if updating an existing hypothesis and rebuilds all indexes.
         """
-        all_entries = self._scan_all_files()
+        self._entries_cache = None
+        all_entries = self._scan_all_files(use_cache=False)
         existing = None
         if entry_id and entry_id.upper() != "NEW":
             for e in all_entries:
@@ -458,7 +464,8 @@ class KnowledgeStore:
         if not derived_from:
             raise ValueError("Insights must reference at least one hypothesis ID in `derived_from` (e.g. ['H001']).")
 
-        all_entries = self._scan_all_files()
+        self._entries_cache = None
+        all_entries = self._scan_all_files(use_cache=False)
         now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         norm_domain = self._normalize_domain(primary_domain)
         target_strategy = (strategy or "_global").strip().lower()
@@ -572,7 +579,8 @@ class KnowledgeStore:
         4. Top-level `knowledge_base/README.md`
         5. SQLite `knowledge_entries` index table
         """
-        all_entries = self._scan_all_files()
+        self._entries_cache = None
+        all_entries = self._scan_all_files(use_cache=False)
 
         # Discover all strategy directories
         strategies = set()
@@ -988,12 +996,13 @@ class KnowledgeStore:
         """
         domains = self.map_focus_areas_to_domains(focus_areas)
         index_snippets: List[str] = []
+        all_entries = self._scan_all_files()
 
         for strat in [strategy, "_global"]:
             for dom in domains:
                 for cat in ("hypotheses", "insights"):
                     entries = [
-                        e for e in self._scan_all_files()
+                        e for e in all_entries
                         if (e["strategy"] == strat and (e["primary_domain"] == dom or dom in (e.get("secondary_domains") or [])))
                         and e["category"] == cat
                     ]

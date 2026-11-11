@@ -191,12 +191,19 @@ class ExperimentStore:
                     UPDATE run_metrics
                     SET is_best_in_session = 1
                     WHERE id IN (
-                        SELECT r.id
-                        FROM run_metrics r
-                        JOIN hypotheses h ON r.hypothesis_id = h.id
-                        WHERE h.session_id != 'studio_manual'
-                        GROUP BY h.session_id
-                        HAVING MAX(r.sharpe_ratio)
+                        SELECT r_id FROM (
+                            SELECT r.id AS r_id, h.session_id, MAX(r.sharpe_ratio) AS max_sharpe
+                            FROM run_metrics r
+                            JOIN hypotheses h ON r.hypothesis_id = h.id
+                            WHERE h.session_id != 'studio_manual'
+                              AND h.session_id NOT IN (
+                                  SELECT h2.session_id
+                                  FROM hypotheses h2
+                                  JOIN run_metrics r2 ON h2.id = r2.hypothesis_id
+                                  WHERE COALESCE(r2.is_best_in_session, 0) = 1
+                              )
+                            GROUP BY h.session_id
+                        )
                     )
                 """)
             except Exception:

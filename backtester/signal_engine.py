@@ -426,7 +426,7 @@ class SignalEngine:
                 continue
             try:
                 pl_expr_str, _, _ = parse_and_rewrite_rule(rule)
-                expr = eval(pl_expr_str)
+                expr = eval(pl_expr_str, {"__builtins__": {}, "pl": pl})
                 if isinstance(expr, tuple):
                     raise ValueError(f"Rule evaluated to a tuple: {expr}. Ensure you did not use a comma (,) instead of a period (.) for a decimal number.")
                 exprs.append(expr)

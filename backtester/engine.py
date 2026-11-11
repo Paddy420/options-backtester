@@ -26,8 +26,7 @@ class BacktestEngine:
         if policies:
             for p in policies:
                 self._register_policy(p)
-
-        if getattr(config, "policy_code", None):
+        elif getattr(config, "policy_code", None):
             from backtester.policies import PreFlightValidator
             is_valid, msg, instance = PreFlightValidator.validate(config.policy_code)
             if not is_valid:
@@ -180,10 +179,17 @@ class BacktestEngine:
                 if self.adjustment_policies:
                     market_ctx = self.indicator_lookup.get(quote_date, {}) if hasattr(self, "indicator_lookup") else {}
                     handled_by_policy = False
+                    spot_price = df_day["underlying_last"][0] if df_day.height > 0 else trade.underlying_last
                     for adj_policy in self.adjustment_policies:
                         actions = adj_policy.evaluate(trade, quote_date, df_day, market_ctx)
                         for action in actions:
-                            from backtester.policies.base import CloseTradeAction, RollTradeAction
+                            from backtester.policies.base import (
+                                CloseTradeAction,
+                                RollTradeAction,
+                                CloseLegAction,
+                                OpenLegAction,
+                                RollLegAction,
+                            )
                             if isinstance(action, CloseTradeAction):
                                 self.portfolio.exit_trade(trade, quote_date, slippage=self.config.slippage, reason=action.reason)
                                 handled_by_policy = True
@@ -196,29 +202,117 @@ class BacktestEngine:
                                     roll_action=action.action_type,
                                     target_dte=action.target_dte,
                                     target_delta=action.target_delta,
-                                    max_roll_delta=action.max_roll_delta,
-                                    max_target_dte=action.max_target_dte,
+                                    max_roll_delta=action.max_roll_delta if action.action_type == "ROLL_CREDIT" else None,
+                                    max_target_dte=action.max_target_dte if action.action_type == "ROLL_CREDIT" else None,
                                     keep_expiration=action.keep_expiration,
                                     min_roll_premium=action.min_roll_premium
                                 )
-                                spot_price = df_day["underlying_last"][0] if df_day.height > 0 else 0.0
                                 rolled_legs = self._construct_rolled_legs(trade, policy_roll_rule, quote_date, df_day, spot_price)
+                                if rolled_legs is not None and policy_roll_rule.min_roll_premium is not None:
+                                    exit_val = sum(
+                                        max(0.0, l.current_price - self.config.slippage) if l.action == "BUY"
+                                        else -max(0.0, l.current_price + self.config.slippage)
+                                        for l in trade.legs
+                                    )
+                                    entry_val = sum(
+                                        -(l.entry_price + self.config.slippage) if l.action == "BUY"
+                                        else max(0.0, l.entry_price - self.config.slippage)
+                                        for l in rolled_legs
+                                    )
+                                    if (entry_val + exit_val) < policy_roll_rule.min_roll_premium:
+                                        rolled_legs = None
+
                                 if rolled_legs is not None:
                                     trade_idx = len(self.portfolio.active_trades) + len(self.portfolio.closed_trades) + 1
                                     new_trade_id = f"T_{quote_date.strftime('%Y%m%d')}_{trade_idx}"
-                                    reason = f"Policy Rolled ({action.reason})"
-                                    self.portfolio.roll_trade(
-                                        trade=trade,
-                                        quote_date=quote_date,
-                                        slippage=self.config.slippage,
-                                        reason=reason,
-                                        new_legs=rolled_legs,
-                                        new_trade_id=new_trade_id,
-                                        underlying_last=spot_price,
-                                        allocation_exceeded=trade.allocation_exceeded
+                                    temp_trade = Trade(new_trade_id, quote_date, rolled_legs, underlying_last=spot_price)
+                                    proposed_margin = temp_trade.get_margin_requirement(self.config.margin_mode, spot_price)
+                                    current_trade_margin = trade.get_margin_requirement(self.config.margin_mode, spot_price)
+                                    other_margin = self.portfolio.get_total_margin(self.config.margin_mode) - current_trade_margin
+                                    current_equity = self.portfolio.get_total_equity()
+
+                                    if other_margin + proposed_margin <= current_equity * self.config.max_margin_usage_pct:
+                                        reason = f"Policy Rolled ({action.reason})"
+                                        self.portfolio.roll_trade(
+                                            trade=trade,
+                                            quote_date=quote_date,
+                                            slippage=self.config.slippage,
+                                            reason=reason,
+                                            new_legs=rolled_legs,
+                                            new_trade_id=new_trade_id,
+                                            underlying_last=spot_price,
+                                            allocation_exceeded=trade.allocation_exceeded
+                                        )
+                                        handled_by_policy = True
+                                        break
+                            elif isinstance(action, CloseLegAction):
+                                if 0 <= action.leg_index < len(trade.legs):
+                                    if len(trade.legs) == 1:
+                                        self.portfolio.exit_trade(trade, quote_date, slippage=self.config.slippage, reason=action.reason)
+                                        handled_by_policy = True
+                                        break
+                                    leg_to_close = trade.legs.pop(action.leg_index)
+                                    if leg_to_close.action == "BUY":
+                                        leg_to_close.exit_price = max(0.0, leg_to_close.current_price - self.config.slippage)
+                                    else:
+                                        leg_to_close.exit_price = max(0.0, leg_to_close.current_price + self.config.slippage)
+                                    leg_to_close.current_price = leg_to_close.exit_price
+                                    self.portfolio.cash += leg_to_close.get_exit_value()
+                            elif isinstance(action, OpenLegAction):
+                                leg_cfg = LegConfig(
+                                    action=action.action,
+                                    option_type=action.option_type,
+                                    target_delta=action.target_delta if action.strike_offset is None else None,
+                                    strike_offset=action.strike_offset,
+                                    target_dte=action.target_dte,
+                                    contracts=action.contracts,
+                                )
+                                new_legs, _ = self._select_legs_for_entry(
+                                    quote_date, df_day, spot_price, [leg_cfg], force_contracts=action.contracts
+                                )
+                                if new_legs:
+                                    nl = new_legs[0]
+                                    if nl.action == "BUY":
+                                        nl.entry_price += self.config.slippage
+                                    else:
+                                        nl.entry_price = max(0.0, nl.entry_price - self.config.slippage)
+                                    nl.current_price = nl.entry_price
+                                    candidate_legs = list(trade.legs) + [nl]
+                                    temp_trade = Trade(trade.id, quote_date, candidate_legs, underlying_last=spot_price)
+                                    proposed_margin = temp_trade.get_margin_requirement(self.config.margin_mode, spot_price)
+                                    current_trade_margin = trade.get_margin_requirement(self.config.margin_mode, spot_price)
+                                    other_margin = self.portfolio.get_total_margin(self.config.margin_mode) - current_trade_margin
+                                    if other_margin + proposed_margin <= self.portfolio.get_total_equity() * self.config.max_margin_usage_pct:
+                                        self.portfolio.cash += (-nl.get_entry_value())
+                                        trade.initial_net_premium += (-nl.get_entry_value())
+                                        trade.legs.append(nl)
+                            elif isinstance(action, RollLegAction):
+                                if 0 <= action.closing_leg_index < len(trade.legs):
+                                    old_leg = trade.legs[action.closing_leg_index]
+                                    leg_cfg = LegConfig(
+                                        action=old_leg.action,
+                                        option_type=old_leg.option_type,
+                                        target_delta=action.target_delta or abs(old_leg.delta) or 0.20,
+                                        target_dte=action.target_dte,
+                                        contracts=old_leg.contracts,
                                     )
-                                    handled_by_policy = True
-                                    break
+                                    new_legs, _ = self._select_legs_for_entry(
+                                        quote_date, df_day, spot_price, [leg_cfg], force_contracts=old_leg.contracts
+                                    )
+                                    if new_legs:
+                                        nl = new_legs[0]
+                                        exit_px = max(0.0, old_leg.current_price - self.config.slippage) if old_leg.action == "BUY" else max(0.0, old_leg.current_price + self.config.slippage)
+                                        entry_px = (nl.entry_price + self.config.slippage) if nl.action == "BUY" else max(0.0, nl.entry_price - self.config.slippage)
+                                        net_credit = (entry_px - exit_px) if old_leg.action == "SELL" else (exit_px - entry_px)
+                                        if action.min_credit is None or net_credit >= action.min_credit:
+                                            old_leg.exit_price = exit_px
+                                            old_leg.current_price = exit_px
+                                            self.portfolio.cash += old_leg.get_exit_value()
+                                            nl.entry_price = entry_px
+                                            nl.current_price = entry_px
+                                            self.portfolio.cash += (-nl.get_entry_value())
+                                            trade.initial_net_premium += (-nl.get_entry_value())
+                                            trade.legs[action.closing_leg_index] = nl
                         if handled_by_policy:
                             break
                     if handled_by_policy:
@@ -340,7 +434,7 @@ class BacktestEngine:
                     # 4. Evaluate each parsed custom exit rule
                     for original_rule, py_expr_str in self.parsed_exit_rules:
                         try:
-                            val = eval(py_expr_str, {"abs": abs, "min": min, "max": max}, namespace)
+                            val = eval(py_expr_str, {"__builtins__": {}, "abs": abs, "min": min, "max": max}, namespace)
                             if isinstance(val, tuple):
                                 logger.error(f"Custom exit rule '{original_rule}' evaluated to a tuple: {val}. Skipping exit trigger.")
                                 continue
@@ -746,7 +840,7 @@ class BacktestEngine:
                 for orig_rule, py_expr_str, r_obj in self.parsed_roll_rules:
                     if r_obj == rule:
                         try:
-                            val = eval(py_expr_str, {"abs": abs, "min": min, "max": max}, namespace)
+                            val = eval(py_expr_str, {"__builtins__": {}, "abs": abs, "min": min, "max": max}, namespace)
                             if val and not isinstance(val, tuple):
                                 triggered = True
                         except Exception as e:
