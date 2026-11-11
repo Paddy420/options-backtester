@@ -106,5 +106,78 @@ class TestExperimentStoreAndStress(unittest.TestCase):
         self.assertEqual(len(tester.shock_periods), 3)
         self.assertEqual(tester.shock_periods[0]["shock_name"], "Volmageddon 2018")
 
+    def test_leaderboard_drawdown_sorting(self):
+        s_id = self.store.create_session("Test Drawdown Sorting")
+        h_low_dd = self.store.save_hypothesis(s_id, "Low DD Strat", generation=0)
+        h_high_dd = self.store.save_hypothesis(s_id, "High DD Strat", generation=1)
+        h_mid_dd = self.store.save_hypothesis(s_id, "Mid DD Strat", generation=2)
+
+        # Drawdowns are negative percentages (e.g. -5%, -50%, -15%)
+        self.store.save_run_result(
+            hypothesis_id=h_low_dd,
+            config_dict={},
+            policy_code=None,
+            metrics={"max_drawdown_pct": -5.0, "total_trades": 10, "sharpe_ratio": 1.0},
+            closed_trades=[MockTradeSummary("T1", 100)]
+        )
+        self.store.save_run_result(
+            hypothesis_id=h_high_dd,
+            config_dict={},
+            policy_code=None,
+            metrics={"max_drawdown_pct": -50.0, "total_trades": 10, "sharpe_ratio": 2.0},
+            closed_trades=[MockTradeSummary("T2", 100)]
+        )
+        self.store.save_run_result(
+            hypothesis_id=h_mid_dd,
+            config_dict={},
+            policy_code=None,
+            metrics={"max_drawdown_pct": -15.0, "total_trades": 10, "sharpe_ratio": 1.5},
+            closed_trades=[MockTradeSummary("T3", 100)]
+        )
+
+        top_by_dd = self.store.get_top_hypotheses(metric="max_drawdown_pct", limit=5)
+        # Lowest drawdown (-5.0%) should be 1st, then -15.0%, then -50.0%
+        self.assertEqual(len(top_by_dd), 3)
+        self.assertEqual(top_by_dd[0]["hypothesis_id"], h_low_dd)
+        self.assertEqual(top_by_dd[0]["max_drawdown_pct"], -5.0)
+        self.assertEqual(top_by_dd[1]["hypothesis_id"], h_mid_dd)
+        self.assertEqual(top_by_dd[1]["max_drawdown_pct"], -15.0)
+        self.assertEqual(top_by_dd[2]["hypothesis_id"], h_high_dd)
+        self.assertEqual(top_by_dd[2]["max_drawdown_pct"], -50.0)
+
+    def test_win_rate_persistence_and_fallbacks(self):
+        s_id = self.store.create_session("Test Win Rate")
+        h_from_pct = self.store.save_hypothesis(s_id, "From Win Rate Pct")
+        h_from_trades = self.store.save_hypothesis(s_id, "From Trades")
+
+        # Case 1: win_rate_pct = 75.0 (without win_rate)
+        self.store.save_run_result(
+            hypothesis_id=h_from_pct,
+            config_dict={},
+            policy_code=None,
+            metrics={"win_rate_pct": 75.0, "total_trades": 4},
+            closed_trades=[]
+        )
+
+        # Case 2: No win_rate or win_rate_pct, but closed_trades (3 wins, 1 loss -> 0.75)
+        self.store.save_run_result(
+            hypothesis_id=h_from_trades,
+            config_dict={},
+            policy_code=None,
+            metrics={"total_trades": 4},
+            closed_trades=[
+                MockTradeSummary("T1", 100),
+                MockTradeSummary("T2", 200),
+                MockTradeSummary("T3", 50),
+                MockTradeSummary("T4", -150)
+            ]
+        )
+
+        top = self.store.get_top_hypotheses(metric="win_rate", limit=10)
+        hypo_map = {row["hypothesis_id"]: row["win_rate"] for row in top}
+
+        self.assertAlmostEqual(hypo_map[h_from_pct], 0.75, places=2)
+        self.assertAlmostEqual(hypo_map[h_from_trades], 0.75, places=2)
+
 if __name__ == "__main__":
     unittest.main()

@@ -3496,7 +3496,7 @@
 										</div>
 										<div class="rounded bg-slate-950/60 p-1.5 border border-slate-800/50">
 											<span class="text-[10px] text-slate-400 block font-sans">Win Rate</span>
-											<span class="font-bold text-amber-400 text-sm">{((r.win_rate || 0) * 100).toFixed(0)}%</span>
+											<span class="font-bold text-amber-400 text-sm">{((r.win_rate !== undefined && r.win_rate !== null ? (r.win_rate > 1 ? r.win_rate : r.win_rate * 100) : 0)).toFixed(0)}%</span>
 										</div>
 									</div>
 								</div>
@@ -3587,10 +3587,10 @@
 										</div>
 										<div class="rounded bg-slate-900/50 p-1.5 border border-slate-800/50">
 											<span class="text-[10px] text-slate-500 block font-sans">Win Rate</span>
-											<span class="font-bold text-amber-400">{((r.win_rate || 0) * 100).toFixed(0)}%</span>
+											<span class="font-bold text-amber-400">{((r.win_rate !== undefined && r.win_rate !== null ? (r.win_rate > 1 ? r.win_rate : r.win_rate * 100) : 0)).toFixed(0)}%</span>
 											{#if r.delta_vs_baseline && r.delta_vs_baseline.win_rate !== null}
 												<span class="text-[10px] block {r.delta_vs_baseline.win_rate >= 0 ? 'text-emerald-400' : 'text-rose-400'}">
-													{r.delta_vs_baseline.win_rate >= 0 ? '+' : ''}{(r.delta_vs_baseline.win_rate * 100).toFixed(0)}% vs Basis
+													{r.delta_vs_baseline.win_rate >= 0 ? '+' : ''}{(r.delta_vs_baseline.win_rate * (Math.abs(r.delta_vs_baseline.win_rate) > 1 ? 1 : 100)).toFixed(0)}% vs Basis
 												</span>
 											{/if}
 										</div>
@@ -3651,7 +3651,7 @@
 									<td class="p-2.5 font-bold text-sky-400">{exp.sharpe_ratio?.toFixed(2)}</td>
 									<td class="p-2.5 text-emerald-400">{exp.cagr?.toFixed(1)}%</td>
 									<td class="p-2.5 text-rose-400">{exp.max_drawdown_pct?.toFixed(1)}%</td>
-									<td class="p-2.5 text-amber-400">{((exp.win_rate || 0) * 100).toFixed(0)}%</td>
+									<td class="p-2.5 text-amber-400">{((exp.win_rate !== undefined && exp.win_rate !== null ? (exp.win_rate > 1 ? exp.win_rate : exp.win_rate * 100) : 0)).toFixed(0)}%</td>
 									<td class="p-2.5 text-right">
 										<button
 											onclick={() => loadExperimentIntoStudio(exp)}

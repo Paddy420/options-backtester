@@ -166,6 +166,7 @@ def calculate_trade_metrics(closed_trades: List[Any]) -> Dict[str, Any]:
     if not closed_trades:
         return {
             "total_trades": 0,
+            "win_rate": 0.0,
             "win_rate_pct": 0.0,
             "wins": 0,
             "losses": 0,
@@ -193,7 +194,8 @@ def calculate_trade_metrics(closed_trades: List[Any]) -> Dict[str, Any]:
     
     return {
         "total_trades": total_trades,
-        "win_rate_pct": win_rate * 100.0,
+        "win_rate": float(win_rate),
+        "win_rate_pct": float(win_rate * 100.0),
         "wins": len(wins),
         "losses": len(losses),
         "average_trade_pnl": float(avg_pnl),

@@ -15,7 +15,7 @@ from backtester.experiment_store import ExperimentStore
 from backtester.config import BacktestConfig
 from backtester.engine import BacktestEngine
 from backtester.stress_tester import ShockStressTester
-from backtester.metrics import calculate_portfolio_metrics
+from backtester.metrics import calculate_portfolio_metrics, calculate_trade_metrics
 
 logger = logging.getLogger(__name__)
 
@@ -353,10 +353,12 @@ Output JSON matching:
                 base_cfg = BacktestConfig(**clean_base_dict)
                 engine = BacktestEngine(base_cfg)
                 daily_records, closed_trades = engine.run()
-                baseline_metrics = calculate_portfolio_metrics(daily_records, base_cfg.initial_capital)
+                p_metrics = calculate_portfolio_metrics(daily_records, base_cfg.initial_capital)
+                t_metrics = calculate_trade_metrics(closed_trades)
+                baseline_metrics = {**p_metrics, **t_metrics}
             except Exception as e:
                 logger.error(f"Baseline backtest run failed: {e}")
-                baseline_metrics = {"sharpe_ratio": 0.0, "total_return_pct": 0.0, "max_drawdown_pct": 100.0, "cagr": 0.0, "win_rate": 0.0}
+                baseline_metrics = {"sharpe_ratio": 0.0, "total_return_pct": 0.0, "max_drawdown_pct": -100.0, "cagr": 0.0, "win_rate": 0.0}
                 closed_trades = []
 
             baseline_hypo_id = exp_store.save_hypothesis(
@@ -458,10 +460,12 @@ Output JSON matching:
                 cfg = BacktestConfig(**clean_active_dict)
                 engine = BacktestEngine(cfg)
                 daily_records, closed_trades = engine.run()
-                metrics = calculate_portfolio_metrics(daily_records, cfg.initial_capital)
+                p_metrics = calculate_portfolio_metrics(daily_records, cfg.initial_capital)
+                t_metrics = calculate_trade_metrics(closed_trades)
+                metrics = {**p_metrics, **t_metrics}
             except Exception as e:
                 logger.error(f"Backtest iteration {iteration + 1} failed: {e}")
-                metrics = {"sharpe_ratio": 0.0, "total_return_pct": 0.0, "max_drawdown_pct": 100.0, "cagr": 0.0, "win_rate": 0.0}
+                metrics = {"sharpe_ratio": 0.0, "total_return_pct": 0.0, "max_drawdown_pct": -100.0, "cagr": 0.0, "win_rate": 0.0}
                 closed_trades = []
 
             # 4. Stress Test

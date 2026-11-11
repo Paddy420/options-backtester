@@ -213,7 +213,8 @@ def run_backtest(config: BacktestConfig):
                 **metrics,
                 "start_date": metrics.get("start_date") or str(config.start_date),
                 "end_date": metrics.get("end_date") or str(config.end_date),
-                "ending_equity": metrics.get("ending_equity", metrics.get("final_equity", 0.0))
+                "ending_equity": metrics.get("ending_equity", metrics.get("final_equity", 0.0)),
+                "win_rate": metrics.get("win_rate", (metrics.get("win_rate_pct", 0.0) / 100.0) if "win_rate_pct" in metrics else 0.0)
             }
             store.save_run_result(
                 hypothesis_id=h_id,

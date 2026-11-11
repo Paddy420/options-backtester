@@ -131,6 +131,24 @@ class ExperimentStore:
             )
             """)
 
+            # Self-healing migrations for existing stores:
+            # 1. Normalize any percentage-based win_rates (> 1.0) to ratio (0.0 - 1.0)
+            # 2. Reconstruct win_rate from trade_summaries if run_metrics had 0.0/NULL but trades exist
+            try:
+                cursor.execute("UPDATE run_metrics SET win_rate = win_rate / 100.0 WHERE win_rate > 1.0")
+                cursor.execute("""
+                    UPDATE run_metrics
+                    SET win_rate = (
+                        SELECT CAST(COUNT(CASE WHEN pnl > 0 THEN 1 END) AS REAL) / COUNT(*)
+                        FROM trade_summaries
+                        WHERE trade_summaries.run_id = run_metrics.id
+                    )
+                    WHERE (win_rate IS NULL OR win_rate = 0.0)
+                      AND EXISTS (SELECT 1 FROM trade_summaries WHERE trade_summaries.run_id = run_metrics.id);
+                """)
+            except Exception:
+                pass
+
             conn.commit()
 
     def create_session(self, goal_prompt: str, model: str = "gemini-3.8-flash", session_id: Optional[str] = None) -> str:
@@ -186,6 +204,30 @@ class ExperimentStore:
             )
 
             # 2. Save Metrics
+            # Robust extraction of win_rate (expected as 0.0 - 1.0 ratio)
+            win_rate = metrics.get("win_rate")
+            if win_rate is None and "win_rate_pct" in metrics:
+                win_rate = metrics["win_rate_pct"] / 100.0
+            elif win_rate is not None and win_rate > 1.0:
+                win_rate = win_rate / 100.0
+            elif (win_rate is None or win_rate == 0.0) and closed_trades:
+                trade_pnls = []
+                for t in closed_trades:
+                    p = getattr(t, "realized_pnl", getattr(t, "pnl", 0.0))
+                    if callable(p):
+                        p = p()
+                    elif p == 0.0 and hasattr(t, "get_m2m_pnl"):
+                        p = t.get_m2m_pnl()
+                    trade_pnls.append(p)
+                wins = sum(1 for p in trade_pnls if p > 0)
+                win_rate = (wins / len(trade_pnls)) if trade_pnls else 0.0
+
+            if win_rate is None:
+                win_rate = 0.0
+
+            total_trades = metrics.get("total_trades", len(closed_trades))
+            profit_factor = metrics.get("profit_factor", 0.0)
+
             cursor.execute("""
                 INSERT INTO run_metrics (
                     hypothesis_id, start_date, end_date, initial_capital, ending_equity,
@@ -203,9 +245,9 @@ class ExperimentStore:
                 metrics.get("max_drawdown_pct", 0.0),
                 metrics.get("sharpe_ratio", 0.0),
                 metrics.get("sortino_ratio", 0.0),
-                metrics.get("win_rate", 0.0),
-                metrics.get("total_trades", len(closed_trades)),
-                metrics.get("profit_factor", 0.0),
+                float(win_rate),
+                int(total_trades),
+                float(profit_factor),
                 metrics.get("execution_time_seconds", 0.0)
             ))
             run_id = cursor.lastrowid
@@ -256,7 +298,14 @@ class ExperimentStore:
     def get_top_hypotheses(self, metric: str = "sharpe_ratio", limit: int = 10) -> List[Dict[str, Any]]:
         valid_metrics = {"sharpe_ratio", "cagr", "total_return_pct", "win_rate", "max_drawdown_pct"}
         sort_col = metric if metric in valid_metrics else "sharpe_ratio"
-        sort_order = "ASC" if sort_col == "max_drawdown_pct" else "DESC"
+        if sort_col == "max_drawdown_pct":
+            # For "lowest drawdown", mildest loss (closest to 0%) is best.
+            # Real drawdowns are negative percentages (e.g. -5% is better than -50%).
+            # ABS(r.max_drawdown_pct) ASC orders smallest loss first (0%, -1%, -5%, -50%).
+            # Strategies with actual trades are prioritized over inactive (0 trades) runs.
+            order_clause = "CASE WHEN COALESCE(r.total_trades, 0) > 0 THEN 0 ELSE 1 END ASC, ABS(r.max_drawdown_pct) ASC NULLS LAST"
+        else:
+            order_clause = f"r.{sort_col} DESC NULLS LAST"
 
         query = f"""
             SELECT h.id as hypothesis_id, h.session_id, h.hypothesis_text, h.economic_rationale, h.generation,
@@ -265,7 +314,7 @@ class ExperimentStore:
             FROM hypotheses h
             JOIN run_metrics r ON h.id = r.hypothesis_id
             LEFT JOIN strategy_configs sc ON h.id = sc.hypothesis_id
-            ORDER BY r.{sort_col} {sort_order}
+            ORDER BY {order_clause}
             LIMIT ?
         """
         with self._get_connection() as conn:
