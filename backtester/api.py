@@ -1,10 +1,111 @@
+import os
+import time
+import logging
 from datetime import date
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
+import polars as pl
 from pydantic import BaseModel, Field
 
 from backtester.config import BacktestConfig
 from backtester.engine import BacktestEngine
 from backtester.metrics import calculate_portfolio_metrics, calculate_trade_metrics
+
+logger = logging.getLogger(__name__)
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def resolve_relative_data_paths(
+    index_file_path: Optional[str],
+    options_dir: Optional[str],
+    repo_root: str = REPO_ROOT,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Resolves relative `index_file_path` and `options_dir` against CWD or `repo_root`."""
+    resolved_idx = index_file_path
+    if resolved_idx and not os.path.isabs(resolved_idx):
+        cand_cwd = os.path.abspath(resolved_idx)
+        cand_repo = os.path.join(repo_root, resolved_idx)
+        if os.path.exists(cand_repo):
+            resolved_idx = cand_repo
+        elif os.path.exists(cand_cwd):
+            resolved_idx = cand_cwd
+        else:
+            resolved_idx = cand_repo
+
+    resolved_opt = options_dir
+    if resolved_opt and not os.path.isabs(resolved_opt):
+        cand_cwd = os.path.abspath(resolved_opt)
+        cand_repo = os.path.join(repo_root, resolved_opt)
+        resolved_opt = cand_repo if os.path.exists(cand_repo) else cand_cwd
+
+    return resolved_idx, resolved_opt
+
+
+def ensure_index_ohlc_synced(
+    config: BacktestConfig,
+    data_service: Optional[Any] = None,
+) -> None:
+    """Auto-downloads index OHLC data from Yahoo Finance if the index file is missing or lacks high/low needed for ATR."""
+    idx_path = config.index_file_path
+    if not idx_path:
+        return
+
+    all_custom_rules = (
+        list(config.entry_filters.custom_entry_rules)
+        + list(config.exit_rules.custom_exit_rules)
+    )
+    has_atr = any("atr(" in r.lower() for r in all_custom_rules)
+
+    needs_sync = not os.path.exists(idx_path)
+    if not needs_sync and has_atr and idx_path.lower().endswith(".parquet"):
+        try:
+            schema = pl.scan_parquet(idx_path).collect_schema()
+            if "high" not in schema or "low" not in schema:
+                needs_sync = True
+        except Exception:
+            needs_sync = True
+
+    if needs_sync:
+        symbol = getattr(config, "symbol", "SPX") or "SPX"
+        logger.info(f"Auto-syncing OHLC index data for {symbol} to {idx_path}...")
+        try:
+            if data_service is None:
+                from backtester.data_service import DataService
+                data_service = DataService()
+            data_service.download_index_from_yahoo(symbol, start_date="2010-01-01")
+        except Exception as sync_err:
+            logger.warning(f"Failed to auto-sync index data for {symbol}: {sync_err}")
+
+
+def execute_backtest_with_metrics(
+    config: BacktestConfig,
+) -> Tuple[List[Dict[str, Any]], List[Any], Dict[str, Any]]:
+    """
+    Runs `BacktestEngine(config)` and returns `(daily_records, closed_trades, normalized_metrics)`.
+    Includes `execution_time_seconds`, `cagr`, and `win_rate` (0.0-1.0 ratio) in `normalized_metrics`.
+    """
+    start_time = time.time()
+    engine = BacktestEngine(config)
+    daily_records, closed_trades = engine.run()
+    execution_time = round(time.time() - start_time, 2)
+
+    if not daily_records:
+        return [], closed_trades, {}
+
+    p_metrics = calculate_portfolio_metrics(
+        daily_records,
+        config.initial_capital,
+        config.sharpe_frequency,
+        config.max_margin_usage_pct,
+    )
+    t_metrics = calculate_trade_metrics(closed_trades)
+    metrics = {**p_metrics, **t_metrics, "execution_time_seconds": execution_time}
+    if "cagr" not in metrics and "annualized_return_pct" in metrics:
+        metrics["cagr"] = metrics["annualized_return_pct"]
+    if "win_rate" not in metrics:
+        metrics["win_rate"] = (metrics.get("win_rate_pct", 0.0) / 100.0) if "win_rate_pct" in metrics else 0.0
+    return daily_records, closed_trades, metrics
+
 
 # --- Serializable Output Models ---
 

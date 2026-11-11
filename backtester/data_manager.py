@@ -15,9 +15,7 @@ class DataManager:
     def __init__(self, options_dir: str):
         self.options_dir = os.path.abspath(options_dir)
         self.active_year = None
-        self.active_month = None
         self.df_year = None
-        self.df_month = pl.DataFrame()
         self.cached_file = None
         self._day_cache = {}
 
@@ -63,7 +61,6 @@ class DataManager:
             self.df_year = cached_df
             self._day_cache = cached_days
             self.active_year = year
-            self.active_month = None
             self.cached_file = file_path
             return
 
@@ -71,38 +68,24 @@ class DataManager:
 
         df_lazy = pl.scan_parquet(file_path)
         schema = df_lazy.collect_schema()
-        quote_date_type = schema.get("quote_date")
 
-        # 1. Normalize quote_date to Date
-        if quote_date_type == pl.Date or str(quote_date_type).startswith("Datetime"):
-            df_lazy = df_lazy.with_columns(pl.col("quote_date").cast(pl.Date))
-        elif quote_date_type in (pl.Utf8, pl.String):
-            df_lazy = df_lazy.with_columns([
-                pl.col("quote_date").str.strptime(pl.Date, "%Y-%m-%d", strict=False)
-                .fill_null(pl.col("quote_date").str.strptime(pl.Date, "%Y%m%d", strict=False))
-                .alias("quote_date")
-            ])
-        else:
-            df_lazy = df_lazy.with_columns([
-                pl.col("quote_date").cast(pl.String).str.strptime(pl.Date, "%Y%m%d", strict=False).alias("quote_date")
-            ])
+        # 1. Normalize quote_date and expire_date to pl.Date
+        for date_col in ("quote_date", "expire_date"):
+            col_type = schema.get(date_col)
+            if col_type == pl.Date or str(col_type).startswith("Datetime"):
+                df_lazy = df_lazy.with_columns(pl.col(date_col).cast(pl.Date))
+            elif col_type in (pl.Utf8, pl.String):
+                df_lazy = df_lazy.with_columns([
+                    pl.col(date_col).str.strptime(pl.Date, "%Y-%m-%d", strict=False)
+                    .fill_null(pl.col(date_col).str.strptime(pl.Date, "%Y%m%d", strict=False))
+                    .alias(date_col)
+                ])
+            else:
+                df_lazy = df_lazy.with_columns([
+                    pl.col(date_col).cast(pl.String).str.strptime(pl.Date, "%Y%m%d", strict=False).alias(date_col)
+                ])
 
-        # 2. Normalize expire_date to Date
-        expire_date_type = schema.get("expire_date")
-        if expire_date_type == pl.Date or str(expire_date_type).startswith("Datetime"):
-            df_lazy = df_lazy.with_columns(pl.col("expire_date").cast(pl.Date))
-        elif expire_date_type in (pl.Utf8, pl.String):
-            df_lazy = df_lazy.with_columns([
-                pl.col("expire_date").str.strptime(pl.Date, "%Y-%m-%d", strict=False)
-                .fill_null(pl.col("expire_date").str.strptime(pl.Date, "%Y%m%d", strict=False))
-                .alias("expire_date")
-            ])
-        else:
-            df_lazy = df_lazy.with_columns([
-                pl.col("expire_date").cast(pl.String).str.strptime(pl.Date, "%Y%m%d", strict=False).alias("expire_date")
-            ])
-
-        # 3. Normalize option_type to clean 1-char uppercase ('C', 'P')
+        # 2. Normalize option_type to clean 1-char uppercase ('C', 'P')
         if "option_type" in schema:
             df_lazy = df_lazy.with_columns(
                 pl.col("option_type").cast(pl.String).str.to_uppercase().str.slice(0, 1).alias("option_type")
@@ -129,20 +112,8 @@ class DataManager:
 
         self.df_year = df_year
         self.active_year = year
-        self.active_month = None
         self.cached_file = file_path
         logger.info(f"Loaded {df_year.height:,} option contracts for year {year} ({len(self._day_cache)} trading days cached).")
-
-    def load_month(self, year: int, month: int) -> None:
-        """
-        Loads the specified month from the cached year DataFrame.
-        """
-        if self.active_year != year or self.df_year is None:
-            self.load_year(year)
-        
-        self.df_month = self.df_year.filter(pl.col("quote_date").dt.month() == month)
-        self.active_month = month
-        logger.info(f"Loaded {self.df_month.height:,} option contracts for {year}-{month:02d}.")
 
     def get_day_chain(self, date_val: date) -> pl.DataFrame:
         """

@@ -18,9 +18,9 @@ from backtester.experiment_store import ExperimentStore
 from backtester.knowledge_store import KnowledgeStore
 from backtester.strategy_classifier import classify_strategy, get_strategy_label, VALID_DOMAIN_SLUGS
 from backtester.config import BacktestConfig
-from backtester.engine import BacktestEngine
+from backtester.api import resolve_relative_data_paths, execute_backtest_with_metrics
+from backtester.portfolio import extract_trade_pnl
 from backtester.stress_tester import ShockStressTester
-from backtester.metrics import calculate_portfolio_metrics, calculate_trade_metrics
 from backtester.data_service import DataService
 
 logger = logging.getLogger(__name__)
@@ -623,9 +623,7 @@ Output JSON matching:
         """
         loss_summary = []
         for t in loss_trades[:5]:
-            pnl = t.realized_pnl if hasattr(t, "realized_pnl") else (t.get_m2m_pnl() if hasattr(t, "get_m2m_pnl") else 0.0)
-            if callable(pnl):
-                pnl = pnl()
+            pnl = extract_trade_pnl(t)
             reason = getattr(t, "exit_reason", "")
             entry = str(getattr(t, "entry_date", ""))
             exit_d = str(getattr(t, "exit_date", ""))
@@ -676,34 +674,22 @@ Output JSON matching:
         cfg = copy.deepcopy(raw_cfg)
 
         # 1. Resolve index_file_path and options_dir
-        idx_path = cfg.get("index_file_path")
         symbol = cfg.get("symbol") or "SPX"
         repo_base = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-        if idx_path:
-            if not os.path.isabs(idx_path):
-                cand1 = os.path.abspath(idx_path)
-                cand2 = os.path.join(repo_base, idx_path)
-                if os.path.exists(cand2):
-                    cfg["index_file_path"] = cand2
-                elif os.path.exists(cand1):
-                    cfg["index_file_path"] = cand1
-                else:
-                    cfg["index_file_path"] = cand2
-            
-            # Auto-sync index file if missing or empty
-            if not os.path.exists(cfg["index_file_path"]):
+        resolved_idx, resolved_opt = resolve_relative_data_paths(
+            cfg.get("index_file_path"),
+            cfg.get("options_dir"),
+            repo_root=repo_base,
+        )
+        if resolved_idx:
+            cfg["index_file_path"] = resolved_idx
+            if not os.path.exists(resolved_idx):
                 try:
-                    ds = DataService()
-                    ds.download_index_from_yahoo(symbol, start_date="2010-01-01")
+                    DataService().download_index_from_yahoo(symbol, start_date="2010-01-01")
                 except Exception as sync_err:
                     logger.warning(f"Could not auto-sync index data for {symbol}: {sync_err}")
-
-        opt_dir = cfg.get("options_dir")
-        if opt_dir and not os.path.isabs(opt_dir):
-            cand1 = os.path.abspath(opt_dir)
-            cand2 = os.path.join(repo_base, opt_dir)
-            cfg["options_dir"] = cand2 if os.path.exists(cand2) else cand1
+        if resolved_opt:
+            cfg["options_dir"] = resolved_opt
 
         # 2. Sanitize legs
         raw_legs = cfg.get("legs", [])
@@ -800,20 +786,7 @@ Output JSON matching:
             try:
                 clean_base_dict = self._prepare_clean_config(base_config_dict, valid_keys)
                 base_cfg = BacktestConfig(**clean_base_dict)
-                engine = BacktestEngine(base_cfg)
-                daily_records, closed_trades = engine.run()
-                p_metrics = calculate_portfolio_metrics(
-                    daily_records,
-                    base_cfg.initial_capital,
-                    base_cfg.sharpe_frequency,
-                    base_cfg.max_margin_usage_pct
-                )
-                t_metrics = calculate_trade_metrics(closed_trades)
-                baseline_metrics = {**p_metrics, **t_metrics}
-                if "cagr" not in baseline_metrics:
-                    baseline_metrics["cagr"] = baseline_metrics.get("annualized_return_pct", 0.0)
-                if "win_rate" not in baseline_metrics:
-                    baseline_metrics["win_rate"] = (baseline_metrics.get("win_rate_pct", 0.0) / 100.0) if "win_rate_pct" in baseline_metrics else 0.0
+                _, closed_trades, baseline_metrics = execute_backtest_with_metrics(base_cfg)
             except Exception as e:
                 logger.exception(f"Baseline backtest run failed: {e}")
                 baseline_metrics = {
@@ -954,20 +927,7 @@ Output JSON matching:
             try:
                 clean_active_dict = self._prepare_clean_config(active_cfg_dict, valid_keys)
                 cfg = BacktestConfig(**clean_active_dict)
-                engine = BacktestEngine(cfg)
-                daily_records, closed_trades = engine.run()
-                p_metrics = calculate_portfolio_metrics(
-                    daily_records,
-                    cfg.initial_capital,
-                    cfg.sharpe_frequency,
-                    cfg.max_margin_usage_pct
-                )
-                t_metrics = calculate_trade_metrics(closed_trades)
-                metrics = {**p_metrics, **t_metrics}
-                if "cagr" not in metrics:
-                    metrics["cagr"] = metrics.get("annualized_return_pct", 0.0)
-                if "win_rate" not in metrics:
-                    metrics["win_rate"] = (metrics.get("win_rate_pct", 0.0) / 100.0) if "win_rate_pct" in metrics else 0.0
+                _, closed_trades, metrics = execute_backtest_with_metrics(cfg)
             except Exception as e:
                 logger.exception(f"Backtest iteration {iteration + 1} failed: {e}")
                 metrics = {
@@ -1003,10 +963,7 @@ Output JSON matching:
             # 6. Critique & Self-Reflect
             if progress_callback:
                 progress_callback({"iteration": iteration + 1, "status": "CRITIQUING", "sharpe": metrics.get("sharpe_ratio", 0.0)})
-            loss_trades = [
-                t for t in closed_trades
-                if (t.realized_pnl if hasattr(t, "realized_pnl") else (t.get_m2m_pnl() if hasattr(t, "get_m2m_pnl") else 0.0)) < 0
-            ]
+            loss_trades = [t for t in closed_trades if extract_trade_pnl(t) < 0]
             critique = self.critique_results(
                 hypothesis=hypo.hypothesis_text,
                 metrics=metrics,

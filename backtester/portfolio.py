@@ -1,9 +1,27 @@
 from datetime import date
-from typing import List, Literal, Optional
+from typing import Any, List, Literal, Optional
 import polars as pl
 import logging
 
 logger = logging.getLogger(__name__)
+
+
+def extract_trade_pnl(trade: Any) -> float:
+    """Safely extracts realized or mark-to-market PnL from a Trade object or mock."""
+    pnl_val = getattr(trade, "realized_pnl", getattr(trade, "pnl", 0.0))
+    if callable(pnl_val):
+        pnl_val = pnl_val()
+    elif (pnl_val is None or pnl_val == 0.0) and hasattr(trade, "get_m2m_pnl"):
+        pnl_val = trade.get_m2m_pnl()
+    return float(pnl_val or 0.0)
+
+
+def extract_trade_return_pct(trade: Any) -> float:
+    """Safely extracts percentage return from a Trade object or mock."""
+    ret_val = getattr(trade, "return_pct", 0.0)
+    if callable(ret_val):
+        ret_val = ret_val()
+    return float(ret_val or 0.0)
 
 class Leg:
     def __init__(self, action: Literal["BUY", "SELL"], option_type: Literal["C", "P"], 

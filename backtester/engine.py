@@ -209,40 +209,12 @@ class BacktestEngine:
                                 )
                                 rolled_legs = self._construct_rolled_legs(trade, policy_roll_rule, quote_date, df_day, spot_price)
                                 if rolled_legs is not None and policy_roll_rule.min_roll_premium is not None:
-                                    exit_val = sum(
-                                        max(0.0, l.current_price - self.config.slippage) if l.action == "BUY"
-                                        else -max(0.0, l.current_price + self.config.slippage)
-                                        for l in trade.legs
-                                    )
-                                    entry_val = sum(
-                                        -(l.entry_price + self.config.slippage) if l.action == "BUY"
-                                        else max(0.0, l.entry_price - self.config.slippage)
-                                        for l in rolled_legs
-                                    )
-                                    if (entry_val + exit_val) < policy_roll_rule.min_roll_premium:
+                                    if self._calculate_net_roll_credit(trade, rolled_legs) < policy_roll_rule.min_roll_premium:
                                         rolled_legs = None
 
                                 if rolled_legs is not None:
-                                    trade_idx = len(self.portfolio.active_trades) + len(self.portfolio.closed_trades) + 1
-                                    new_trade_id = f"T_{quote_date.strftime('%Y%m%d')}_{trade_idx}"
-                                    temp_trade = Trade(new_trade_id, quote_date, rolled_legs, underlying_last=spot_price)
-                                    proposed_margin = temp_trade.get_margin_requirement(self.config.margin_mode, spot_price)
-                                    current_trade_margin = trade.get_margin_requirement(self.config.margin_mode, spot_price)
-                                    other_margin = self.portfolio.get_total_margin(self.config.margin_mode) - current_trade_margin
-                                    current_equity = self.portfolio.get_total_equity()
-
-                                    if other_margin + proposed_margin <= current_equity * self.config.max_margin_usage_pct:
-                                        reason = f"Policy Rolled ({action.reason})"
-                                        self.portfolio.roll_trade(
-                                            trade=trade,
-                                            quote_date=quote_date,
-                                            slippage=self.config.slippage,
-                                            reason=reason,
-                                            new_legs=rolled_legs,
-                                            new_trade_id=new_trade_id,
-                                            underlying_last=spot_price,
-                                            allocation_exceeded=trade.allocation_exceeded
-                                        )
+                                    reason = f"Policy Rolled ({action.reason})"
+                                    if self._try_execute_roll(trade, rolled_legs, quote_date, spot_price, reason):
                                         handled_by_policy = True
                                         break
                             elif isinstance(action, CloseLegAction):
@@ -328,64 +300,19 @@ class BacktestEngine:
                     spot_price = df_day["underlying_last"][0] if df_day.height > 0 else 0.0
                     rolled_legs = self._construct_rolled_legs(trade, triggered_roll_rule, quote_date, df_day, spot_price)
                     
-                    if rolled_legs is not None:
-                        # Enforce min_roll_premium for all roll types at execution level
-                        if triggered_roll_rule.min_roll_premium is not None:
-                            exit_val = 0.0
-                            for leg in trade.legs:
-                                if leg.action == "BUY":
-                                    exit_val += max(0.0, leg.current_price - self.config.slippage)
-                                else:
-                                    exit_val -= max(0.0, leg.current_price + self.config.slippage)
-                                    
-                            entry_val = 0.0
-                            for leg in rolled_legs:
-                                if leg.action == "BUY":
-                                    entry_val -= (leg.entry_price + self.config.slippage)
-                                else:
-                                    entry_val += max(0.0, leg.entry_price - self.config.slippage)
-                                    
-                            net_roll_credit = entry_val + exit_val
-                            if net_roll_credit < triggered_roll_rule.min_roll_premium:
-                                logger.info(
-                                    f"Skipping roll of trade {trade.id} on {quote_date} due to minimum roll premium constraint: "
-                                    f"Roll Credit {net_roll_credit:.2f} < Min {triggered_roll_rule.min_roll_premium:.2f}"
-                                )
-                                rolled_legs = None
-                                
-                    if rolled_legs is not None:
-                        # Estimate margin of the rolled trade
-                        trade_idx = len(self.portfolio.active_trades) + len(self.portfolio.closed_trades) + 1
-                        new_trade_id = f"T_{quote_date.strftime('%Y%m%d')}_{trade_idx}"
-                        temp_trade = Trade(new_trade_id, quote_date, rolled_legs, underlying_last=spot_price)
-                        proposed_margin = temp_trade.get_margin_requirement(self.config.margin_mode, spot_price)
-                        
-                        # Check margin: subtract current trade margin and add proposed margin
-                        current_trade_margin = trade.get_margin_requirement(self.config.margin_mode, spot_price)
-                        other_margin = self.portfolio.get_total_margin(self.config.margin_mode) - current_trade_margin
-                        current_equity = self.portfolio.get_total_equity()
-                        
-                        if other_margin + proposed_margin <= current_equity * self.config.max_margin_usage_pct:
-                            reason = f"Rolled ({triggered_roll_rule.trigger_event} -> {triggered_roll_rule.roll_action})"
-                            logger.info(f"Rolling trade {trade.id} on {quote_date} to {new_trade_id} due to roll rule: {triggered_roll_rule.trigger_event}.")
-                            self.portfolio.roll_trade(
-                                trade=trade,
-                                quote_date=quote_date,
-                                slippage=self.config.slippage,
-                                reason=reason,
-                                new_legs=rolled_legs,
-                                new_trade_id=new_trade_id,
-                                underlying_last=spot_price,
-                                allocation_exceeded=trade.allocation_exceeded
+                    if rolled_legs is not None and triggered_roll_rule.min_roll_premium is not None:
+                        net_roll_credit = self._calculate_net_roll_credit(trade, rolled_legs)
+                        if net_roll_credit < triggered_roll_rule.min_roll_premium:
+                            logger.info(
+                                f"Skipping roll of trade {trade.id} on {quote_date} due to minimum roll premium constraint: "
+                                f"Roll Credit {net_roll_credit:.2f} < Min {triggered_roll_rule.min_roll_premium:.2f}"
                             )
-                            # Skip standard exits since we rolled!
+                            rolled_legs = None
+
+                    if rolled_legs is not None:
+                        reason = f"Rolled ({triggered_roll_rule.trigger_event} -> {triggered_roll_rule.roll_action})"
+                        if self._try_execute_roll(trade, rolled_legs, quote_date, spot_price, reason):
                             continue
-                        else:
-                            logger.warning(
-                                f"Skipping roll of trade {trade.id} on {quote_date} due to margin limit: "
-                                f"Other Margin: ${other_margin:,.2f}, Proposed: ${proposed_margin:,.2f}, "
-                                f"Limit: ${current_equity * self.config.max_margin_usage_pct:,.2f}"
-                            )
                     else:
                         logger.warning(f"Roll rule {triggered_roll_rule.trigger_event} triggered for trade {trade.id} on {quote_date}, but could not find suitable options chain legs to roll.")
 
@@ -523,6 +450,82 @@ class BacktestEngine:
         logger.info("Backtest engine execution completed successfully.")
         return self.daily_records, self.portfolio.closed_trades
  
+    def _calculate_net_roll_credit(self, trade: Trade, rolled_legs: List[Leg]) -> float:
+        """Calculates net credit (points per contract) of closing `trade.legs` and opening `rolled_legs` after slippage."""
+        exit_val = sum(
+            max(0.0, l.current_price - self.config.slippage) if l.action == "BUY"
+            else -max(0.0, l.current_price + self.config.slippage)
+            for l in trade.legs
+        )
+        entry_val = sum(
+            -(l.entry_price + self.config.slippage) if l.action == "BUY"
+            else max(0.0, l.entry_price - self.config.slippage)
+            for l in rolled_legs
+        )
+        return entry_val + exit_val
+
+    def _try_execute_roll(
+        self,
+        trade: Trade,
+        rolled_legs: List[Leg],
+        quote_date: date,
+        spot_price: float,
+        reason: str,
+    ) -> bool:
+        """Validates margin constraints for a proposed roll and executes `portfolio.roll_trade` if within limits."""
+        trade_idx = len(self.portfolio.active_trades) + len(self.portfolio.closed_trades) + 1
+        new_trade_id = f"T_{quote_date.strftime('%Y%m%d')}_{trade_idx}"
+        temp_trade = Trade(new_trade_id, quote_date, rolled_legs, underlying_last=spot_price)
+        proposed_margin = temp_trade.get_margin_requirement(self.config.margin_mode, spot_price)
+        current_trade_margin = trade.get_margin_requirement(self.config.margin_mode, spot_price)
+        other_margin = self.portfolio.get_total_margin(self.config.margin_mode) - current_trade_margin
+        current_equity = self.portfolio.get_total_equity()
+
+        if other_margin + proposed_margin <= current_equity * self.config.max_margin_usage_pct:
+            logger.info(f"Rolling trade {trade.id} on {quote_date} to {new_trade_id} ({reason}).")
+            self.portfolio.roll_trade(
+                trade=trade,
+                quote_date=quote_date,
+                slippage=self.config.slippage,
+                reason=reason,
+                new_legs=rolled_legs,
+                new_trade_id=new_trade_id,
+                underlying_last=spot_price,
+                allocation_exceeded=trade.allocation_exceeded,
+            )
+            return True
+
+        logger.warning(
+            f"Skipping roll of trade {trade.id} on {quote_date} due to margin limit: "
+            f"Other Margin: ${other_margin:,.2f}, Proposed: ${proposed_margin:,.2f}, "
+            f"Limit: ${current_equity * self.config.max_margin_usage_pct:,.2f}"
+        )
+        return False
+
+    @staticmethod
+    def _get_defined_spread_width(selected_legs_data: List[Dict[str, Any]]) -> Optional[float]:
+        """Returns the spread width in strike points if `selected_legs_data` forms a vertical spread or iron condor."""
+        if len(selected_legs_data) == 2:
+            leg0, leg1 = selected_legs_data[0], selected_legs_data[1]
+            if (
+                leg0["row"]["expire_date"] == leg1["row"]["expire_date"]
+                and leg0["cfg"].option_type == leg1["cfg"].option_type
+                and leg0["cfg"].action != leg1["cfg"].action
+            ):
+                return abs(leg0["row"]["strike"] - leg1["row"]["strike"])
+        elif len(selected_legs_data) == 4:
+            if len({l["row"]["expire_date"] for l in selected_legs_data}) == 1:
+                puts = [l for l in selected_legs_data if l["cfg"].option_type == "P"]
+                calls = [l for l in selected_legs_data if l["cfg"].option_type == "C"]
+                if (
+                    len(puts) == 2 and puts[0]["cfg"].action != puts[1]["cfg"].action
+                    and len(calls) == 2 and calls[0]["cfg"].action != calls[1]["cfg"].action
+                ):
+                    put_w = abs(puts[0]["row"]["strike"] - puts[1]["row"]["strike"])
+                    call_w = abs(calls[0]["row"]["strike"] - calls[1]["row"]["strike"])
+                    return max(put_w, call_w)
+        return None
+
     def _select_legs_for_entry(self, quote_date: date, df_day: pl.DataFrame, spot_price: float, legs_cfg: List[LegConfig], force_contracts: Optional[int] = None, force_expiration: Optional[date] = None) -> Tuple[Optional[List[Leg]], bool]:
         """
         Filters and selects the option legs for entry.
@@ -659,29 +662,8 @@ class BacktestEngine:
         if force_contracts is not None:
             contracts = force_contracts
         elif self.sizing_policy is not None:
-            is_vertical = False
-            is_condor = False
-            spread_width = 0.0
-            if len(selected_legs_data) == 2:
-                leg0 = selected_legs_data[0]
-                leg1 = selected_legs_data[1]
-                if (leg0["row"]["expire_date"] == leg1["row"]["expire_date"] and
-                    leg0["cfg"].option_type == leg1["cfg"].option_type and
-                    leg0["cfg"].action != leg1["cfg"].action):
-                    is_vertical = True
-                    spread_width = abs(leg0["row"]["strike"] - leg1["row"]["strike"])
-            elif len(selected_legs_data) == 4:
-                same_exp = len({l["row"]["expire_date"] for l in selected_legs_data}) == 1
-                if same_exp:
-                    puts = [l for l in selected_legs_data if l["cfg"].option_type == "P"]
-                    calls = [l for l in selected_legs_data if l["cfg"].option_type == "C"]
-                    if (len(puts) == 2 and puts[0]["cfg"].action != puts[1]["cfg"].action and
-                        len(calls) == 2 and calls[0]["cfg"].action != calls[1]["cfg"].action):
-                        is_condor = True
-                        put_w = abs(puts[0]["row"]["strike"] - puts[1]["row"]["strike"])
-                        call_w = abs(calls[0]["row"]["strike"] - calls[1]["row"]["strike"])
-                        spread_width = max(put_w, call_w)
-            if is_vertical or is_condor:
+            spread_width = self._get_defined_spread_width(selected_legs_data)
+            if spread_width is not None:
                 risk_per_contract = spread_width * 100.0
             else:
                 risk_per_contract = 100.0 * spot_price * 0.10
@@ -690,32 +672,8 @@ class BacktestEngine:
             contracts = self.sizing_policy.calculate_contracts(self.portfolio, setup, market_data)
             contracts = max(1, contracts)
         elif self.config.sizing_mode == "RISK_PCT":
-            is_vertical = False
-            is_condor = False
-            spread_width = 0.0
-
-            if len(selected_legs_data) == 2:
-                leg0 = selected_legs_data[0]
-                leg1 = selected_legs_data[1]
-                if (leg0["row"]["expire_date"] == leg1["row"]["expire_date"] and
-                    leg0["cfg"].option_type == leg1["cfg"].option_type and
-                    leg0["cfg"].action != leg1["cfg"].action):
-                    is_vertical = True
-                    spread_width = abs(leg0["row"]["strike"] - leg1["row"]["strike"])
-            elif len(selected_legs_data) == 4:
-                # Iron Condor check: same expiration, 2 Puts (1 BUY, 1 SELL), 2 Calls (1 BUY, 1 SELL)
-                same_exp = len({l["row"]["expire_date"] for l in selected_legs_data}) == 1
-                if same_exp:
-                    puts = [l for l in selected_legs_data if l["cfg"].option_type == "P"]
-                    calls = [l for l in selected_legs_data if l["cfg"].option_type == "C"]
-                    if (len(puts) == 2 and puts[0]["cfg"].action != puts[1]["cfg"].action and
-                        len(calls) == 2 and calls[0]["cfg"].action != calls[1]["cfg"].action):
-                        is_condor = True
-                        put_w = abs(puts[0]["row"]["strike"] - puts[1]["row"]["strike"])
-                        call_w = abs(calls[0]["row"]["strike"] - calls[1]["row"]["strike"])
-                        spread_width = max(put_w, call_w)
-                    
-            if is_vertical or is_condor:
+            spread_width = self._get_defined_spread_width(selected_legs_data)
+            if spread_width is not None:
                 risk_per_contract = spread_width * 100.0
             else:
                 # Estimate margin for 1 contract as the risk per contract

@@ -4,6 +4,7 @@ import json
 from datetime import datetime, date
 from typing import Optional, List, Dict, Any
 from backtester.strategy_classifier import classify_strategy, get_strategy_label
+from backtester.portfolio import extract_trade_pnl, extract_trade_return_pct
 
 class ExperimentStore:
     """
@@ -288,14 +289,7 @@ class ExperimentStore:
             elif win_rate is not None and win_rate > 1.0:
                 win_rate = win_rate / 100.0
             elif (win_rate is None or win_rate == 0.0) and closed_trades:
-                trade_pnls = []
-                for t in closed_trades:
-                    p = getattr(t, "realized_pnl", getattr(t, "pnl", 0.0))
-                    if callable(p):
-                        p = p()
-                    elif p == 0.0 and hasattr(t, "get_m2m_pnl"):
-                        p = t.get_m2m_pnl()
-                    trade_pnls.append(p)
+                trade_pnls = [extract_trade_pnl(t) for t in closed_trades]
                 wins = sum(1 for p in trade_pnls if p > 0)
                 win_rate = (wins / len(trade_pnls)) if trade_pnls else 0.0
 
@@ -351,27 +345,15 @@ class ExperimentStore:
                 trade_id = getattr(trade, "id", str(trade))
                 entry_date = str(getattr(trade, "entry_date", ""))
                 exit_date = str(getattr(trade, "exit_date", ""))
-                pnl = getattr(trade, "realized_pnl", getattr(trade, "pnl", 0.0))
-                if callable(pnl):
-                    pnl = pnl()
-                elif (pnl is None or pnl == 0.0) and hasattr(trade, "get_m2m_pnl"):
-                    pnl = trade.get_m2m_pnl()
-                if pnl is None:
-                    pnl = 0.0
-
-                ret_pct = getattr(trade, "return_pct", 0.0)
-                if callable(ret_pct):
-                    ret_pct = ret_pct()
-                if ret_pct is None:
-                    ret_pct = 0.0
-
+                pnl = extract_trade_pnl(trade)
+                ret_pct = extract_trade_return_pct(trade)
                 exit_reason = getattr(trade, "exit_reason", "")
 
                 cursor.execute("""
                     INSERT INTO trade_summaries (
                         run_id, trade_id, entry_date, exit_date, pnl, return_pct, exit_reason
                     ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                """, (run_id, trade_id, entry_date, exit_date, round(float(pnl), 2), round(float(ret_pct), 2), exit_reason))
+                """, (run_id, trade_id, entry_date, exit_date, round(pnl, 2), round(ret_pct, 2), exit_reason))
 
             conn.commit()
             return run_id

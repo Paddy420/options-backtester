@@ -7,15 +7,18 @@ import threading
 from contextlib import asynccontextmanager
 from typing import Optional, List, Dict, Any
 import polars as pl
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, BackgroundTasks, UploadFile, File, Form, Query
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, UploadFile, File, Form, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from backtester.config import BacktestConfig
-from backtester.engine import BacktestEngine
-from backtester.metrics import calculate_portfolio_metrics, calculate_trade_metrics
+from backtester.api import (
+    resolve_relative_data_paths,
+    ensure_index_ohlc_synced,
+    execute_backtest_with_metrics,
+)
+from backtester.portfolio import extract_trade_pnl, extract_trade_return_pct
 from backtester.policies.sandbox import PreFlightValidator
 from backtester.experiment_store import ExperimentStore
 from backtester.knowledge_store import KnowledgeStore
@@ -119,86 +122,36 @@ def health():
 @app.post("/api/backtest/run")
 def run_backtest(config: BacktestConfig):
     try:
-        # Resolve relative index_file_path and options_dir against REPO_ROOT if not found in CWD
-        idx_path = config.index_file_path
-        if not os.path.isabs(idx_path):
-            cand_cwd = os.path.abspath(idx_path)
-            cand_repo = os.path.join(REPO_ROOT, idx_path)
-            idx_path = cand_cwd if os.path.exists(cand_cwd) else cand_repo
-
-        opt_dir = config.options_dir
-        if not os.path.isabs(opt_dir):
-            cand_cwd = os.path.abspath(opt_dir)
-            cand_repo = os.path.join(REPO_ROOT, opt_dir)
-            opt_dir = cand_cwd if os.path.exists(cand_cwd) else cand_repo
-
+        idx_path, opt_dir = resolve_relative_data_paths(
+            config.index_file_path,
+            config.options_dir,
+            repo_root=REPO_ROOT,
+        )
         if idx_path != config.index_file_path or opt_dir != config.options_dir:
             cfg_dict = config.model_dump()
             cfg_dict["index_file_path"] = idx_path
             cfg_dict["options_dir"] = opt_dir
             config = BacktestConfig(**cfg_dict)
 
-        # Auto-heal / sync OHLC index data if missing or lacking high/low
-        has_atr = any("atr(" in r.lower() for r in (config.entry_filters.custom_entry_rules + config.exit_rules.custom_exit_rules))
+        ensure_index_ohlc_synced(config, data_service=data_service)
 
-        needs_sync = not os.path.exists(idx_path)
-        if not needs_sync and has_atr:
-            try:
-                schema = pl.scan_parquet(idx_path).collect_schema()
-                if "high" not in schema or "low" not in schema:
-                    needs_sync = True
-            except Exception:
-                needs_sync = True
-
-        if needs_sync:
-            symbol = getattr(config, "symbol", "SPX") or "SPX"
-            logger.info(f"Auto-syncing OHLC index data for {symbol} to {idx_path}...")
-            try:
-                data_service.download_index_from_yahoo(symbol, start_date="2010-01-01")
-            except Exception as sync_err:
-                logger.warning(f"Failed to auto-sync index data: {sync_err}")
-
-        import time
-        start_time = time.time()
-        engine = BacktestEngine(config)
-        daily_records, closed_trades = engine.run()
-        execution_time = round(time.time() - start_time, 2)
+        daily_records, closed_trades, metrics = execute_backtest_with_metrics(config)
         if not daily_records:
             return {"status": "EMPTY", "message": "No trading days found", "metrics": {}}
 
-        p_metrics = calculate_portfolio_metrics(
-            daily_records, 
-            config.initial_capital,
-            config.sharpe_frequency,
-            config.max_margin_usage_pct
-        )
-        t_metrics = calculate_trade_metrics(closed_trades)
-        metrics = {**p_metrics, **t_metrics}
-        metrics["execution_time_seconds"] = execution_time
-        if "cagr" not in metrics and "annualized_return_pct" in metrics:
-            metrics["cagr"] = metrics["annualized_return_pct"]
-        trades_summary = []
-        for t in closed_trades:
-            pnl_val = getattr(t, "realized_pnl", getattr(t, "pnl", 0.0))
-            if callable(pnl_val):
-                pnl_val = pnl_val()
-            elif pnl_val == 0.0 and hasattr(t, "get_m2m_pnl"):
-                pnl_val = t.get_m2m_pnl()
-
-            ret_val = getattr(t, "return_pct", 0.0)
-            if callable(ret_val):
-                ret_val = ret_val()
-
-            trades_summary.append({
+        trades_summary = [
+            {
                 "id": getattr(t, "id", ""),
                 "entry_date": str(getattr(t, "entry_date", "")),
                 "exit_date": str(getattr(t, "exit_date", "")),
-                "pnl": round(float(pnl_val), 2),
-                "return_pct": round(float(ret_val), 2),
+                "pnl": round(extract_trade_pnl(t), 2),
+                "return_pct": round(extract_trade_return_pct(t), 2),
                 "exit_reason": getattr(t, "exit_reason", ""),
                 "rolled_from": getattr(t, "rolled_from", None),
-                "rolled_to": getattr(t, "rolled_to", None)
-            })
+                "rolled_to": getattr(t, "rolled_to", None),
+            }
+            for t in closed_trades
+        ]
 
         # Track manual run in ExperimentStore so it permanently appears in the Leaderboard
         try:
@@ -265,13 +218,16 @@ def run_backtest(config: BacktestConfig):
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
-def _load_saved_strategies_file() -> Dict[str, Any]:
-    paths = [
+def _get_saved_strategies_paths() -> List[str]:
+    return [
         os.path.join(os.getenv("DATA_DIR", "/app/data"), "saved_strategies.json"),
         os.path.join(REPO_ROOT, "saved_strategies.json"),
-        "saved_strategies.json"
+        "saved_strategies.json",
     ]
-    for p in paths:
+
+
+def _load_saved_strategies_file() -> Dict[str, Any]:
+    for p in _get_saved_strategies_paths():
         if os.path.exists(p):
             try:
                 with open(p, "r", encoding="utf-8") as f:
@@ -280,14 +236,10 @@ def _load_saved_strategies_file() -> Dict[str, Any]:
                 logger.warning(f"Error reading {p}: {e}")
     return {}
 
+
 def _save_saved_strategies_file(strategies: Dict[str, Any]):
-    paths = [
-        os.path.join(os.getenv("DATA_DIR", "/app/data"), "saved_strategies.json"),
-        os.path.join(REPO_ROOT, "saved_strategies.json"),
-        "saved_strategies.json"
-    ]
     target = None
-    for p in paths:
+    for p in _get_saved_strategies_paths():
         parent = os.path.dirname(os.path.abspath(p))
         if os.path.exists(parent) and os.access(parent, os.W_OK):
             target = p
