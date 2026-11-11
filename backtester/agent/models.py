@@ -5,6 +5,10 @@ class HypothesisProposal(BaseModel):
     hypothesis_text: str = Field(..., description="Concise statement of the hypothesis (e.g. 'Defend 20 delta put spreads by rolling down and out when delta touches 0.35')")
     economic_rationale: str = Field(..., description="Economic reasoning (e.g. 'Gamma acceleration increases non-linearly; rolling early reduces tail loss clusters')")
     suggested_changes: Dict[str, Any] = Field(default_factory=dict, description="Key parameters to mutate (e.g. {'target_dte': 35, 'risk_pct': 0.015})")
+    kb_hypothesis_id: Optional[str] = Field(None, description="Existing KB hypothesis ID (e.g. 'H001') if continuing an open exploration, or 'NEW'")
+    kb_hypothesis_title: Optional[str] = Field(None, description="Short canonical title for the KB hypothesis dossier")
+    primary_domain: str = Field("00_strategy_general", description="Primary domain folder (00_strategy_general to 07_multi_factor)")
+    secondary_domains: List[str] = Field(default_factory=list, description="Additional domains touched by this test")
 
 class StrategySynthesis(BaseModel):
     explanation: str = Field(..., description="Explanation of how the logic addresses the goal or instruction")
@@ -17,3 +21,7 @@ class StrategyCritique(BaseModel):
     weaknesses: List[str] = Field(default_factory=list, description="Observed failure points (e.g. severe drawdown during March 2020)")
     loss_clusters_analysis: str = Field(..., description="Analysis of trade loss patterns")
     next_hypotheses: List[HypothesisProposal] = Field(default_factory=list, description="Refined hypotheses for subsequent iterations")
+    supports_hypothesis: Optional[bool] = Field(None, description="True if empirical metrics support the hypothesis, False if contradicted")
+    failure_reason: Optional[str] = Field(None, description="Specific root cause if the hypothesis failed or proved to be a dead end")
+    untested_blindspots: List[str] = Field(default_factory=list, description="Untested regimes or parameter edge cases remaining")
+    open_questions: List[str] = Field(default_factory=list, description="Concrete open questions for subsequent runs/sessions")

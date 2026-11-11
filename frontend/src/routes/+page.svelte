@@ -43,7 +43,7 @@
 	} from 'lucide-svelte';
 
 	// Navigation Tabs
-	let activeTab = $state<'studio' | 'lab' | 'experiments' | 'data'>('studio');
+	let activeTab = $state<'studio' | 'lab' | 'experiments' | 'knowledge' | 'data'>('studio');
 
 
 	// Resizable & Collapsible Agent Co-Pilot Panel
@@ -1220,6 +1220,7 @@
 				isSweeping = false;
 				sweepWs = null;
 				loadTopExperiments();
+				loadKnowledgeBase();
 				ws.close();
 			} else if (msg.type === 'ERROR') {
 				sweepStatus = `Fehler: ${msg.error}`;
@@ -1242,8 +1243,93 @@
 	let leaderboardSource = $state<'all' | 'lab' | 'studio'>('all');
 	let leaderboardBestOnly = $state(false);
 	let leaderboardLimit = $state(50);
+	let leaderboardStrategy = $state('all');
 
-	function switchTab(tab: 'studio' | 'lab' | 'experiments' | 'data') {
+	// Knowledge Base (LLM-Wiki) State
+	let kbEntries = $state<any[]>([]);
+	let kbStrategies = $state<{ slug: string; label: string }[]>([
+		{ slug: '_global', label: 'Global (Cross-Strategy)' },
+		{ slug: 'naked_put', label: 'Naked Put' },
+		{ slug: 'put_credit_spread', label: 'Put Credit Spread' },
+		{ slug: 'call_credit_spread', label: 'Call Credit Spread' },
+		{ slug: 'iron_condor', label: 'Iron Condor' },
+		{ slug: 'short_strangle', label: 'Short Strangle' },
+		{ slug: '112_trade', label: '1-1-2 Trade' },
+		{ slug: 'ratio_spread', label: 'Ratio Spread' },
+		{ slug: 'custom', label: 'Custom Strategy' }
+	]);
+	let kbDomains = $state<{ slug: string; label: string }[]>([
+		{ slug: '00_strategy_general', label: '00 Strategy General & Playbooks' },
+		{ slug: '01_setup_and_legs', label: '01 Setup & Legs' },
+		{ slug: '02_entry_and_filters', label: '02 Entry & Filters' },
+		{ slug: '03_exit_and_rolling', label: '03 Exit & Rolling' },
+		{ slug: '04_sizing_and_risk', label: '04 Sizing & Risk' },
+		{ slug: '05_regime_and_stress', label: '05 Regime & Stress' },
+		{ slug: '06_custom_policy', label: '06 Custom Policy' },
+		{ slug: '07_multi_factor', label: '07 Multi-Factor' }
+	]);
+	let kbSelectedStrategy = $state('all');
+	let kbSelectedDomain = $state('all');
+	let kbSelectedCategory = $state('all');
+	let kbSelectedBucket = $state('all');
+	let kbSearchQuery = $state('');
+	let kbSelectedEntry = $state<any | null>(null);
+	let kbDomainIndexMd = $state('');
+	let kbShowRawIndex = $state(false);
+
+	async function loadKnowledgeBase() {
+		try {
+			const params = new URLSearchParams({
+				strategy: kbSelectedStrategy,
+				domain: kbSelectedDomain,
+				category: kbSelectedCategory,
+				bucket: kbSelectedBucket
+			});
+			if (kbSearchQuery.trim()) {
+				params.set('query', kbSearchQuery.trim());
+			}
+			const res = await fetch(`/api/knowledge?${params.toString()}`);
+			if (res.ok) {
+				const data = await res.json();
+				kbEntries = data.entries || [];
+				if (data.strategies?.length) kbStrategies = data.strategies;
+				if (data.domains?.length) kbDomains = data.domains;
+				kbDomainIndexMd = data.domain_index_markdown || '';
+				if (kbSelectedEntry) {
+					const updated = kbEntries.find((e: any) => e.id === kbSelectedEntry.id);
+					if (updated) kbSelectedEntry = updated;
+				} else if (kbEntries.length > 0) {
+					kbSelectedEntry = kbEntries[0];
+				}
+			}
+		} catch (e) {
+			console.warn('Could not load knowledge base:', e);
+		}
+	}
+
+	async function openKnowledgeEntry(entryId: string) {
+		if (!entryId) return;
+		kbSelectedStrategy = 'all';
+		kbSelectedDomain = 'all';
+		kbSelectedCategory = 'all';
+		kbSelectedBucket = 'all';
+		kbSearchQuery = '';
+		switchTab('knowledge');
+		try {
+			const res = await fetch(`/api/knowledge/entry/${encodeURIComponent(entryId)}`);
+			if (res.ok) {
+				const detail = await res.json();
+				kbSelectedEntry = detail;
+				if (detail.domain_index_markdown) {
+					kbDomainIndexMd = detail.domain_index_markdown;
+				}
+			}
+		} catch (e) {
+			console.warn('Could not open knowledge entry:', e);
+		}
+	}
+
+	function switchTab(tab: 'studio' | 'lab' | 'experiments' | 'knowledge' | 'data') {
 		activeTab = tab;
 		if (typeof window !== 'undefined') {
 			try {
@@ -1255,6 +1341,8 @@
 			loadDataStatus();
 		} else if (tab === 'experiments') {
 			loadTopExperiments();
+		} else if (tab === 'knowledge') {
+			loadKnowledgeBase();
 		}
 	}
 
@@ -1273,9 +1361,10 @@
 			try {
 				const hashTab = window.location.hash.replace('#', '');
 				const savedTab = localStorage.getItem('antigravity_active_tab');
-				const initialTab = ['studio', 'lab', 'experiments', 'data'].includes(hashTab)
+				const validTabs = ['studio', 'lab', 'experiments', 'knowledge', 'data'];
+				const initialTab = validTabs.includes(hashTab)
 					? (hashTab as any)
-					: ['studio', 'lab', 'experiments', 'data'].includes(savedTab || '')
+					: validTabs.includes(savedTab || '')
 					? (savedTab as any)
 					: 'studio';
 				activeTab = initialTab;
@@ -1287,6 +1376,7 @@
 			} catch (_) {}
 		}
 		loadTopExperiments();
+		loadKnowledgeBase();
 		loadSavedStrategies();
 		loadDataStatus(dataSymbol);
 	});
@@ -1297,7 +1387,8 @@
 				metric: selectedSort,
 				limit: String(leaderboardLimit),
 				source: leaderboardSource,
-				best_only: String(leaderboardBestOnly)
+				best_only: String(leaderboardBestOnly),
+				strategy: leaderboardStrategy
 			});
 			const res = await fetch(`/api/experiments/top?${params.toString()}`);
 			if (res.ok) {
@@ -1670,6 +1761,16 @@
 			>
 				<BarChart3 class="h-3.5 w-3.5" />
 				Leaderboard
+			</button>
+			<button
+				onclick={() => switchTab('knowledge')}
+				class="flex items-center gap-2 rounded-md px-3.5 py-1.5 text-xs font-medium transition {activeTab ===
+				'knowledge'
+					? 'bg-sky-600 text-white shadow-sm'
+					: 'text-slate-400 hover:text-white hover:bg-slate-800/50'}"
+			>
+				<Bookmark class="h-3.5 w-3.5" />
+				Knowledge Base
 			</button>
 			<button
 				onclick={() => switchTab('data')}
@@ -3770,6 +3871,21 @@
 							</span>
 						</label>
 
+						<!-- Strategy Filter Select -->
+						<div class="flex items-center gap-1 text-xs text-slate-400">
+							<span>Strategie:</span>
+							<select
+								bind:value={leaderboardStrategy}
+								onchange={loadTopExperiments}
+								class="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-white"
+							>
+								<option value="all">Alle Strategien</option>
+								{#each kbStrategies.filter((s) => s.slug !== '_global') as st}
+									<option value={st.slug}>{st.label}</option>
+								{/each}
+							</select>
+						</div>
+
 						<!-- Limit Select -->
 						<div class="flex items-center gap-1 text-xs text-slate-400">
 							<span>Limit:</span>
@@ -3807,7 +3923,7 @@
 					<table class="w-full text-left text-xs">
 						<thead class="sticky top-0 bg-slate-900 text-[10px] uppercase text-slate-400 border-b border-slate-800">
 							<tr>
-								<th class="p-2.5">Quelle</th>
+								<th class="p-2.5">Quelle & Strategie</th>
 								<th class="p-2.5">Hypothese & Parameter</th>
 								<th class="p-2.5">Sharpe</th>
 								<th class="p-2.5">CAGR</th>
@@ -3821,25 +3937,47 @@
 							{#each topExperiments as exp}
 								<tr class="hover:bg-slate-800/40">
 									<td class="p-2.5 font-sans whitespace-nowrap">
-										{#if exp.source === 'LAB' || (exp.session_id && exp.session_id !== 'studio_manual')}
-											<div class="flex flex-col gap-0.5 items-start">
-												<span class="inline-flex items-center gap-1 rounded bg-purple-500/20 px-2 py-0.5 text-[10px] font-bold text-purple-300 border border-purple-500/30">
-													<Sparkles class="h-2.5 w-2.5 text-purple-400" />
-													<span>Labor Gen {exp.generation}</span>
-												</span>
-												{#if exp.is_best_in_session}
-													<span class="inline-flex items-center gap-1 text-[9px] font-bold text-amber-400">
-														<Trophy class="h-2.5 w-2.5" />
-														<span>Bester Run</span>
+										<div class="flex flex-col gap-1 items-start">
+											{#if exp.source === 'LAB' || (exp.session_id && exp.session_id !== 'studio_manual')}
+												<div class="flex items-center gap-1.5">
+													<span class="inline-flex items-center gap-1 rounded bg-purple-500/20 px-2 py-0.5 text-[10px] font-bold text-purple-300 border border-purple-500/30">
+														<Sparkles class="h-2.5 w-2.5 text-purple-400" />
+														<span>Labor Gen {exp.generation}</span>
 													</span>
+													{#if exp.is_best_in_session}
+														<span class="inline-flex items-center gap-1 text-[9px] font-bold text-amber-400">
+															<Trophy class="h-2.5 w-2.5" />
+															<span>Bester Run</span>
+														</span>
+													{/if}
+												</div>
+											{:else}
+												<span class="inline-flex items-center gap-1 rounded bg-slate-800 px-2 py-0.5 text-[10px] font-semibold text-slate-300 border border-slate-700">
+													<Sliders class="h-2.5 w-2.5 text-slate-400" />
+													<span>Studio</span>
+												</span>
+											{/if}
+											<div class="flex items-center gap-1">
+												<button
+													type="button"
+													onclick={() => { leaderboardStrategy = exp.strategy_type || 'custom'; loadTopExperiments(); }}
+													title="Nach dieser Strategie filtern"
+													class="rounded bg-sky-500/10 border border-sky-500/30 px-1.5 py-0.5 text-[9px] font-semibold text-sky-300 hover:bg-sky-500/20 transition"
+												>
+													{exp.strategy_label || exp.strategy_type || 'Custom'}
+												</button>
+												{#if exp.kb_hypothesis_id}
+													<button
+														type="button"
+														onclick={() => openKnowledgeEntry(exp.kb_hypothesis_id)}
+														title="Zugehörige Hypothesen-Akte im Strategie-Wiki öffnen"
+														class="rounded bg-emerald-500/10 border border-emerald-500/30 px-1.5 py-0.5 text-[9px] font-bold text-emerald-300 hover:bg-emerald-500/20 transition"
+													>
+														Wiki: {exp.kb_hypothesis_id}
+													</button>
 												{/if}
 											</div>
-										{:else}
-											<span class="inline-flex items-center gap-1 rounded bg-slate-800 px-2 py-0.5 text-[10px] font-semibold text-slate-300 border border-slate-700">
-												<Sliders class="h-2.5 w-2.5 text-slate-400" />
-												<span>Studio</span>
-											</span>
-										{/if}
+										</div>
 									</td>
 									<td class="p-2.5 font-sans">
 										<div class="font-medium text-slate-200">{exp.hypothesis_text}</div>
@@ -3873,6 +4011,306 @@
 							{/if}
 						</tbody>
 					</table>
+				</div>
+			</div>
+		{:else if activeTab === 'knowledge'}
+			<!-- Tab 4: Modular LLM-Wiki Knowledge Base -->
+			<div class="w-full flex flex-col space-y-4 max-w-7xl mx-auto pb-16">
+				<div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
+					<div>
+						<h2 class="text-sm font-bold text-white flex items-center gap-2">
+							<Bookmark class="h-4 w-4 text-sky-400" />
+							<span>Knowledge Base (Modulares 8-Domänen LLM-Wiki)</span>
+						</h2>
+						<p class="text-xs text-slate-400">
+							Session-übergreifende Hypothesen-Akten & destillierte Insights &bull; Dead-Ends & Open-Loops First &bull; Single Source of Truth im YAML-Frontmatter
+						</p>
+					</div>
+
+					<div class="flex flex-wrap items-center gap-2">
+						<input
+							type="text"
+							bind:value={kbSearchQuery}
+							oninput={loadKnowledgeBase}
+							placeholder="Suche in Hxxx / Ixxx / Blindspots..."
+							class="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-white placeholder-slate-500 focus:border-sky-500 focus:outline-none w-56"
+						/>
+						<select
+							bind:value={kbSelectedStrategy}
+							onchange={loadKnowledgeBase}
+							class="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
+						>
+							<option value="all">Alle Strategien</option>
+							{#each kbStrategies as st}
+								<option value={st.slug}>{st.label} ({st.slug})</option>
+							{/each}
+						</select>
+						<select
+							bind:value={kbSelectedCategory}
+							onchange={loadKnowledgeBase}
+							class="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
+						>
+							<option value="all">Hypotheses & Insights</option>
+							<option value="hypotheses">Nur Hypotheses (Hxxx)</option>
+							<option value="insights">Nur Insights (Ixxx)</option>
+						</select>
+						<select
+							bind:value={kbSelectedBucket}
+							onchange={loadKnowledgeBase}
+							class="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
+						>
+							<option value="all">Alle Prioritäts-Stufen</option>
+							<option value="CONTRADICTED">CONTRADICTED (Dead-Ends)</option>
+							<option value="OPEN">OPEN (Blindspots / Offene Fragen)</option>
+							<option value="SUPPORTED">SUPPORTED (Im Scope gestützt)</option>
+							<option value="GUARDRAIL">GUARDRAIL (Warnregel)</option>
+							<option value="RULE">RULE (Destillierte Regel)</option>
+						</select>
+						<button
+							type="button"
+							onclick={loadKnowledgeBase}
+							class="flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
+						>
+							<RefreshCw class="h-3.5 w-3.5" />
+							<span>Sync</span>
+						</button>
+					</div>
+				</div>
+
+				<!-- 8 Domain Filter Pills -->
+				<div class="flex flex-wrap items-center gap-1.5 bg-slate-900/70 border border-slate-800 rounded-xl p-2">
+					<button
+						type="button"
+						onclick={() => { kbSelectedDomain = 'all'; loadKnowledgeBase(); }}
+						class="rounded-lg px-2.5 py-1 text-[11px] font-semibold transition {kbSelectedDomain === 'all' ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-white hover:bg-slate-800'}"
+					>
+						Alle 8 Domänen
+					</button>
+					{#each kbDomains as dom}
+						<button
+							type="button"
+							onclick={() => { kbSelectedDomain = dom.slug; loadKnowledgeBase(); }}
+							class="rounded-lg px-2.5 py-1 text-[11px] font-mono transition {kbSelectedDomain === dom.slug ? 'bg-sky-600 text-white font-bold' : 'text-slate-400 hover:text-white hover:bg-slate-800'}"
+						>
+							{dom.slug}
+						</button>
+					{/each}
+				</div>
+
+				<!-- Main Knowledge Base Split Grid -->
+				<div class="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+					<!-- Left Column: Ordered Entries List (Dead-Ends & Open-Loops First) -->
+					<div class="lg:col-span-5 flex flex-col gap-2.5 max-h-[75vh] overflow-y-auto pr-1">
+						{#each kbEntries as item}
+							<button
+								type="button"
+								onclick={() => (kbSelectedEntry = item)}
+								class="w-full text-left rounded-xl border p-3.5 transition {kbSelectedEntry?.id === item.id ? 'border-sky-500 bg-slate-900 shadow-lg' : 'border-slate-800 bg-slate-900/60 hover:border-slate-700 hover:bg-slate-900/90'}"
+							>
+								<div class="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+									<div class="flex items-center gap-1.5">
+										<span class="rounded bg-slate-950 px-2 py-0.5 font-mono text-[11px] font-bold text-sky-400 border border-slate-700">
+											{item.id}
+										</span>
+										{#if item.bucket === 'CONTRADICTED'}
+											<span class="rounded bg-rose-500/20 px-2 py-0.5 text-[10px] font-bold text-rose-300 border border-rose-500/40">
+												DEAD END / CONTRADICTED
+											</span>
+										{:else if item.bucket === 'OPEN'}
+											<span class="rounded bg-amber-500/20 px-2 py-0.5 text-[10px] font-bold text-amber-300 border border-amber-500/40">
+												OPEN LOOP / BLINDSPOTS
+											</span>
+										{:else if item.bucket === 'GUARDRAIL'}
+											<span class="rounded bg-rose-500/15 px-2 py-0.5 text-[10px] font-bold text-rose-300 border border-rose-500/30">
+												GUARDRAIL
+											</span>
+										{:else if item.bucket === 'SUPPORTED'}
+											<span class="rounded bg-emerald-500/20 px-2 py-0.5 text-[10px] font-bold text-emerald-300 border border-emerald-500/40">
+												SUPPORTED IN SCOPE
+											</span>
+										{:else}
+											<span class="rounded bg-sky-500/20 px-2 py-0.5 text-[10px] font-bold text-sky-300 border border-sky-500/40">
+												{item.bucket}
+											</span>
+										{/if}
+									</div>
+									<span class="text-[10px] font-mono text-slate-400">
+										{item.strategy_label || item.strategy}
+									</span>
+								</div>
+
+								<div class="text-xs font-bold text-white mb-1">{item.title}</div>
+
+								<div class="flex flex-wrap items-center gap-1.5 text-[10px] font-mono text-slate-400 mb-2">
+									<span class="rounded bg-slate-950 px-1.5 py-0.5 border border-slate-800 text-slate-300">
+										{item.primary_domain}
+									</span>
+									{#if item.secondary_domains?.length}
+										{#each item.secondary_domains as sd}
+											<span class="rounded bg-slate-950/60 px-1.5 py-0.5 border border-slate-800/60 text-slate-400">
+												+{sd}
+											</span>
+										{/each}
+									{/if}
+								</div>
+
+								{#if item.category === 'hypotheses'}
+									<div class="flex items-center gap-3 text-[11px] text-slate-300">
+										<span class="text-emerald-400 font-semibold">Supporting Runs: {item.supporting_runs?.length || 0}</span>
+										<span class="text-rose-400 font-semibold">Contradicting Runs: {item.contradicting_runs?.length || 0}</span>
+									</div>
+									{#if item.failure_reason}
+										<div class="mt-1.5 rounded bg-rose-950/50 border border-rose-800/60 p-2 text-[11px] text-rose-200">
+											<strong>Dead-End Ursache:</strong> {item.failure_reason}
+										</div>
+									{:else if item.open_questions?.length}
+										<div class="mt-1.5 rounded bg-amber-950/40 border border-amber-800/50 p-2 text-[11px] text-amber-200">
+											<strong>Offene Frage:</strong> {item.open_questions[0]}
+										</div>
+									{/if}
+								{:else}
+									<div class="text-[11px] text-slate-300">
+										Abgeleitet aus: <span class="font-mono text-sky-300">{(item.derived_from || []).join(', ')}</span>
+									</div>
+									{#if item.boundary_conditions}
+										<div class="mt-1.5 rounded bg-slate-950 border border-slate-800 p-2 text-[11px] text-slate-300">
+											<strong>Gültigkeitsgrenze:</strong> {item.boundary_conditions}
+										</div>
+									{/if}
+								{/if}
+							</button>
+						{/each}
+
+						{#if kbEntries.length === 0}
+							<div class="rounded-xl border border-dashed border-slate-800 p-8 text-center text-xs text-slate-500">
+								Keine Einträge für diese Filterkombination vorhanden.
+							</div>
+						{/if}
+					</div>
+
+					<!-- Right Column: Dossier & Deep _index.md Inspector -->
+					<div class="lg:col-span-7 rounded-xl border border-slate-800 bg-slate-900/90 p-5 shadow-xl">
+						{#if kbSelectedEntry}
+							<div class="flex flex-wrap items-start justify-between gap-3 border-b border-slate-800 pb-4 mb-4">
+								<div>
+									<div class="flex items-center gap-2 mb-1">
+										<span class="rounded bg-sky-500/20 px-2 py-0.5 font-mono text-xs font-bold text-sky-300 border border-sky-500/30">
+											{kbSelectedEntry.id}
+										</span>
+										<span class="rounded bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-300">
+											{kbSelectedEntry.file_path}
+										</span>
+									</div>
+									<h3 class="text-base font-bold text-white">{kbSelectedEntry.title}</h3>
+								</div>
+
+								<button
+									type="button"
+									onclick={() => (kbShowRawIndex = !kbShowRawIndex)}
+									class="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-sky-300 hover:bg-slate-700 transition"
+								>
+									{kbShowRawIndex ? 'Dossier-Ansicht zeigen' : 'Generierte _index.md prüfen'}
+								</button>
+							</div>
+
+							{#if kbShowRawIndex}
+								<div class="space-y-2">
+									<div class="text-xs font-semibold text-slate-400">
+										Deterministisch aus dem YAML-Frontmatter generierte <code class="text-sky-300">_index.md</code> (Single Source of Truth):
+									</div>
+									<pre class="rounded-lg border border-slate-800 bg-slate-950 p-4 font-mono text-xs text-slate-200 overflow-x-auto whitespace-pre-wrap">{kbSelectedEntry.domain_index_markdown || kbDomainIndexMd || 'Wähle einen Eintrag oder eine Domäne.'}</pre>
+								</div>
+							{:else}
+								<!-- YAML Frontmatter Facts Grid -->
+								<div class="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-lg border border-slate-800 bg-slate-950/80 p-3.5 mb-4 text-xs">
+									<div>
+										<span class="text-[10px] uppercase text-slate-400 block">Strategie & Primär-Domäne</span>
+										<span class="font-semibold text-white">{kbSelectedEntry.strategy_label || kbSelectedEntry.strategy}</span>
+										<span class="font-mono text-sky-400 block">{kbSelectedEntry.primary_domain}</span>
+									</div>
+									<div>
+										<span class="text-[10px] uppercase text-slate-400 block">Getesteter Scope</span>
+										<span class="font-medium text-slate-200">{kbSelectedEntry.tested_scope || 'Nicht spezifiziert'}</span>
+									</div>
+
+									{#if kbSelectedEntry.category === 'hypotheses'}
+										<div>
+											<span class="text-[10px] uppercase text-slate-400 block">Empirische Run-Bilanz</span>
+											<span class="text-emerald-400 font-semibold">
+												Gestützt durch Runs: {(kbSelectedEntry.supporting_runs || []).join(', ') || 'Keine'}
+											</span>
+											<span class="text-rose-400 font-semibold block">
+												Widerlegt durch Runs: {(kbSelectedEntry.contradicting_runs || []).join(', ') || 'Keine'}
+											</span>
+										</div>
+										<div>
+											<span class="text-[10px] uppercase text-slate-400 block">Sekundär-Domänen & Querverweise</span>
+											<span class="font-mono text-slate-300">
+												{(kbSelectedEntry.secondary_domains || []).join(', ') || 'Keine'}
+											</span>
+										</div>
+									{:else}
+										<div>
+											<span class="text-[10px] uppercase text-slate-400 block">Abgeleitet aus Hypothesen (derived_from)</span>
+											<div class="flex flex-wrap gap-1 mt-1">
+												{#each kbSelectedEntry.derived_from || [] as hid}
+													<button
+														type="button"
+														onclick={() => openKnowledgeEntry(hid)}
+														class="rounded bg-sky-500/20 border border-sky-500/40 px-2 py-0.5 font-mono text-[11px] font-bold text-sky-300 hover:bg-sky-500/30"
+													>
+														{hid}
+													</button>
+												{/each}
+											</div>
+										</div>
+										<div>
+											<span class="text-[10px] uppercase text-slate-400 block">Gültigkeitsgrenzen (Boundary Conditions)</span>
+											<span class="text-amber-300">{kbSelectedEntry.boundary_conditions || '-'}</span>
+										</div>
+									{/if}
+								</div>
+
+								{#if kbSelectedEntry.failure_reason}
+									<div class="rounded-lg border border-rose-500/40 bg-rose-950/40 p-3.5 mb-4 text-xs text-rose-200">
+										<div class="font-bold text-rose-300 mb-1">Dead-End / Falsifikations-Grund (Nicht wiederholen!):</div>
+										{kbSelectedEntry.failure_reason}
+									</div>
+								{/if}
+
+								{#if kbSelectedEntry.untested_blindspots?.length}
+									<div class="rounded-lg border border-amber-500/30 bg-amber-950/30 p-3.5 mb-4 text-xs">
+										<div class="font-bold text-amber-300 mb-1">Ungetestete Blindspots & Grenzen:</div>
+										<ul class="list-disc list-inside space-y-1 text-amber-100">
+											{#each kbSelectedEntry.untested_blindspots as bs}
+												<li>{bs}</li>
+											{/each}
+										</ul>
+									</div>
+								{/if}
+
+								{#if kbSelectedEntry.open_questions?.length}
+									<div class="rounded-lg border border-sky-500/30 bg-sky-950/30 p-3.5 mb-4 text-xs">
+										<div class="font-bold text-sky-300 mb-1">Offene Forschungsfragen für Folge-Sessions:</div>
+										<ul class="list-disc list-inside space-y-1 text-sky-100">
+											{#each kbSelectedEntry.open_questions as oq}
+												<li>{oq}</li>
+											{/each}
+										</ul>
+									</div>
+								{/if}
+
+								<div class="rounded-lg border border-slate-800 bg-slate-950 p-4">
+									<div class="text-[10px] uppercase font-bold text-slate-400 mb-2">Markdown Dossier-Inhalt</div>
+									<pre class="font-sans text-xs text-slate-200 whitespace-pre-wrap leading-relaxed">{kbSelectedEntry.body}</pre>
+								</div>
+							{/if}
+						{:else}
+							<div class="p-12 text-center text-xs text-slate-500">
+								Wähle links eine Hypothesen-Akte oder ein Insight aus, um alle Frontmatter-Evidenzen, Blindspots und das generierte Index-Dokument einzusehen.
+							</div>
+						{/if}
+					</div>
 				</div>
 			</div>
 		{:else if activeTab === 'data'}

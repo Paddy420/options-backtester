@@ -2,7 +2,7 @@ import os
 import json
 import logging
 import copy
-from typing import Optional, List, Dict, Any, Callable
+from typing import Optional, List, Dict, Any, Callable, Tuple
 from datetime import datetime
 
 from backtester.agent.models import HypothesisProposal, StrategySynthesis, StrategyCritique
@@ -13,6 +13,8 @@ from backtester.agent.prompts import (
 )
 from backtester.policies.sandbox import PreFlightValidator
 from backtester.experiment_store import ExperimentStore
+from backtester.knowledge_store import KnowledgeStore
+from backtester.strategy_classifier import classify_strategy, get_strategy_label, VALID_DOMAIN_SLUGS
 from backtester.config import BacktestConfig
 from backtester.engine import BacktestEngine
 from backtester.stress_tester import ShockStressTester
@@ -27,13 +29,14 @@ class StrategyAgentOrchestrator:
     Powers conversational strategy discussion, rule synthesis, and the closed-loop autonomous research cycle.
     """
 
-    def __init__(self, api_key: Optional[str] = None, model: str = "gemini-3.8-flash"):
+    def __init__(self, api_key: Optional[str] = None, model: str = "gemini-3.8-flash", kb_store: Optional[KnowledgeStore] = None):
         if api_key is not None:
             self.api_key = api_key
         else:
             self.api_key = os.environ.get("GEMINI_API_KEY")
         self.model = model
         self.client = None
+        self.kb_store = kb_store
 
         if self.api_key:
             try:
@@ -41,6 +44,84 @@ class StrategyAgentOrchestrator:
                 self.client = genai.Client(api_key=self.api_key)
             except Exception as e:
                 logger.warning(f"Could not initialize Google GenAI Client: {e}")
+
+    def _get_kb_store(self, exp_store: Optional[ExperimentStore] = None) -> KnowledgeStore:
+        if self.kb_store is not None:
+            return self.kb_store
+        db_p = exp_store.db_path if exp_store else None
+        kb_dir = None
+        if db_p:
+            abs_db = os.path.abspath(db_p)
+            # If running in an isolated test/temp directory (e.g. pytest tmp_path), isolate KB dir there too
+            if abs_db.startswith("/tmp/") or "pytest" in abs_db:
+                kb_dir = os.path.join(os.path.dirname(abs_db), "knowledge_base")
+        return KnowledgeStore(base_dir=kb_dir, db_path=db_p)
+
+    def search_knowledge(
+        self,
+        strategy: Optional[str] = None,
+        domain: Optional[str] = None,
+        category: Optional[str] = None,
+        bucket: Optional[str] = None,
+        query: Optional[str] = None,
+        include_global: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """Interactive Knowledge Tool: Searches the structured 8-domain Knowledge Base."""
+        return self._get_kb_store().search_entries(
+            strategy=strategy,
+            domain=domain,
+            category=category,
+            bucket=bucket,
+            query=query,
+            include_global=include_global,
+        )
+
+    def read_knowledge_entry(self, entry_id: str, strategy: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """Interactive Knowledge Tool: Reads the full YAML frontmatter and Markdown of Hxxx or Ixxx."""
+        return self._get_kb_store().read_entry(entry_id=entry_id, strategy=strategy)
+
+    def upsert_hypothesis(self, **kwargs) -> Dict[str, Any]:
+        """Interactive Knowledge Tool: Creates or updates an overarching hypothesis dossier (Hxxx)."""
+        return self._get_kb_store().upsert_hypothesis(**kwargs)
+
+    def upsert_insight(self, **kwargs) -> Dict[str, Any]:
+        """Interactive Knowledge Tool: Creates or refines a distilled insight (Ixxx) derived from hypotheses."""
+        return self._get_kb_store().upsert_insight(**kwargs)
+
+    @staticmethod
+    def infer_domains_from_changes(
+        suggested_changes: Optional[Dict[str, Any]],
+        policy_code: Optional[str] = None
+    ) -> Tuple[str, List[str]]:
+        """
+        Deterministically maps parameter overrides to primary_domain and secondary_domains
+        according to our 8-domain architecture (`00` through `07`).
+        """
+        touched = set()
+        changes = suggested_changes or {}
+
+        for k in changes.keys():
+            kl = k.lower()
+            if kl in ("legs", "target_dte", "target_delta", "strike_offset"):
+                touched.add("01_setup_and_legs")
+            elif kl in ("entry_filters", "weekdays", "custom_entry_rules", "min_entry_premium", "sma_period", "atr_period", "distance_to_sma_atr_min", "distance_to_sma_atr_max"):
+                touched.add("02_entry_and_filters")
+            elif kl in ("exit_rules", "roll_rules", "profit_target_pct", "stop_loss_pct", "dte_limit", "custom_exit_rules"):
+                touched.add("03_exit_and_rolling")
+            elif kl in ("sizing_mode", "risk_pct", "margin_mode", "max_margin_usage_pct", "slippage", "initial_capital"):
+                touched.add("04_sizing_and_risk")
+            elif kl in ("policy_code",):
+                touched.add("06_custom_policy")
+
+        if policy_code:
+            touched.add("06_custom_policy")
+
+        sorted_doms = sorted(list(touched))
+        if len(sorted_doms) == 0:
+            return "00_strategy_general", []
+        if len(sorted_doms) == 1:
+            return sorted_doms[0], []
+        return "07_multi_factor", sorted_doms
 
     def is_live(self) -> bool:
         return self.client is not None
@@ -198,10 +279,13 @@ Return your response in clear markdown format.
         parent_hypothesis: Optional[Dict[str, Any]] = None,
         previous_metrics: Optional[Dict[str, Any]] = None,
         base_config: Optional[Dict[str, Any]] = None,
-        focus_areas: Optional[List[str]] = None
+        focus_areas: Optional[List[str]] = None,
+        knowledge_context: Optional[str] = None,
+        session_history: Optional[List[Dict[str, Any]]] = None
     ) -> HypothesisProposal:
         """
-        Formulates an economic hypothesis based on the research objective, baseline strategy, and previous run results.
+        Formulates an economic hypothesis based on the research objective, baseline strategy,
+        prior Knowledge Base entries (Dead-Ends & Open-Loops First), and full session run history.
         """
         prompt = HYPOTHESIS_GENERATION_PROMPT.format(
             goal=goal,
@@ -210,7 +294,29 @@ Return your response in clear markdown format.
             parent_hypothesis=json.dumps(parent_hypothesis or {}, default=str),
             previous_metrics=json.dumps(previous_metrics or {}, default=str)
         )
-        prompt += "\nOutput JSON matching format: {\"hypothesis_text\": \"...\", \"economic_rationale\": \"...\", \"suggested_changes\": {...}}"
+        if knowledge_context:
+            prompt += f"\n\nPrior Knowledge Base Context (Dead-Ends & Open Explorations First - DO NOT repeat Dead Ends; build upon Open Questions):\n{knowledge_context}\n"
+        if session_history:
+            compact_hist = [
+                {
+                    "iteration": r.get("iteration"),
+                    "hypothesis": r.get("hypothesis"),
+                    "mutations": r.get("mutations"),
+                    "sharpe_ratio": r.get("sharpe_ratio"),
+                    "cagr": r.get("cagr"),
+                    "max_drawdown_pct": r.get("max_drawdown_pct"),
+                    "verdict": r.get("verdict"),
+                }
+                for r in session_history
+            ]
+            prompt += f"\nAll Runs in Current Session So Far:\n{json.dumps(compact_hist, indent=2, default=str)}\n"
+
+        prompt += (
+            "\nOutput JSON matching format: "
+            "{\"hypothesis_text\": \"...\", \"economic_rationale\": \"...\", "
+            "\"suggested_changes\": {...}, \"kb_hypothesis_id\": \"H001 or NEW\", "
+            "\"kb_hypothesis_title\": \"...\", \"primary_domain\": \"01_setup_and_legs\", \"secondary_domains\": []}"
+        )
 
         raw_resp = self._call_gemini(prompt)
         try:
@@ -399,6 +505,7 @@ Output JSON matching:
         Baseline Run (optional) -> Hypothesize -> Synthesize/Validate -> Backtest & Stress Test -> Critique -> Persist -> Iterate
         """
         exp_store = store or ExperimentStore()
+        kb_store = self._get_kb_store(exp_store)
         stress_tester = ShockStressTester()
         history_results = []
 
@@ -408,9 +515,32 @@ Output JSON matching:
         last_hypothesis = None
         baseline_metrics = None
 
+        base_strat_slug, base_strat_label = classify_strategy(base_config_dict)
+        session_kb_hypo_id: Optional[str] = None
+
+        # Phase 1: Retrieve relevant deep domain indexes (Dead-Ends & Open-Loops First)
+        kb_retrieval = kb_store.get_relevant_context_for_sweep(
+            strategy=base_strat_slug,
+            focus_areas=focus_areas,
+            max_detailed_files=3
+        )
+        kb_context_str = kb_retrieval.get("deep_indexes_markdown", "")
+        for entry in kb_retrieval.get("selected_entries", []):
+            kb_context_str += (
+                f"\n\n### Detailed File [{entry.get('id')}] {entry.get('title')} ({entry.get('bucket')}):\n"
+                f"Scope: {entry.get('tested_scope')}\n"
+                f"Open Questions: {entry.get('open_questions')}\n"
+                f"Untested Blindspots: {entry.get('untested_blindspots')}\n"
+                f"{entry.get('body', '')[:800]}"
+            )
+            # If there is an open exploration matching the strategy, allow seamless continuation
+            if session_kb_hypo_id is None and entry.get("category") == "hypotheses" and entry.get("bucket") == "OPEN":
+                if goal and any(w in str(entry.get("title", "")).lower() for w in goal.lower().split() if len(w) > 4):
+                    session_kb_hypo_id = entry.get("id")
+
         # 0. Optional Baseline Benchmark Execution
         if include_baseline:
-            strat_name = base_config_dict.get("strategy_name") or "Ausgangs-Strategie"
+            strat_name = base_config_dict.get("strategy_name") or base_strat_label or "Ausgangs-Strategie"
             if progress_callback:
                 progress_callback({
                     "iteration": 0,
@@ -467,6 +597,8 @@ Output JSON matching:
                 "iteration": 0,
                 "hypothesis_id": baseline_hypo_id,
                 "run_id": baseline_run_id,
+                "strategy_type": base_strat_slug,
+                "strategy_label": base_strat_label,
                 "hypothesis": f"Ausgangs-Strategie: {strat_name}",
                 "rationale": "Unveränderte Ausgangskonfiguration als Referenzpunkt für alle Mutationen.",
                 "sharpe_ratio": baseline_metrics.get("sharpe_ratio", 0.0),
@@ -501,13 +633,15 @@ Output JSON matching:
             if progress_callback:
                 progress_callback(step_info)
 
-            # 1. Hypothesize
+            # 1. Hypothesize (with Knowledge Base context & full session run history)
             hypo = self.generate_hypothesis(
                 goal=goal,
                 parent_hypothesis={"text": last_hypothesis.hypothesis_text} if last_hypothesis else None,
                 previous_metrics=last_metrics,
                 base_config=base_config_dict,
-                focus_areas=focus_areas
+                focus_areas=focus_areas,
+                knowledge_context=kb_context_str,
+                session_history=history_results
             )
             hypo_id = exp_store.save_hypothesis(
                 session_id=session_id,
@@ -557,6 +691,12 @@ Output JSON matching:
                     active_cfg_dict[k] = v
             if synthesis.policy_code:
                 active_cfg_dict["policy_code"] = synthesis.policy_code
+
+            # Run-level strategy classification (detects mid-sweep leg mutations!)
+            run_strat_slug, run_strat_label = classify_strategy(active_cfg_dict)
+            inferred_prim, inferred_sec = self.infer_domains_from_changes(synthesis.config_overrides, synthesis.policy_code)
+            prim_domain = hypo.primary_domain if (hypo.primary_domain and hypo.primary_domain != "00_strategy_general") else inferred_prim
+            sec_domains = sorted(list(set((hypo.secondary_domains or []) + inferred_sec)))
 
             # 3. Deterministic Backtest Execution
             if progress_callback:
@@ -633,17 +773,83 @@ Output JSON matching:
                     "win_rate": round(metrics.get("win_rate", 0.0) - baseline_metrics.get("win_rate", 0.0), 3)
                 }
 
+            # Phase 3: Update overarching Knowledge Base Hypothesis Dossier (Hxxx)
+            verdict_str = critique.verdict if "error" not in metrics else "FAILED"
+            is_supported = (
+                critique.supports_hypothesis
+                if critique.supports_hypothesis is not None
+                else (verdict_str == "PROMISING" or (delta_vs_baseline and delta_vs_baseline["sharpe"] > 0 and "error" not in metrics))
+            )
+            target_kb_id = (
+                hypo.kb_hypothesis_id
+                if (hypo.kb_hypothesis_id and hypo.kb_hypothesis_id.upper().startswith("H"))
+                else session_kb_hypo_id
+            )
+            sym = active_cfg_dict.get("symbol", "SPX")
+            s_dt = active_cfg_dict.get("start_date", "")
+            e_dt = active_cfg_dict.get("end_date", "")
+            scope_str = f"{sym} ({s_dt} to {e_dt})"
+            rel_strats = [base_strat_slug] if run_strat_slug != base_strat_slug else []
+
+            failure_note = None
+            if not is_supported and verdict_str == "FAILED":
+                failure_note = critique.failure_reason or (critique.weaknesses[0] if critique.weaknesses else critique.loss_clusters_analysis)
+
+            open_q = list(critique.open_questions or [])
+            if not open_q and critique.next_hypotheses:
+                open_q = [nh.hypothesis_text for nh in critique.next_hypotheses[:2]]
+
+            blindspots = list(critique.untested_blindspots or [])
+            if not blindspots and not shock_results:
+                blindspots = ["Multi-Regime Shock Stress Verification (2020/2022)"]
+
+            try:
+                kb_entry = kb_store.upsert_hypothesis(
+                    entry_id=target_kb_id,
+                    strategy=run_strat_slug,
+                    title=hypo.kb_hypothesis_title or goal[:70] or hypo.hypothesis_text[:70],
+                    primary_domain=prim_domain,
+                    secondary_domains=sec_domains,
+                    related_strategies=rel_strats,
+                    supporting_runs=[run_id] if is_supported else [],
+                    contradicting_runs=[] if is_supported else [run_id],
+                    tested_scope=scope_str,
+                    key_finding=f"Sharpe {metrics.get('sharpe_ratio', 0.0):.2f}, CAGR {metrics.get('cagr', 0.0):.1f}%, MaxDD {metrics.get('max_drawdown_pct', 0.0):.1f}%. {critique.loss_clusters_analysis}",
+                    failure_reason=failure_note,
+                    untested_blindspots=blindspots,
+                    open_questions=open_q,
+                    body=(
+                        f"# {hypo.kb_hypothesis_title or hypo.hypothesis_text}\n\n"
+                        f"## Economic Rationale\n{hypo.economic_rationale}\n\n"
+                        f"## Latest Empirical Observation (Run #{run_id})\n"
+                        f"- **Verdict**: {verdict_str}\n"
+                        f"- **Sharpe Ratio**: {metrics.get('sharpe_ratio', 0.0):.2f}\n"
+                        f"- **CAGR**: {metrics.get('cagr', 0.0):.2f}%\n"
+                        f"- **Max Drawdown**: {metrics.get('max_drawdown_pct', 0.0):.2f}%\n"
+                        f"- **Critique**: {critique.loss_clusters_analysis}\n"
+                    )
+                )
+                session_kb_hypo_id = kb_entry["id"]
+                exp_store.link_kb_hypothesis(hypo_id, session_kb_hypo_id)
+            except Exception as kb_err:
+                logger.warning(f"Failed to update KB hypothesis dossier: {kb_err}")
+
             result_summary = {
                 "iteration": iteration + 1,
                 "hypothesis_id": hypo_id,
+                "kb_hypothesis_id": session_kb_hypo_id,
                 "run_id": run_id,
+                "strategy_type": run_strat_slug,
+                "strategy_label": run_strat_label,
+                "primary_domain": prim_domain,
+                "secondary_domains": sec_domains,
                 "hypothesis": hypo.hypothesis_text,
                 "rationale": hypo.economic_rationale,
                 "sharpe_ratio": metrics.get("sharpe_ratio", 0.0),
                 "cagr": metrics.get("cagr", 0.0),
                 "max_drawdown_pct": metrics.get("max_drawdown_pct", 0.0),
                 "win_rate": metrics.get("win_rate", 0.0),
-                "verdict": critique.verdict if "error" not in metrics else "FAILED",
+                "verdict": verdict_str,
                 "error": metrics.get("error"),
                 "policy_synthesized": synthesis.policy_code is not None,
                 "config": active_cfg_dict,
@@ -673,6 +879,36 @@ Output JSON matching:
                         best_run["is_best_in_session"] = True
                     except Exception as e:
                         logger.warning(f"Could not mark best run {best_run_id}: {e}")
+
+                # If the session produced a clear finding or guardrail in the KB dossier, distill/update an Insight
+                if session_kb_hypo_id:
+                    try:
+                        dossier = kb_store.read_entry(session_kb_hypo_id)
+                        if dossier:
+                            supp_cnt = len(dossier.get("supporting_runs") or [])
+                            contra_cnt = len(dossier.get("contradicting_runs") or [])
+                            if supp_cnt >= 2 or contra_cnt >= 2:
+                                is_guardrail = contra_cnt > supp_cnt
+                                kb_store.upsert_insight(
+                                    strategy=dossier["strategy"],
+                                    title=f"{'Guardrail: Avoid ' if is_guardrail else 'Distilled Finding: '}{dossier['title']}",
+                                    derived_from=[session_kb_hypo_id],
+                                    primary_domain=dossier["primary_domain"],
+                                    secondary_domains=dossier.get("secondary_domains") or [],
+                                    related_strategies=dossier.get("related_strategies") or [],
+                                    insight_type="GUARDRAIL" if is_guardrail else "RULE",
+                                    supporting_runs_count=supp_cnt + contra_cnt,
+                                    tested_scope=dossier.get("tested_scope", ""),
+                                    boundary_conditions=dossier.get("failure_reason") or "; ".join(dossier.get("untested_blindspots") or []),
+                                    body=(
+                                        f"# {dossier['title']}\n\n"
+                                        f"Derived from Hypothesis `{session_kb_hypo_id}` "
+                                        f"(Supporting runs: {supp_cnt}, Contradicting runs: {contra_cnt}).\n\n"
+                                        f"## Core Takeaway\n{dossier.get('key_finding', '')}\n"
+                                    )
+                                )
+                    except Exception as ins_err:
+                        logger.warning(f"Could not distill insight for {session_kb_hypo_id}: {ins_err}")
 
         exp_store.update_session_status(session_id, "COMPLETED")
         if progress_callback:

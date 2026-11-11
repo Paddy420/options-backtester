@@ -3,6 +3,7 @@ import sqlite3
 import json
 from datetime import datetime, date
 from typing import Optional, List, Dict, Any
+from backtester.strategy_classifier import classify_strategy, get_strategy_label
 
 class ExperimentStore:
     """
@@ -132,9 +133,38 @@ class ExperimentStore:
             """)
 
             # Self-healing migrations for existing stores:
-            # 1. Add is_best_in_session column if not present
+            # 1. Add is_best_in_session, strategy_type, and kb_hypothesis_id columns if not present
             try:
                 cursor.execute("ALTER TABLE run_metrics ADD COLUMN is_best_in_session INTEGER DEFAULT 0")
+            except Exception:
+                pass
+
+            try:
+                cursor.execute("ALTER TABLE strategy_configs ADD COLUMN strategy_type TEXT DEFAULT 'custom'")
+            except Exception:
+                pass
+
+            try:
+                cursor.execute("ALTER TABLE hypotheses ADD COLUMN kb_hypothesis_id TEXT")
+            except Exception:
+                pass
+
+            # Backfill strategy_type from config_json for existing records
+            try:
+                rows = cursor.execute(
+                    "SELECT id, config_json FROM strategy_configs WHERE strategy_type IS NULL OR strategy_type = 'custom' OR strategy_type = ''"
+                ).fetchall()
+                for row in rows:
+                    try:
+                        cfg_data = json.loads(row["config_json"])
+                        slug, _ = classify_strategy(cfg_data)
+                        if slug != "custom":
+                            cursor.execute(
+                                "UPDATE strategy_configs SET strategy_type = ? WHERE id = ?",
+                                (slug, row["id"])
+                            )
+                    except Exception:
+                        pass
             except Exception:
                 pass
 
@@ -196,17 +226,26 @@ class ExperimentStore:
         rationale: str = "",
         parent_id: Optional[str] = None,
         generation: int = 0,
-        hypo_id: Optional[str] = None
+        hypo_id: Optional[str] = None,
+        kb_hypothesis_id: Optional[str] = None
     ) -> str:
         h_id = hypo_id or f"hypo_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')[:21]}"
         with self._get_connection() as conn:
             conn.execute(
-                """INSERT INTO hypotheses (id, session_id, parent_id, hypothesis_text, economic_rationale, generation)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
-                (h_id, session_id, parent_id, hypothesis_text, rationale, generation)
+                """INSERT INTO hypotheses (id, session_id, parent_id, hypothesis_text, economic_rationale, generation, kb_hypothesis_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (h_id, session_id, parent_id, hypothesis_text, rationale, generation, kb_hypothesis_id)
             )
             conn.commit()
         return h_id
+
+    def link_kb_hypothesis(self, hypothesis_id: str, kb_hypothesis_id: str):
+        with self._get_connection() as conn:
+            conn.execute(
+                "UPDATE hypotheses SET kb_hypothesis_id = ? WHERE id = ?",
+                (kb_hypothesis_id, hypothesis_id)
+            )
+            conn.commit()
 
     def save_run_result(
         self,
@@ -217,13 +256,14 @@ class ExperimentStore:
         closed_trades: List[Any],
         shock_results: Optional[List[dict]] = None
     ) -> int:
+        strat_slug, _ = classify_strategy(config_dict)
         with self._get_connection() as conn:
             cursor = conn.cursor()
 
-            # 1. Save Strategy Config
+            # 1. Save Strategy Config with run-exact strategy_type classification
             cursor.execute(
-                "INSERT INTO strategy_configs (hypothesis_id, config_json, policy_code) VALUES (?, ?, ?)",
-                (hypothesis_id, json.dumps(config_dict, default=str), policy_code)
+                "INSERT INTO strategy_configs (hypothesis_id, config_json, policy_code, strategy_type) VALUES (?, ?, ?, ?)",
+                (hypothesis_id, json.dumps(config_dict, default=str), policy_code, strat_slug)
             )
 
             # 2. Save Metrics
@@ -338,20 +378,18 @@ class ExperimentStore:
         metric: str = "sharpe_ratio",
         limit: int = 50,
         source: Optional[str] = "all",
-        best_only: bool = False
+        best_only: bool = False,
+        strategy: Optional[str] = "all"
     ) -> List[Dict[str, Any]]:
         valid_metrics = {"sharpe_ratio", "cagr", "total_return_pct", "win_rate", "max_drawdown_pct"}
         sort_col = metric if metric in valid_metrics else "sharpe_ratio"
         if sort_col == "max_drawdown_pct":
-            # For "lowest drawdown", mildest loss (closest to 0%) is best.
-            # Real drawdowns are negative percentages (e.g. -5% is better than -50%).
-            # ABS(r.max_drawdown_pct) ASC orders smallest loss first (0%, -1%, -5%, -50%).
-            # Strategies with actual trades are prioritized over inactive (0 trades) runs.
             order_clause = "CASE WHEN COALESCE(r.total_trades, 0) > 0 THEN 0 ELSE 1 END ASC, ABS(r.max_drawdown_pct) ASC NULLS LAST"
         else:
             order_clause = f"r.{sort_col} DESC NULLS LAST"
 
         where_clauses = []
+        params: List[Any] = []
         if source == "lab":
             where_clauses.append("h.session_id != 'studio_manual'")
         elif source == "studio":
@@ -360,14 +398,21 @@ class ExperimentStore:
         if best_only:
             where_clauses.append("(COALESCE(r.is_best_in_session, 0) = 1 OR h.session_id = 'studio_manual')")
 
+        if strategy and strategy != "all":
+            where_clauses.append("COALESCE(sc.strategy_type, 'custom') = ?")
+            params.append(strategy)
+
         where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+        params.append(limit)
 
         query = f"""
             SELECT h.id as hypothesis_id, h.id, h.session_id, h.hypothesis_text, h.economic_rationale, h.generation, h.created_at,
+                   h.kb_hypothesis_id,
                    s.goal_prompt as session_goal,
                    CASE WHEN h.session_id = 'studio_manual' THEN 'STUDIO' ELSE 'LAB' END as source,
                    r.id as run_id, r.sharpe_ratio, r.cagr, r.total_return_pct, r.max_drawdown_pct, r.win_rate, r.total_trades,
                    COALESCE(r.is_best_in_session, 0) as is_best_in_session,
+                   COALESCE(sc.strategy_type, 'custom') as strategy_type,
                    sc.config_json, sc.policy_code
             FROM hypotheses h
             JOIN run_metrics r ON h.id = r.hypothesis_id
@@ -379,8 +424,14 @@ class ExperimentStore:
         """
         with self._get_connection() as conn:
             cursor = conn.cursor()
-            rows = cursor.execute(query, (limit,)).fetchall()
-            return [dict(row) for row in rows]
+            rows = cursor.execute(query, tuple(params)).fetchall()
+            result = []
+            for row in rows:
+                d = dict(row)
+                st = d.get("strategy_type") or "custom"
+                d["strategy_label"] = get_strategy_label(st)
+                result.append(d)
+            return result
 
     def get_hypothesis_lineage(self, hypothesis_id: str) -> List[Dict[str, Any]]:
         """Traverses backwards up the parent chain to inspect mutation history."""
