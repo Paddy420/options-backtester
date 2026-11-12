@@ -600,6 +600,76 @@ class TestAgentOrchestrator(unittest.TestCase):
             row = conn.execute("SELECT status FROM sessions WHERE id = ?", (s_id,)).fetchone()
             self.assertEqual(row["status"], "CANCELLED")
 
+    def test_leaderboard_context_injection_in_discuss_and_hypothesis(self):
+        # 1. Save a sample run in ExperimentStore
+        h_id = self.store.save_hypothesis(
+            session_id="studio_manual",
+            hypothesis_text="Studio Baseline: 45 DTE 25-pt Put Spread",
+            rationale="Manual benchmark run in studio",
+            parent_id=None,
+            generation=0
+        )
+        cfg_sample = {
+            "initial_capital": 100000.0,
+            "legs": [
+                {"action": "SELL", "option_type": "P", "target_delta": 0.16, "target_dte": 45, "contracts": 1},
+                {"action": "BUY", "option_type": "P", "strike_offset": -25.0, "target_dte": 45, "contracts": 1}
+            ],
+            "exit_rules": {"profit_target_pct": 0.50, "stop_loss_pct": 2.0}
+        }
+        self.store.save_run_result(
+            hypothesis_id=h_id,
+            config_dict=cfg_sample,
+            policy_code=None,
+            metrics={"sharpe_ratio": 1.75, "cagr": 22.4, "max_drawdown_pct": 6.8, "win_rate": 0.85, "total_trades": 40},
+            closed_trades=[],
+            shock_results=[]
+        )
+
+        # 2. Verify get_leaderboard_context formats properly
+        lb_ctx = self.orchestrator.get_leaderboard_context(
+            strategy="put_credit_spread",
+            exp_store=self.store,
+            limit=3
+        )
+        self.assertIn("1.75", lb_ctx)
+        self.assertIn("22.4%", lb_ctx)
+        self.assertIn("45 DTE", lb_ctx)
+        self.assertIn("Offset -25.0 Pt", lb_ctx)
+        self.assertIn("PT 50%", lb_ctx)
+
+        # 3. Verify discuss_strategy includes leaderboard context in prompt
+        captured_prompts = []
+        orig_call = self.orchestrator._call_gemini
+        self.orchestrator._call_gemini = lambda p: captured_prompts.append(p) or "Empfehlung..."
+        try:
+            self.orchestrator.discuss_strategy(
+                user_message="Wie können wir den Spread weiter optimieren?",
+                current_config=cfg_sample,
+                exp_store=self.store
+            )
+            self.assertEqual(len(captured_prompts), 1)
+            self.assertIn("Prior Leaderboard Benchmarks", captured_prompts[0])
+            self.assertIn("1.75", captured_prompts[0])
+        finally:
+            self.orchestrator._call_gemini = orig_call
+
+        # 4. Verify generate_hypothesis passes leaderboard_context into prompt
+        captured_hypo_prompts = []
+        orig_invoke = self.orchestrator._invoke_gemini
+        self.orchestrator._invoke_gemini = lambda p, **kw: captured_hypo_prompts.append(p) or "{}"
+        try:
+            self.orchestrator.generate_hypothesis(
+                goal="Beat the current benchmark Sharpe",
+                base_config=cfg_sample,
+                leaderboard_context=lb_ctx
+            )
+            self.assertEqual(len(captured_hypo_prompts), 1)
+            self.assertIn("Historical Benchmark Runs on Leaderboard", captured_hypo_prompts[0])
+            self.assertIn("1.75", captured_hypo_prompts[0])
+        finally:
+            self.orchestrator._invoke_gemini = orig_invoke
+
 
 if __name__ == "__main__":
     unittest.main()

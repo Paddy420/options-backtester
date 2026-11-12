@@ -31,7 +31,13 @@ class StrategyAgentOrchestrator:
     Powers conversational strategy discussion, rule synthesis, and the closed-loop autonomous research cycle.
     """
 
-    def __init__(self, api_key: Optional[str] = None, model: str = "gemini-3.8-flash", kb_store: Optional[KnowledgeStore] = None):
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        model: str = "gemini-3.8-flash",
+        kb_store: Optional[KnowledgeStore] = None,
+        exp_store: Optional[ExperimentStore] = None,
+    ):
         if api_key is not None:
             self.api_key = api_key
         else:
@@ -39,6 +45,7 @@ class StrategyAgentOrchestrator:
         self.model = os.environ.get("GEMINI_MODEL", model)
         self.client = None
         self.kb_store = kb_store
+        self.exp_store = exp_store
         self.last_api_error: Optional[str] = None
 
         if self.api_key:
@@ -52,7 +59,7 @@ class StrategyAgentOrchestrator:
     def _get_kb_store(self, exp_store: Optional[ExperimentStore] = None) -> KnowledgeStore:
         if self.kb_store is not None:
             return self.kb_store
-        db_p = exp_store.db_path if exp_store else None
+        db_p = exp_store.db_path if exp_store else (self.exp_store.db_path if self.exp_store else None)
         kb_dir = None
         if db_p:
             abs_db = os.path.abspath(db_p)
@@ -60,6 +67,122 @@ class StrategyAgentOrchestrator:
             if abs_db.startswith("/tmp/") or "pytest" in abs_db:
                 kb_dir = os.path.join(os.path.dirname(abs_db), "knowledge_base")
         return KnowledgeStore(base_dir=kb_dir, db_path=db_p)
+
+    def _get_exp_store(self, exp_store: Optional[ExperimentStore] = None) -> ExperimentStore:
+        if exp_store is not None:
+            return exp_store
+        if self.exp_store is not None:
+            return self.exp_store
+        return ExperimentStore()
+
+    def get_leaderboard_context(
+        self,
+        strategy: Optional[str] = None,
+        exp_store: Optional[ExperimentStore] = None,
+        limit: int = 5,
+    ) -> str:
+        """
+        Retrieves top historical backtest runs from ExperimentStore (Studio & Lab)
+        to ground conversational discussions and hypothesis generation in actual empirical benchmarks.
+        """
+        try:
+            store = self._get_exp_store(exp_store)
+            strat_filter = strategy if (strategy and strategy != "all") else "all"
+            rows = store.get_top_hypotheses(metric="sharpe_ratio", limit=limit, strategy=strat_filter)
+            if not rows and strat_filter != "all":
+                # Fallback to general top runs if strategy-specific is empty
+                rows = store.get_top_hypotheses(metric="sharpe_ratio", limit=limit, strategy="all")
+
+            if not rows:
+                return "Keine bisherigen Runs auf dem Leaderboard gefunden."
+
+            strat_title = strategy or "alle Strategien"
+            lines = [f"Bisherige Top-Runs / Benchmarks (Leaderboard für '{strat_title}'):"]
+            for idx, r in enumerate(rows, 1):
+                run_id = r.get("run_id") or r.get("id") or "?"
+                source = r.get("source") or ("STUDIO" if r.get("session_id") == "studio_manual" else "LAB")
+                gen = r.get("generation")
+                gen_str = f" (Gen {gen})" if source == "LAB" and gen is not None else ""
+
+                sharpe = r.get("sharpe_ratio")
+                sharpe_str = f"{sharpe:.2f}" if isinstance(sharpe, (int, float)) else "N/A"
+                cagr = r.get("cagr")
+                cagr_str = f"{cagr:.1f}%" if isinstance(cagr, (int, float)) else "N/A"
+                max_dd = r.get("max_drawdown_pct")
+                max_dd_str = f"{max_dd:.1f}%" if isinstance(max_dd, (int, float)) else "N/A"
+                win_rate = r.get("win_rate")
+                if isinstance(win_rate, (int, float)):
+                    wr_val = win_rate if win_rate > 1 else win_rate * 100
+                    win_rate_str = f"{wr_val:.0f}%"
+                else:
+                    win_rate_str = "N/A"
+                trades = r.get("total_trades", "-")
+
+                desc = r.get("hypothesis_text") or "Standard Setup"
+                start_d = r.get("start_date") or ""
+                end_d = r.get("end_date") or ""
+                period_str = f" | {start_d} bis {end_d}" if start_d and end_d else ""
+
+                # Extract key setup parameter snapshot from config_json if available
+                setup_parts = []
+                cfg = {}
+                if "config_json" in r and r["config_json"]:
+                    try:
+                        cfg = json.loads(r["config_json"]) if isinstance(r["config_json"], str) else r["config_json"]
+                    except Exception:
+                        pass
+                elif "config" in r and isinstance(r["config"], dict):
+                    cfg = r["config"]
+
+                if isinstance(cfg, dict) and cfg:
+                    legs = cfg.get("legs", [])
+                    if isinstance(legs, list) and legs:
+                        anchor = legs[0]
+                        tdte = anchor.get("target_dte")
+                        tdelta = anchor.get("target_delta")
+                        if tdte is not None:
+                            setup_parts.append(f"{tdte} DTE")
+                        if tdelta is not None:
+                            setup_parts.append(f"Delta {tdelta}")
+                        if len(legs) > 1 and legs[1].get("strike_offset") is not None:
+                            setup_parts.append(f"Offset {legs[1]['strike_offset']} Pt")
+
+                    exit_rules = cfg.get("exit_rules", {})
+                    if isinstance(exit_rules, dict):
+                        pt = exit_rules.get("profit_target_pct") or cfg.get("profit_target_pct")
+                        sl = exit_rules.get("stop_loss_pct") or cfg.get("stop_loss_pct")
+                        dte_lim = exit_rules.get("dte_limit") or cfg.get("dte_limit")
+                    else:
+                        pt = cfg.get("profit_target_pct")
+                        sl = cfg.get("stop_loss_pct")
+                        dte_lim = cfg.get("dte_limit")
+
+                    if pt is not None:
+                        setup_parts.append(f"PT {int(pt * 100 if pt <= 1 else pt)}%")
+                    if sl is not None:
+                        setup_parts.append(f"SL {int(sl * 100 if sl <= 1 else sl)}%")
+                    if dte_lim is not None:
+                        setup_parts.append(f"Exit-DTE {dte_lim}")
+
+                    cer = None
+                    if isinstance(cfg.get("entry_filters"), dict):
+                        cer = cfg["entry_filters"].get("custom_entry_rules")
+                    if not cer:
+                        cer = cfg.get("custom_entry_rules")
+                    if cer and isinstance(cer, list) and len(cer) > 0:
+                        setup_parts.append(f"Filter: {', '.join(str(c) for c in cer[:2])}")
+
+                setup_summary = f" [Setup: {', '.join(setup_parts)}]" if setup_parts else ""
+
+                lines.append(
+                    f"{idx}. Run #{run_id} ({source}{gen_str}{period_str}): "
+                    f"Sharpe {sharpe_str}, CAGR {cagr_str}, MaxDD {max_dd_str}, WinRate {win_rate_str} ({trades} Trades)"
+                    f"{setup_summary} - \"{desc}\""
+                )
+            return "\n".join(lines)
+        except Exception as e:
+            logger.debug(f"Could not build leaderboard context: {e}")
+            return ""
 
     def search_knowledge(
         self,
@@ -360,7 +483,8 @@ class StrategyAgentOrchestrator:
         self,
         user_message: str,
         current_config: Dict[str, Any],
-        chat_history: Optional[List[Dict[str, str]]] = None
+        chat_history: Optional[List[Dict[str, str]]] = None,
+        exp_store: Optional[ExperimentStore] = None
     ) -> Dict[str, Any]:
         """
         Conversational entry point for discussing strategies and translating user ideas into logic.
@@ -373,11 +497,21 @@ class StrategyAgentOrchestrator:
                 text = msg.get("content", "")
                 history_str += f"{role.upper()}: {text}\n"
 
+        strat_slug, _ = classify_strategy(current_config)
+
+        # Retrieve relevant Leaderboard Benchmarks (historical top runs) for current strategy
+        leaderboard_section = ""
+        try:
+            lb_text = self.get_leaderboard_context(strategy=strat_slug, exp_store=exp_store, limit=5)
+            if lb_text and "Keine bisherigen Runs" not in lb_text:
+                leaderboard_section = f"\nPrior Leaderboard Benchmarks ({strat_slug} & Studio/Lab Top Runs):\n{lb_text}\n"
+        except Exception as lb_err:
+            logger.debug(f"Could not attach Leaderboard context to discuss_strategy: {lb_err}")
+
         # Retrieve relevant Knowledge Base context (Dead-Ends, Guardrails & Open Explorations) for current strategy
         kb_section = ""
         try:
-            strat_slug, _ = classify_strategy(current_config)
-            kb = self._get_kb_store()
+            kb = self._get_kb_store(exp_store)
             kb_ctx = kb.get_relevant_context_for_sweep(strategy=strat_slug, max_detailed_files=2)
             deep_idx = kb_ctx.get("deep_indexes_markdown", "")
             if deep_idx and "No prior knowledge entries" not in deep_idx:
@@ -388,6 +522,7 @@ class StrategyAgentOrchestrator:
         prompt = f"""
 Current Strategy Configuration:
 {json.dumps(current_config, indent=2, default=str)}
+{leaderboard_section}
 {kb_section}
 Recent Conversation:
 {history_str}
@@ -396,7 +531,7 @@ User Instruction / Question:
 {user_message}
 
 Task:
-1. Provide a sharp, quantitative answer addressing the user's trading logic (and reference prior Knowledge Base findings/guardrails if applicable).
+1. Provide a sharp, quantitative answer addressing the user's trading logic (and reference prior Leaderboard benchmark runs and Knowledge Base findings/guardrails if applicable).
 2. If you suggest changing or setting specific strategy parameters (e.g. target_dte, target_delta, strike_offset, initial_capital, risk_pct, sizing_mode, margin_mode, max_margin_usage_pct, earn_interest, custom_entry_rules, custom_exit_rules, profit_target_pct, stop_loss_pct, dte_limit, weekdays, legs, roll_rules), output a JSON block with tag ```json:parameters
 {{
   "field_name": new_value
@@ -473,11 +608,13 @@ Return your response in clear markdown format.
         base_config: Optional[Dict[str, Any]] = None,
         focus_areas: Optional[List[str]] = None,
         knowledge_context: Optional[str] = None,
-        session_history: Optional[List[Dict[str, Any]]] = None
+        session_history: Optional[List[Dict[str, Any]]] = None,
+        leaderboard_context: Optional[str] = None,
     ) -> HypothesisProposal:
         """
         Formulates an economic hypothesis based on the research objective, baseline strategy,
-        prior Knowledge Base entries (Dead-Ends & Open-Loops First), and full session run history.
+        prior Leaderboard benchmarks (Studio & Lab), prior Knowledge Base entries (Dead-Ends & Open-Loops First),
+        and full session run history.
         """
         prompt = HYPOTHESIS_GENERATION_PROMPT.format(
             goal=goal,
@@ -486,6 +623,8 @@ Return your response in clear markdown format.
             parent_hypothesis=json.dumps(parent_hypothesis or {}, default=str),
             previous_metrics=json.dumps(previous_metrics or {}, default=str)
         )
+        if leaderboard_context:
+            prompt += f"\n\nHistorical Benchmark Runs on Leaderboard (Top prior performers from Studio & Lab — learn from their setups and seek to beat them):\n{leaderboard_context}\n"
         if knowledge_context:
             prompt += f"\n\nPrior Knowledge Base Context (Dead-Ends & Open Explorations First - DO NOT repeat Dead Ends; build upon Open Questions):\n{knowledge_context}\n"
         if session_history:
@@ -752,6 +891,15 @@ Output JSON matching:
         base_strat_slug, base_strat_label = classify_strategy(base_config_dict)
         session_kb_hypo_by_strategy: Dict[str, str] = {}
 
+        # Leaderboard Context (Top historical benchmarks across Studio & Lab for this strategy)
+        leaderboard_context_str = ""
+        try:
+            lb_text = self.get_leaderboard_context(strategy=base_strat_slug, exp_store=exp_store, limit=5)
+            if lb_text and "Keine bisherigen Runs" not in lb_text:
+                leaderboard_context_str = lb_text
+        except Exception as lb_err:
+            logger.debug(f"Could not build leaderboard context for sweep: {lb_err}")
+
         # Phase 1: Retrieve relevant deep domain indexes (Dead-Ends & Open-Loops First)
         kb_retrieval = kb_store.get_relevant_context_for_sweep(
             strategy=base_strat_slug,
@@ -870,7 +1018,7 @@ Output JSON matching:
             if progress_callback:
                 progress_callback(step_info)
 
-            # 1. Hypothesize (building cumulatively on parent_config_dict, KB context, & full session history)
+            # 1. Hypothesize (building cumulatively on parent_config_dict, Leaderboard benchmarks, KB context, & full session history)
             hypo = self.generate_hypothesis(
                 goal=goal,
                 parent_hypothesis={"text": last_hypothesis.hypothesis_text} if last_hypothesis else None,
@@ -878,7 +1026,8 @@ Output JSON matching:
                 base_config=parent_config_dict,
                 focus_areas=focus_areas,
                 knowledge_context=kb_context_str,
-                session_history=history_results
+                session_history=history_results,
+                leaderboard_context=leaderboard_context_str,
             )
             if _is_cancelled():
                 logger.info(f"Sweep session {session_id} cancelled after hypothesis generation in iteration {iteration + 1}.")

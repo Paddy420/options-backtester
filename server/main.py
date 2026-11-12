@@ -36,7 +36,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # Global instances
 store = ExperimentStore()
 kb_store = KnowledgeStore(db_path=store.db_path)
-orchestrator = StrategyAgentOrchestrator(kb_store=kb_store)
+orchestrator = StrategyAgentOrchestrator(kb_store=kb_store, exp_store=store)
 stress_tester = ShockStressTester()
 data_service = DataService(base_data_dir=os.getenv("HISTORICAL_DATA_DIR", os.path.join(REPO_ROOT, "historical_data")))
 
@@ -305,7 +305,8 @@ def discuss_strategy(req: DiscussRequest):
     result = orchestrator.discuss_strategy(
         user_message=req.user_message,
         current_config=req.current_config,
-        chat_history=req.chat_history
+        chat_history=req.chat_history,
+        exp_store=store
     )
     return result
 
@@ -589,7 +590,7 @@ async def websocket_chat(websocket: WebSocket):
             loop = asyncio.get_event_loop()
             res = await loop.run_in_executor(
                 None,
-                lambda: orchestrator.discuss_strategy(user_msg, cfg, history)
+                lambda: orchestrator.discuss_strategy(user_msg, cfg, history, exp_store=store)
             )
             await websocket.send_json(res)
     except WebSocketDisconnect:

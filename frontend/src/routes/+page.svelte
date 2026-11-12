@@ -4291,9 +4291,9 @@
 						<div>
 							<h2 class="text-sm font-bold text-white flex items-center gap-2">
 								<BarChart3 class="h-4 w-4 text-sky-400" />
-								<span>Strategie-Leaderboard (SQLite Store)</span>
+								<span>Strategie-Leaderboard (Alle Runs & Backtest-Ergebnisse)</span>
 							</h2>
-							<p class="text-xs text-slate-400">Alle vom Agenten im Labor sowie im Studio erprobten Hypothesen & Backtests</p>
+							<p class="text-xs text-slate-400">Alle im Labor sowie manuell im Studio durchgeführten Backtest-Runs & Strategie-Setups</p>
 						</div>
 
 						<div class="flex flex-wrap items-center gap-2.5">
@@ -4470,7 +4470,7 @@
 								<th class="p-2.5 w-8"></th>
 								<th class="p-2.5">Quelle & Strategie</th>
 								<th class="p-2.5">Test-Zeitraum</th>
-								<th class="p-2.5">Hypothese & Parameter-DNA</th>
+								<th class="p-2.5">Run / Setup & Parameter-DNA</th>
 								<th class="p-2.5">Sharpe</th>
 								<th class="p-2.5">CAGR</th>
 								<th class="p-2.5">Max DD</th>
