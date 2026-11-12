@@ -39,7 +39,8 @@
 		Info,
 		Download,
 		RotateCw,
-		Trophy
+		Trophy,
+		Scale
 	} from 'lucide-svelte';
 
 	// Navigation Tabs
@@ -761,7 +762,15 @@
 	let backtestDuration = $state<number | null>(null);
 	let elapsedSeconds = $state(0);
 	let timerInterval: any = null;
-	let equityCurve = $state<Array<{ quote_date: string; total_equity: number }>>([]);
+	let showBenchmark = $state(true);
+	let equityCurve = $state<
+		Array<{
+			quote_date: string;
+			total_equity: number;
+			underlying_equity?: number | null;
+			underlying_last?: number | null;
+		}>
+	>([]);
 	let trades = $state<any[]>([]);
 	let tradesFilter = $state<'ALL' | 'WINS' | 'LOSSES'>('ALL');
 	let filteredTrades = $derived(
@@ -775,8 +784,26 @@
 	// Interactive SVG Chart Tooltip
 	let hoveredIndex = $state<number | null>(null);
 
-	let minEq = $derived(equityCurve.length ? Math.min(...equityCurve.map((d) => d.total_equity)) * 0.98 : 0);
-	let maxEq = $derived(equityCurve.length ? Math.max(...equityCurve.map((d) => d.total_equity)) * 1.02 : 100000);
+	let hasBenchmarkData = $derived(
+		equityCurve.some((d) => d.underlying_equity !== null && d.underlying_equity !== undefined)
+	);
+
+	let allChartEquityValues = $derived(
+		equityCurve.flatMap((d) => {
+			const arr = [d.total_equity];
+			if (showBenchmark && d.underlying_equity !== null && d.underlying_equity !== undefined) {
+				arr.push(d.underlying_equity);
+			}
+			return arr;
+		})
+	);
+
+	let minEq = $derived(
+		allChartEquityValues.length ? Math.min(...allChartEquityValues) * 0.98 : 0
+	);
+	let maxEq = $derived(
+		allChartEquityValues.length ? Math.max(...allChartEquityValues) * 1.02 : 100000
+	);
 	let eqRange = $derived(maxEq - minEq || 1);
 	const svgWidth = 800;
 	const svgHeight = 220;
@@ -784,7 +811,11 @@
 		equityCurve.map((d, i) => {
 			const x = equityCurve.length > 1 ? (i / (equityCurve.length - 1)) * svgWidth : 0;
 			const y = svgHeight - ((d.total_equity - minEq) / eqRange) * (svgHeight - 30) - 15;
-			return { x, y, ...d };
+			const bnhY =
+				d.underlying_equity !== null && d.underlying_equity !== undefined
+					? svgHeight - ((d.underlying_equity - minEq) / eqRange) * (svgHeight - 30) - 15
+					: null;
+			return { x, y, bnhY, ...d };
 		})
 	);
 	let pathString = $derived(
@@ -792,6 +823,17 @@
 	);
 	let areaString = $derived(
 		pathString ? `${pathString} L ${svgWidth} ${svgHeight} L 0 ${svgHeight} Z` : ''
+	);
+	let bnhPathString = $derived(
+		showBenchmark
+			? chartPoints
+					.filter((p) => p.bnhY !== null)
+					.reduce(
+						(acc, p, i) =>
+							`${acc} ${i === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${(p.bnhY as number).toFixed(1)}`,
+						''
+					)
+			: ''
 	);
 	let baselineY = $derived(
 		svgHeight - ((initialCapital - minEq) / eqRange) * (svgHeight - 30) - 15
@@ -860,7 +902,9 @@
 				trades = data.trades || [];
 				equityCurve = (data.daily_records || []).map((r: any) => ({
 					quote_date: r.quote_date || r.date,
-					total_equity: r.total_equity || r.equity || initialCapital
+					total_equity: r.total_equity || r.equity || initialCapital,
+					underlying_equity: r.underlying_equity ?? null,
+					underlying_last: r.underlying_last ?? null
 				}));
 				loadTopExperiments();
 			} else {
@@ -3036,24 +3080,226 @@
 								</div>
 							</div>
 						</div>
+
+						<!-- Section 4b: Underlying Buy & Hold Benchmark Comparison -->
+						{#if backtestMetrics.benchmark}
+							{@const bm = backtestMetrics.benchmark}
+							{@const stratCagr = backtestMetrics.cagr ?? backtestMetrics.annualized_return_pct ?? 0}
+							{@const stratTot = backtestMetrics.total_return_pct ?? 0}
+							{@const stratDd = backtestMetrics.max_drawdown_pct ?? 0}
+							{@const stratSharpe = backtestMetrics.sharpe_ratio ?? 0}
+							{@const stratSortino = backtestMetrics.sortino_ratio ?? 0}
+							{@const stratVol = backtestMetrics.annualized_volatility_pct ?? 0}
+							{@const stratFinal = backtestMetrics.final_equity ?? initialCapital}
+							{@const bmFinal = bm.final_equity ?? initialCapital}
+							{@const dollarAlpha = stratFinal - bmFinal}
+							<div class="rounded-xl border border-indigo-900/50 bg-gradient-to-br from-slate-900 via-slate-900/95 to-indigo-950/20 p-4 shadow-xl">
+								<div class="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
+									<div class="flex items-center gap-2.5">
+										<div class="flex h-7 w-7 items-center justify-center rounded-lg bg-indigo-500/10 text-indigo-400 border border-indigo-500/20">
+											<Scale class="h-4 w-4" />
+										</div>
+										<div>
+											<div class="flex items-center gap-2">
+												<h3 class="text-xs font-bold uppercase tracking-wider text-slate-200">
+													Underlying Buy & Hold Benchmark Vergleich ({bm.symbol || dataSymbol || 'SPX'})
+												</h3>
+												<span class="rounded bg-indigo-500/10 px-2 py-0.5 text-[10px] font-semibold text-indigo-400 border border-indigo-500/20">
+													Basis: ${initialCapital.toLocaleString()} Investition
+												</span>
+											</div>
+											<p class="text-[11px] text-slate-400">
+												Was wäre gewesen, wenn das Kapital einfach im Basisinstrument gehalten worden wäre?
+												{#if bm.start_price && bm.end_price}
+													<span class="text-slate-500 ml-1">
+														({bm.symbol}: ${bm.start_price.toLocaleString()} &rarr; ${bm.end_price.toLocaleString()}, {bm.total_return_pct >= 0 ? '+' : ''}{bm.total_return_pct.toFixed(1)}%)
+													</span>
+												{/if}
+											</p>
+										</div>
+									</div>
+
+									<div class="flex items-center gap-2">
+										{#if bm.alpha_cagr !== undefined}
+											<div class="flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-bold border {bm.alpha_cagr >= 0 ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20' : 'bg-rose-500/10 text-rose-400 border-rose-500/20'}">
+												<span>{bm.alpha_cagr >= 0 ? 'Alpha:' : 'Rendite:'}</span>
+												<span>{bm.alpha_cagr >= 0 ? '+' : ''}{bm.alpha_cagr.toFixed(1)}% p.a.</span>
+											</div>
+										{/if}
+										{#if bm.max_drawdown_delta !== undefined}
+											<div class="flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-bold border {bm.max_drawdown_delta >= 0 ? 'bg-sky-500/10 text-sky-400 border-sky-500/20' : 'bg-slate-800 text-slate-300 border-slate-700'}">
+												<span>Drawdown:</span>
+												<span>{bm.max_drawdown_delta >= 0 ? '+' : ''}{bm.max_drawdown_delta.toFixed(1)}% {bm.max_drawdown_delta >= 0 ? 'besser' : 'höher'}</span>
+											</div>
+										{/if}
+									</div>
+								</div>
+
+								<!-- Side-by-Side Metric Comparison Table -->
+								<div class="overflow-x-auto">
+									<table class="w-full text-left text-xs">
+										<thead>
+											<tr class="border-b border-slate-800/80 text-[10px] uppercase font-bold text-slate-400">
+												<th class="py-2 px-3">Performance-Metrik</th>
+												<th class="py-2 px-3 text-emerald-400">Optionen-Strategie</th>
+												<th class="py-2 px-3 text-indigo-400">{bm.symbol || 'SPX'} Buy & Hold</th>
+												<th class="py-2 px-3 text-right">Differenz / Outperformance (Alpha)</th>
+											</tr>
+										</thead>
+										<tbody class="divide-y divide-slate-800/40">
+											<tr class="hover:bg-slate-800/30 transition">
+												<td class="py-2.5 px-3 font-semibold text-slate-200">
+													CAGR (Jahresrendite p.a.)
+												</td>
+												<td class="py-2.5 px-3 font-mono font-bold text-emerald-400">
+													{stratCagr.toFixed(1)}%
+												</td>
+												<td class="py-2.5 px-3 font-mono font-bold text-indigo-400">
+													{bm.cagr?.toFixed(1) || '0.0'}%
+												</td>
+												<td class="py-2.5 px-3 text-right font-mono font-bold {bm.alpha_cagr >= 0 ? 'text-emerald-400' : 'text-rose-400'}">
+													{bm.alpha_cagr >= 0 ? '+' : ''}{bm.alpha_cagr?.toFixed(1) || '0.0'}% p.a.
+												</td>
+											</tr>
+											<tr class="hover:bg-slate-800/30 transition">
+												<td class="py-2.5 px-3 font-semibold text-slate-200">
+													Gesamtrendite (Total Return)
+												</td>
+												<td class="py-2.5 px-3 font-mono font-bold text-emerald-400">
+													{stratTot.toFixed(1)}%
+												</td>
+												<td class="py-2.5 px-3 font-mono font-bold text-indigo-400">
+													{bm.total_return_pct?.toFixed(1) || '0.0'}%
+												</td>
+												<td class="py-2.5 px-3 text-right font-mono font-bold {bm.alpha_total_return >= 0 ? 'text-emerald-400' : 'text-rose-400'}">
+													{bm.alpha_total_return >= 0 ? '+' : ''}{bm.alpha_total_return?.toFixed(1) || '0.0'}%
+												</td>
+											</tr>
+											<tr class="hover:bg-slate-800/30 transition">
+												<td class="py-2.5 px-3 font-semibold text-slate-200">
+													Maximaler Drawdown (MaxDD)
+												</td>
+												<td class="py-2.5 px-3 font-mono font-bold text-rose-400">
+													{stratDd.toFixed(1)}%
+												</td>
+												<td class="py-2.5 px-3 font-mono font-bold text-rose-400/80">
+													{bm.max_drawdown_pct?.toFixed(1) || '0.0'}%
+												</td>
+												<td class="py-2.5 px-3 text-right font-mono font-bold {bm.max_drawdown_delta >= 0 ? 'text-emerald-400' : 'text-rose-400'}">
+													{bm.max_drawdown_delta >= 0 ? '+' : ''}{bm.max_drawdown_delta?.toFixed(1) || '0.0'}% {bm.max_drawdown_delta >= 0 ? 'weniger Drawdown' : 'höheres Risiko'}
+												</td>
+											</tr>
+											<tr class="hover:bg-slate-800/30 transition">
+												<td class="py-2.5 px-3 font-semibold text-slate-200">
+													Sharpe Ratio
+												</td>
+												<td class="py-2.5 px-3 font-mono font-bold text-sky-400">
+													{stratSharpe.toFixed(2)}
+												</td>
+												<td class="py-2.5 px-3 font-mono font-bold text-indigo-400">
+													{bm.sharpe_ratio?.toFixed(2) || '0.00'}
+												</td>
+												<td class="py-2.5 px-3 text-right font-mono font-bold {bm.sharpe_delta >= 0 ? 'text-emerald-400' : 'text-rose-400'}">
+													{bm.sharpe_delta >= 0 ? '+' : ''}{bm.sharpe_delta?.toFixed(2) || '0.00'} Sharpe-Edge
+												</td>
+											</tr>
+											<tr class="hover:bg-slate-800/30 transition">
+												<td class="py-2.5 px-3 font-semibold text-slate-200">
+													Sortino Ratio
+												</td>
+												<td class="py-2.5 px-3 font-mono font-bold text-slate-300">
+													{stratSortino.toFixed(2)}
+												</td>
+												<td class="py-2.5 px-3 font-mono font-bold text-indigo-300">
+													{bm.sortino_ratio?.toFixed(2) || '0.00'}
+												</td>
+												<td class="py-2.5 px-3 text-right font-mono font-bold {bm.sortino_delta >= 0 ? 'text-emerald-400' : 'text-rose-400'}">
+													{bm.sortino_delta >= 0 ? '+' : ''}{bm.sortino_delta?.toFixed(2) || '0.00'}
+												</td>
+											</tr>
+											<tr class="hover:bg-slate-800/30 transition">
+												<td class="py-2.5 px-3 font-semibold text-slate-200">
+													Annualisierte Volatilität
+												</td>
+												<td class="py-2.5 px-3 font-mono font-bold text-slate-300">
+													{stratVol.toFixed(1)}%
+												</td>
+												<td class="py-2.5 px-3 font-mono font-bold text-indigo-300">
+													{bm.annualized_volatility_pct?.toFixed(1) || '0.0'}%
+												</td>
+												<td class="py-2.5 px-3 text-right font-mono font-bold {bm.volatility_delta <= 0 ? 'text-emerald-400' : 'text-amber-400'}">
+													{bm.volatility_delta >= 0 ? '+' : ''}{bm.volatility_delta?.toFixed(1) || '0.0'}% Volatilität
+												</td>
+											</tr>
+											<tr class="hover:bg-slate-800/30 transition bg-slate-800/20">
+												<td class="py-2.5 px-3 font-semibold text-slate-200">
+													Endkapital (Final Equity)
+												</td>
+												<td class="py-2.5 px-3 font-mono font-bold text-emerald-400">
+													${stratFinal.toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 0 })}
+												</td>
+												<td class="py-2.5 px-3 font-mono font-bold text-indigo-400">
+													${bmFinal.toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 0 })}
+												</td>
+												<td class="py-2.5 px-3 text-right font-mono font-bold {dollarAlpha >= 0 ? 'text-emerald-400' : 'text-rose-400'}">
+													{dollarAlpha >= 0 ? '+' : ''}${dollarAlpha.toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 0 })} Netto-Vorsprung
+												</td>
+											</tr>
+										</tbody>
+									</table>
+								</div>
+							</div>
+						{/if}
 					{/if}
 
 					<!-- Section 5: Interactive Equity Curve Chart -->
 					{#if equityCurve.length > 1}
 						<div class="rounded-xl border border-slate-800 bg-slate-900/80 p-4 shadow-xl">
-							<div class="mb-3 flex items-center justify-between border-b border-slate-800 pb-2">
-								<div class="flex items-center gap-2">
-									<TrendingUp class="h-4 w-4 text-emerald-400" />
-									<h3 class="text-xs font-bold uppercase tracking-wider text-slate-200">
-										Portfolio Equity Progression
-									</h3>
+							<div class="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2">
+								<div class="flex items-center gap-3">
+									<div class="flex items-center gap-2">
+										<TrendingUp class="h-4 w-4 text-emerald-400" />
+										<h3 class="text-xs font-bold uppercase tracking-wider text-slate-200">
+											Portfolio Equity Progression
+										</h3>
+									</div>
+
+									<!-- Legend & Overlay Toggle -->
+									<div class="flex items-center gap-2 pl-3 border-l border-slate-800">
+										<span class="flex items-center gap-1.5 text-[11px] font-semibold text-emerald-400">
+											<span class="inline-block w-3 h-0.5 bg-emerald-400 rounded-full"></span>
+											Strategie
+										</span>
+										{#if hasBenchmarkData}
+											<button
+												type="button"
+												onclick={() => (showBenchmark = !showBenchmark)}
+												class="flex items-center gap-1.5 rounded px-2 py-0.5 text-[11px] font-semibold transition border {showBenchmark ? 'bg-indigo-500/20 text-indigo-300 border-indigo-500/30' : 'bg-slate-800 text-slate-500 border-slate-700 hover:text-slate-300'}"
+												title="Underlying Buy & Hold Kurve an/ausschalten"
+											>
+												<span class="inline-block w-3 h-0.5 border-t-2 border-dashed border-indigo-400"></span>
+												{dataSymbol || 'SPX'} Buy & Hold
+												<span class="text-[9px] uppercase ml-0.5 opacity-70">({showBenchmark ? 'AN' : 'AUS'})</span>
+											</button>
+										{/if}
+									</div>
 								</div>
+
 								{#if hoveredIndex !== null && equityCurve[hoveredIndex]}
-									<div class="flex items-center gap-3 font-mono text-xs">
+									<div class="flex flex-wrap items-center gap-3 font-mono text-xs">
 										<span class="text-slate-400">{equityCurve[hoveredIndex].quote_date}:</span>
 										<span class="font-bold text-emerald-400">
-											${equityCurve[hoveredIndex].total_equity.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+											Strategie: ${equityCurve[hoveredIndex].total_equity.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
 										</span>
+										{#if showBenchmark && equityCurve[hoveredIndex].underlying_equity !== null && equityCurve[hoveredIndex].underlying_equity !== undefined}
+											<span class="font-bold text-indigo-400">
+												B&H: ${equityCurve[hoveredIndex].underlying_equity.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+											</span>
+											{@const diff = equityCurve[hoveredIndex].total_equity - equityCurve[hoveredIndex].underlying_equity}
+											<span class="font-bold {diff >= 0 ? 'text-emerald-400' : 'text-rose-400'}">
+												({diff >= 0 ? '+' : ''}${diff.toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 0 })} Alpha)
+											</span>
+										{/if}
 									</div>
 								{:else}
 									<div class="text-[11px] text-slate-500">Bewege den Cursor über die Kurve für Details</div>
@@ -3064,6 +3310,8 @@
 								<svg
 									viewBox="0 0 {svgWidth} {svgHeight}"
 									class="w-full h-44 overflow-visible"
+									role="img"
+									aria-label="Portfolio Equity Progression Chart"
 									onmouseleave={() => (hoveredIndex = null)}
 								>
 									<defs>
@@ -3089,10 +3337,22 @@
 									<!-- Area fill -->
 									<path d={areaString} fill="url(#equityGrad)" />
 
-									<!-- Line stroke -->
+									<!-- Buy & Hold Benchmark Line (Indigo Dashed) -->
+									{#if bnhPathString}
+										<path
+											d={bnhPathString}
+											fill="none"
+											stroke="#818cf8"
+											stroke-width="2"
+											stroke-dasharray="4 3"
+											stroke-linecap="round"
+										/>
+									{/if}
+
+									<!-- Strategy Line stroke (Emerald Solid) -->
 									<path d={pathString} fill="none" stroke="#10b981" stroke-width="2" stroke-linecap="round" />
 
-									<!-- Hover interactive vertical line and point -->
+									<!-- Hover interactive vertical line and points -->
 									{#if hoveredIndex !== null && chartPoints[hoveredIndex]}
 										<line
 											x1={chartPoints[hoveredIndex].x}
@@ -3103,11 +3363,23 @@
 											stroke-width="1"
 											stroke-dasharray="2 2"
 										/>
+										<!-- Benchmark point -->
+										{#if showBenchmark && chartPoints[hoveredIndex].bnhY !== null}
+											<circle
+												cx={chartPoints[hoveredIndex].x}
+												cy={chartPoints[hoveredIndex].bnhY}
+												r="4"
+												fill="#818cf8"
+												stroke="#0f172a"
+												stroke-width="2"
+											/>
+										{/if}
+										<!-- Strategy point -->
 										<circle
 											cx={chartPoints[hoveredIndex].x}
 											cy={chartPoints[hoveredIndex].y}
 											r="4"
-											fill="#38bdf8"
+											fill="#10b981"
 											stroke="#0f172a"
 											stroke-width="2"
 										/>

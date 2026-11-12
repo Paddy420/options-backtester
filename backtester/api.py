@@ -97,6 +97,7 @@ def execute_backtest_with_metrics(
         config.initial_capital,
         config.sharpe_frequency,
         config.max_margin_usage_pct,
+        symbol=getattr(config, "symbol", "SPX") or "SPX",
     )
     t_metrics = calculate_trade_metrics(closed_trades)
     metrics = {**p_metrics, **t_metrics, "execution_time_seconds": execution_time}
@@ -150,6 +151,7 @@ class DailyRecord(BaseModel):
     total_margin: float = 0.0
     margin_utilization_pct: float = 0.0
     underlying_last: Optional[float] = None
+    underlying_equity: Optional[float] = None
     rfr: float = 0.0
 
 class PortfolioMetrics(BaseModel):
@@ -165,6 +167,11 @@ class PortfolioMetrics(BaseModel):
     return_on_capital_at_risk_pct: float
     sharpe_ratio_on_capital_at_risk: float
     max_drawdown_on_capital_at_risk_pct: float
+    benchmark: Optional[Dict[str, Any]] = None
+    benchmark_cagr: Optional[float] = None
+    benchmark_total_return_pct: Optional[float] = None
+    benchmark_max_drawdown_pct: Optional[float] = None
+    benchmark_sharpe_ratio: Optional[float] = None
 
 class TradeMetrics(BaseModel):
     total_trades: int
@@ -200,7 +207,8 @@ def run_backtest_service(config_dict: Dict[str, Any]) -> BacktestResult:
         daily_records, 
         config.initial_capital, 
         config.sharpe_frequency,
-        max_margin_usage_pct=config.max_margin_usage_pct
+        max_margin_usage_pct=config.max_margin_usage_pct,
+        symbol=getattr(config, "symbol", "SPX") or "SPX",
     )
     trade_metrics_dict = calculate_trade_metrics(closed_trades)
     
