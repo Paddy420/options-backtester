@@ -830,6 +830,60 @@ Output JSON matching:
                 next_hypotheses=[]
             )
 
+    @staticmethod
+    def _format_dossier_body_for_prompt(body: str, max_chars: int = 2000) -> str:
+        """
+        Formats a KB dossier body within `max_chars` without cutting off recent handovers.
+        Preserves the intro/Economic Rationale and latest Session Handover, filling remaining
+        budget with the most recent sections in chronological order.
+        """
+        text = (body or "").strip()
+        if len(text) <= max_chars:
+            return text
+
+        sections = re.split(r"\n(?=## )", text)
+        if len(sections) <= 1:
+            head_len = max_chars // 4
+            marker = "\n\n... [ältere Iterationen gekürzt] ...\n\n"
+            tail_len = max(100, max_chars - head_len - len(marker))
+            return f"{text[:head_len].rstrip()}{marker}{text[-tail_len:].lstrip()}"
+
+        must_keep = {0}
+        for idx, sec in enumerate(sections):
+            if sec.startswith("## Economic Rationale"):
+                must_keep.add(idx)
+                break
+        for idx in range(len(sections) - 1, -1, -1):
+            if sections[idx].startswith("## Session Handover"):
+                must_keep.add(idx)
+                break
+
+        marker = "\n\n... [ältere Iterationen gekürzt] ...\n\n"
+        selected = set(must_keep)
+        used = sum(len(sections[i]) for i in selected) + max(0, len(selected) - 1) * 2
+
+        for idx in range(len(sections) - 1, -1, -1):
+            if idx in selected:
+                continue
+            cost = len(sections[idx]) + 2
+            if used + cost + len(marker) <= max_chars:
+                selected.add(idx)
+                used += cost
+
+        ordered = sorted(selected)
+        parts: List[str] = []
+        for pos, idx in enumerate(ordered):
+            if pos > 0 and idx != ordered[pos - 1] + 1:
+                parts.append("... [ältere Iterationen gekürzt] ...")
+            parts.append(sections[idx].strip())
+
+        result = "\n\n".join(parts)
+        if len(result) > max_chars:
+            head_len = max_chars // 4
+            tail_len = max(100, max_chars - head_len - len(marker))
+            return f"{result[:head_len].rstrip()}{marker}{result[-tail_len:].lstrip()}"
+        return result
+
     def scout_knowledge(
         self,
         goal: str,
@@ -1066,12 +1120,13 @@ Output JSON matching:
 
         kb_context_str = kb_indexes_str
         for entry in selected_entries:
+            formatted_body = self._format_dossier_body_for_prompt(entry.get("body", ""), max_chars=2000)
             kb_context_str += (
                 f"\n\n### Detailed File [{entry.get('id')}] {entry.get('title')} ({entry.get('bucket')}):\n"
                 f"Scope: {entry.get('tested_scope')}\n"
                 f"Open Questions: {entry.get('open_questions')}\n"
                 f"Untested Blindspots: {entry.get('untested_blindspots')}\n"
-                f"{entry.get('body', '')[:800]}"
+                f"{formatted_body}"
             )
             # If there is an open exploration matching the strategy, allow seamless continuation
             ent_strat = entry.get("strategy", base_strat_slug)

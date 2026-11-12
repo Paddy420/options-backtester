@@ -409,3 +409,27 @@ def test_autonomous_sweep_persists_validated_insights_and_caps_scout(tmp_path):
     insights = kb.search_entries(strategy="naked_put", category="insights")
     assert any(ins["title"] == "50% Profit Target Guardrail" for ins in insights)
 
+
+def test_format_dossier_body_preserves_rationale_and_latest_handover():
+    old_obs = "\n\n".join(
+        f"## Empirical Observation (Run #{i})\n" + ("Detail " * 60)
+        for i in range(1, 10)
+    )
+    long_body = (
+        "# Delta Roll Hypothesis\n\n"
+        "## Economic Rationale\nRolling early caps gamma tail risk.\n\n"
+        f"{old_obs}\n\n"
+        "## Session Handover & Best-Run Review (Session s_99)\n"
+        "- **Verified Best Run**: Run #9\n"
+        "- **Recommended Next Hypotheses**: Test 30 DTE vs 45 DTE"
+    )
+
+    formatted = StrategyAgentOrchestrator._format_dossier_body_for_prompt(long_body, max_chars=1200)
+    assert len(formatted) <= 1200
+    assert "## Economic Rationale" in formatted
+    assert "Rolling early caps gamma tail risk." in formatted
+    assert "## Session Handover & Best-Run Review (Session s_99)" in formatted
+    assert "Test 30 DTE vs 45 DTE" in formatted
+    assert "ältere Iterationen gekürzt" in formatted
+
+
