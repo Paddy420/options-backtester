@@ -15,7 +15,7 @@ def test_scout_knowledge_retrieves_agent_selected_dossiers(tmp_path):
     db_file = str(tmp_path / "test.db")
     kb = KnowledgeStore(base_dir=kb_dir, db_path=db_file)
     store = ExperimentStore(db_path=db_file)
-    orchestrator = StrategyAgentOrchestrator(api_key=None, kb_store=kb, exp_store=store)
+    orchestrator = StrategyAgentOrchestrator(api_key="", allow_offline_mock=True, kb_store=kb, exp_store=store)
 
     # 1. Seed two hypotheses in naked_put / 03_exit_and_rolling
     kb.upsert_hypothesis(
@@ -65,7 +65,7 @@ def test_session_review_agent_veto_overrides_sharpe_heuristic(tmp_path):
     db_file = str(tmp_path / "test.db")
     kb = KnowledgeStore(base_dir=kb_dir, db_path=db_file)
     store = ExperimentStore(db_path=db_file)
-    orchestrator = StrategyAgentOrchestrator(api_key=None, kb_store=kb, exp_store=store)
+    orchestrator = StrategyAgentOrchestrator(api_key="", allow_offline_mock=True, kb_store=kb, exp_store=store)
 
     session_id = store.create_session("Tail risk mitigation sweep")
 
@@ -150,7 +150,7 @@ def test_autonomous_sweep_end_to_end_with_handover_in_kb(tmp_path):
     db_file = str(tmp_path / "test.db")
     kb = KnowledgeStore(base_dir=kb_dir, db_path=db_file)
     store = ExperimentStore(db_path=db_file)
-    orchestrator = StrategyAgentOrchestrator(api_key=None, kb_store=kb, exp_store=store)
+    orchestrator = StrategyAgentOrchestrator(api_key="", allow_offline_mock=True, kb_store=kb, exp_store=store)
 
     index_file = os.path.join(tmp_path, "index.csv")
     options_dir = os.path.join(tmp_path, "options")
@@ -228,7 +228,7 @@ def test_autonomous_sweep_end_to_end_with_handover_in_kb(tmp_path):
 def test_session_review_confirms_superior_heuristic_candidate_and_passes_trades_and_critique(tmp_path):
     kb = KnowledgeStore(base_dir=str(tmp_path / "kb"), db_path=str(tmp_path / "test.db"))
     store = ExperimentStore(db_path=str(tmp_path / "test.db"))
-    orchestrator = StrategyAgentOrchestrator(api_key=None, kb_store=kb, exp_store=store)
+    orchestrator = StrategyAgentOrchestrator(api_key="", allow_offline_mock=True, kb_store=kb, exp_store=store)
 
     history_results = [
         {
@@ -293,7 +293,7 @@ def test_session_review_confirms_superior_heuristic_candidate_and_passes_trades_
 def test_session_review_graceful_fallback_on_api_error(tmp_path):
     kb = KnowledgeStore(base_dir=str(tmp_path / "kb"), db_path=str(tmp_path / "test.db"))
     store = ExperimentStore(db_path=str(tmp_path / "test.db"))
-    orchestrator = StrategyAgentOrchestrator(api_key=None, kb_store=kb, exp_store=store)
+    orchestrator = StrategyAgentOrchestrator(api_key="", allow_offline_mock=True, kb_store=kb, exp_store=store)
 
     def failing_gemini(prompt, response_schema=None):
         raise RuntimeError("429 Quota exceeded")
@@ -323,7 +323,7 @@ def test_autonomous_sweep_persists_validated_insights_and_caps_scout(tmp_path):
     db_file = str(tmp_path / "test.db")
     kb = KnowledgeStore(base_dir=kb_dir, db_path=db_file)
     store = ExperimentStore(db_path=db_file)
-    orchestrator = StrategyAgentOrchestrator(api_key=None, kb_store=kb, exp_store=store)
+    orchestrator = StrategyAgentOrchestrator(api_key="", allow_offline_mock=True, kb_store=kb, exp_store=store)
 
     # Seed 4 dossiers so we can verify scout caps retrieval at 3
     for i in range(1, 5):

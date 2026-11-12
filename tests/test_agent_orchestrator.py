@@ -1,6 +1,7 @@
 import unittest
 import tempfile
 import os
+import json
 import shutil
 from datetime import date
 import polars as pl
@@ -17,7 +18,7 @@ class TestAgentOrchestrator(unittest.TestCase):
 
     def setUp(self):
         # Use offline mode for deterministic, fast unit tests without network delays
-        self.orchestrator = StrategyAgentOrchestrator(api_key="")
+        self.orchestrator = StrategyAgentOrchestrator(api_key="", allow_offline_mock=True)
         self.temp_dir = tempfile.mkdtemp()
         self.db_path = os.path.join(self.temp_dir, "test_agent_experiments.db")
         self.store = ExperimentStore(self.db_path)
@@ -669,6 +670,157 @@ class TestAgentOrchestrator(unittest.TestCase):
             self.assertIn("1.75", captured_hypo_prompts[0])
         finally:
             self.orchestrator._invoke_gemini = orig_invoke
+
+    def test_policy_repair_loop_recovers_from_preflight_failure(self):
+        from backtester.agent.models import HypothesisProposal
+
+        bad_code = "import os\nclass BadPolicy:\n    def allow_entry(self, quote_date, market_data):\n        return True\n"
+        good_code = "class GoodPolicy:\n    def allow_entry(self, quote_date, market_data):\n        return market_data.get('vix', 0) < 30\n"
+
+        prompts_seen = []
+
+        def mock_gemini(prompt):
+            prompts_seen.append(prompt)
+            if len(prompts_seen) == 1:
+                return json.dumps({
+                    "explanation": "Initial policy",
+                    "config_overrides": {"risk_pct": 0.02},
+                    "policy_code": bad_code,
+                })
+            return json.dumps({
+                "explanation": "Fixed policy without os import",
+                "config_overrides": {},
+                "policy_code": good_code,
+            })
+
+        orig_call = self.orchestrator._call_gemini
+        self.orchestrator._call_gemini = mock_gemini
+        try:
+            hypo = HypothesisProposal(
+                hypothesis_text="Filter high VIX entries",
+                economic_rationale="Avoid vol spikes",
+                requires_policy_synthesis=True,
+            )
+            synthesis = self.orchestrator.synthesize_strategy(hypo, {"initial_capital": 100000.0}, fast_path=False)
+            self.assertEqual(len(prompts_seen), 2)
+            self.assertIn("Forbidden module import: 'os'", prompts_seen[1])
+            self.assertIsNotNone(synthesis.policy_code)
+            self.assertIn("GoodPolicy", synthesis.policy_code)
+        finally:
+            self.orchestrator._call_gemini = orig_call
+
+    def test_config_repair_loop_recovers_from_validation_error(self):
+        index_file = os.path.join(self.temp_dir, "index_repair.csv")
+        options_dir = os.path.join(self.temp_dir, "options_repair")
+        os.makedirs(options_dir, exist_ok=True)
+        pl.DataFrame({
+            "quote_date": ["2023-10-02", "2023-10-03"],
+            "underlying_last": [4300.0, 4280.0],
+        }).write_csv(index_file)
+        pl.DataFrame([{
+            "quote_date": date(2023, 10, 2),
+            "underlying_last": 4300.0,
+            "expire_date": date(2023, 11, 3),
+            "dte": 32.0,
+            "strike": 4200.0,
+            "option_type": "P",
+            "bid": 4.0,
+            "ask": 4.2,
+            "last": 4.1,
+            "delta": -0.25,
+            "gamma": 0.01,
+            "theta": -0.05,
+            "vega": 0.10,
+            "implied_volatility": 0.20,
+        }]).write_parquet(os.path.join(options_dir, "spx_eod_2023.parquet"))
+
+        base_cfg = {
+            "start_date": "2023-10-02",
+            "end_date": "2023-10-03",
+            "initial_capital": 100000.0,
+            "index_file_path": index_file,
+            "options_dir": options_dir,
+            "legs": [{"action": "SELL", "option_type": "P", "target_delta": 0.25, "target_dte": 30}],
+        }
+
+        call_count = {"n": 0}
+        repair_prompts = []
+
+        def mock_gemini(prompt, response_schema=None, system_instruction=None):
+            call_count["n"] += 1
+            schema_name = response_schema.__name__ if response_schema else ""
+            if schema_name == "KnowledgeScoutDecision":
+                return '{"needed_entry_ids": [], "scout_rationale": "ok"}'
+            if schema_name == "HypothesisProposal":
+                # Invalid RollRule: missing trigger_value for DTE
+                return json.dumps({
+                    "hypothesis_text": "Roll at 21 DTE",
+                    "economic_rationale": "Avoid gamma",
+                    "suggested_changes": {
+                        "roll_rules": [{"trigger_event": "DTE", "roll_action": "RECENTER"}]
+                    },
+                })
+            if schema_name == "StrategySynthesis":
+                repair_prompts.append(prompt)
+                return json.dumps({
+                    "explanation": "Added trigger_value for DTE roll",
+                    "config_overrides": {
+                        "roll_rules": [{"trigger_event": "DTE", "trigger_value": 21.0, "roll_action": "RECENTER", "target_dte": 45}]
+                    },
+                    "policy_code": None,
+                })
+            if schema_name == "StrategyCritique":
+                return '{"verdict": "PROMISING", "loss_clusters_analysis": "ok"}'
+            if schema_name == "SessionReview":
+                return '{"verified_best_run_id": 1, "best_run_rationale": "ok", "iteration_budget_exhaustion_analysis": "ok"}'
+            return "{}"
+
+        orig_call = self.orchestrator._call_gemini
+        self.orchestrator._call_gemini = mock_gemini
+        try:
+            results = self.orchestrator.run_autonomous_sweep(
+                session_id="test_cfg_repair",
+                goal="Add 21 DTE roll",
+                base_config_dict=base_cfg,
+                max_iterations=1,
+                store=self.store,
+                include_baseline=False,
+            )
+            self.assertEqual(len(results), 1)
+            self.assertEqual(len(repair_prompts), 1)
+            self.assertIn("trigger_value", repair_prompts[0])
+            self.assertIsNone(results[0]["error"])
+        finally:
+            self.orchestrator._call_gemini = orig_call
+
+    def test_api_retry_and_error_transparency_without_silent_mock(self):
+        # 1. Missing API key with allow_offline_mock=False raises and surfaces api_error in discuss_strategy
+        prod_orch = StrategyAgentOrchestrator(api_key="", allow_offline_mock=False, retry_delays=(0.0, 0.0))
+        res = prod_orch.discuss_strategy("Suggest parameters", {"initial_capital": 100000.0})
+        self.assertIn("api_error", res)
+        self.assertIn("GEMINI_API_KEY", res["api_error"])
+        self.assertIsNone(res["suggested_config"])
+
+        # 2. Transient 503 error triggers retry and succeeds
+        class FakeModels:
+            def __init__(self):
+                self.calls = 0
+
+            def generate_content(self, model, contents, config):
+                self.calls += 1
+                if self.calls == 1:
+                    raise RuntimeError("503 Service Unavailable")
+                return type("Resp", (), {"text": "Recovered response"})()
+
+        class FakeClient:
+            def __init__(self):
+                self.models = FakeModels()
+
+        prod_orch.client = FakeClient()
+        out = prod_orch._call_gemini("Hello")
+        self.assertEqual(out, "Recovered response")
+        self.assertEqual(prod_orch.client.models.calls, 2)
+        self.assertIsNone(prod_orch.last_api_error)
 
 
 if __name__ == "__main__":

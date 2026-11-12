@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import time
 import inspect
 import logging
 import copy
@@ -49,6 +50,8 @@ class StrategyAgentOrchestrator:
         model: str = "gemini-3.8-flash",
         kb_store: Optional[KnowledgeStore] = None,
         exp_store: Optional[ExperimentStore] = None,
+        allow_offline_mock: bool = False,
+        retry_delays: Tuple[float, ...] = (1.0, 2.0),
     ):
         if api_key is not None:
             self.api_key = api_key
@@ -58,6 +61,8 @@ class StrategyAgentOrchestrator:
         self.client = None
         self.kb_store = kb_store
         self.exp_store = exp_store
+        self.allow_offline_mock = allow_offline_mock
+        self.retry_delays = retry_delays
         self.last_api_error: Optional[str] = None
 
         if self.api_key:
@@ -388,36 +393,66 @@ class StrategyAgentOrchestrator:
             active_cfg_dict.pop("policy_code", None)
         return active_cfg_dict
 
+    @staticmethod
+    def _is_transient_api_error(exc: Exception) -> bool:
+        msg = str(exc).lower()
+        transient_tokens = (
+            "429", "500", "503", "504", "timeout", "timed out",
+            "rate limit", "quota", "resourceexhausted", "unavailable", "connection",
+        )
+        return any(tok in msg for tok in transient_tokens)
+
+    def _can_attempt_repair(self) -> bool:
+        """True if live API is configured or `_call_gemini` has been overridden (e.g. in tests)."""
+        if self.is_live():
+            return True
+        return getattr(self._call_gemini, "__func__", None) is not StrategyAgentOrchestrator._call_gemini
+
     def _call_gemini(
         self,
         prompt: str,
         system_instruction: str = SYSTEM_ORCHESTRATOR_PROMPT,
         response_schema: Any = None,
     ) -> str:
-        """Invokes Gemini model or returns fallback if API key is not configured."""
+        """Invokes Gemini model with retry/backoff, or uses offline mock only when explicitly enabled."""
         if not self.is_live():
-            return self._offline_fallback_response(prompt)
+            if self.allow_offline_mock:
+                return self._offline_fallback_response(prompt)
+            self.last_api_error = self.last_api_error or "GEMINI_API_KEY is not configured."
+            raise RuntimeError(self.last_api_error)
 
-        try:
-            gen_config: Dict[str, Any] = {
-                "system_instruction": system_instruction,
-                "temperature": 0.4,
-            }
-            if response_schema is not None:
-                gen_config["response_mime_type"] = "application/json"
-                gen_config["response_schema"] = response_schema
+        gen_config: Dict[str, Any] = {
+            "system_instruction": system_instruction,
+            "temperature": 0.4,
+        }
+        if response_schema is not None:
+            gen_config["response_mime_type"] = "application/json"
+            gen_config["response_schema"] = response_schema
 
-            response = self.client.models.generate_content(
-                model=self.model,
-                contents=prompt,
-                config=gen_config,
-            )
-            self.last_api_error = None
-            return response.text or ""
-        except Exception as e:
-            self.last_api_error = str(e)
-            logger.error(f"Gemini API invocation failed: {e}")
-            return self._offline_fallback_response(prompt)
+        attempts = 1 + len(self.retry_delays)
+        last_exc: Optional[Exception] = None
+        for attempt in range(attempts):
+            try:
+                response = self.client.models.generate_content(
+                    model=self.model,
+                    contents=prompt,
+                    config=gen_config,
+                )
+                self.last_api_error = None
+                return response.text or ""
+            except Exception as e:
+                last_exc = e
+                self.last_api_error = str(e)
+                if attempt < len(self.retry_delays) and self._is_transient_api_error(e):
+                    delay = self.retry_delays[attempt]
+                    logger.warning(f"Transient Gemini API error (attempt {attempt + 1}/{attempts}): {e}. Retrying in {delay}s...")
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                logger.error(f"Gemini API invocation failed: {e}")
+                raise
+
+        raise RuntimeError(str(last_exc) if last_exc else "Gemini API invocation failed")
 
     def _invoke_gemini(
         self,
@@ -429,19 +464,19 @@ class StrategyAgentOrchestrator:
         Calls `self._call_gemini`, passing `response_schema` and `system_instruction` when supported
         while remaining backward-compatible with 1-arg test mocks (`orchestrator._call_gemini = lambda p: ...`).
         """
+        kwargs: Dict[str, Any] = {}
         try:
             sig = inspect.signature(self._call_gemini)
             params = sig.parameters
             has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-            kwargs: Dict[str, Any] = {}
             if has_varkw or "response_schema" in params:
                 kwargs["response_schema"] = response_schema
             if has_varkw or "system_instruction" in params:
                 kwargs["system_instruction"] = system_instruction
-            if kwargs:
-                return self._call_gemini(prompt, **kwargs)
         except Exception:
-            pass
+            kwargs = {}
+        if kwargs:
+            return self._call_gemini(prompt, **kwargs)
         return self._call_gemini(prompt)
 
     def _offline_fallback_response(self, prompt: str) -> str:
@@ -585,7 +620,18 @@ Only include fields that are newly set or altered.
 3. Only if you need advanced programmatic order execution (like rolling legs or dynamic contract sizing), synthesize a Composable Policy (AdjustmentPolicy, SizingPolicy, or FilterPolicy) in a ```python ``` code block.
 Return your response in clear markdown format.
 """
-        response_text = self._call_gemini(prompt)
+        try:
+            response_text = self._call_gemini(prompt)
+        except Exception as api_err:
+            err_msg = str(api_err)
+            logger.error(f"discuss_strategy failed: {err_msg}")
+            return {
+                "reply": f"⚠️ KI-Anfrage fehlgeschlagen: {err_msg}",
+                "policy_code": None,
+                "suggested_config": None,
+                "changed_fields": [],
+                "api_error": err_msg,
+            }
 
         # Extract code block if present
         policy_code = None
@@ -699,6 +745,79 @@ Return your response in clear markdown format.
                 suggested_changes={"risk_pct": 0.015, "profit_target_pct": 0.50}
             )
 
+    def _repair_policy_code(
+        self,
+        failed_code: str,
+        error_msg: str,
+        hypothesis: HypothesisProposal,
+        base_config: Dict[str, Any],
+    ) -> Optional[str]:
+        """Attempts a single LLM repair pass when a generated policy fails PreFlightValidator."""
+        if not self._can_attempt_repair():
+            return None
+        repair_prompt = f"""The Python policy class you generated failed PreFlightValidator with this exact error:
+{error_msg}
+
+Failed Policy Code:
+```python
+{failed_code}
+```
+
+Hypothesis: {hypothesis.hypothesis_text}
+Base Config: {json.dumps(base_config, default=str)}
+
+Fix ONLY the policy code so it passes PreFlightValidator (allowed modules: math, datetime, typing, polars, dataclasses; must implement evaluate, calculate_contracts, or allow_entry; must handle empty option chains). Return a StrategySynthesis JSON with the fixed `policy_code`."""
+        try:
+            raw_resp = self._invoke_gemini(
+                repair_prompt,
+                response_schema=StrategySynthesis,
+                system_instruction=SYSTEM_ORCHESTRATOR_PROMPT,
+            )
+            data = self._parse_json_object(raw_resp)
+            repaired_code = data.get("policy_code")
+            if isinstance(repaired_code, str) and repaired_code.strip():
+                is_valid, msg2, _ = PreFlightValidator.validate(repaired_code)
+                if is_valid:
+                    logger.info("Policy repair loop succeeded on second attempt.")
+                    return repaired_code
+                logger.warning(f"Repaired policy still failed pre-flight validation: {msg2}")
+        except Exception as e:
+            logger.warning(f"Policy repair attempt failed: {e}")
+        return None
+
+    def _repair_config_overrides(
+        self,
+        failed_cfg: Dict[str, Any],
+        error_msg: str,
+        hypothesis: HypothesisProposal,
+    ) -> Optional[Dict[str, Any]]:
+        """Attempts a single LLM repair pass when BacktestConfig validation fails."""
+        if not self._can_attempt_repair():
+            return None
+        repair_prompt = f"""The strategy configuration failed BacktestConfig Pydantic validation with this exact error:
+{error_msg}
+
+Failing Configuration:
+{json.dumps(failed_cfg, indent=2, default=str)}
+
+Hypothesis: {hypothesis.hypothesis_text}
+Suggested Changes: {json.dumps(hypothesis.suggested_changes, default=str)}
+
+Return a StrategySynthesis JSON whose `config_overrides` fixes the validation error (e.g., valid RollRule fields or LegConfig target_delta/strike_offset mutual exclusion)."""
+        try:
+            raw_resp = self._invoke_gemini(
+                repair_prompt,
+                response_schema=StrategySynthesis,
+                system_instruction=SYSTEM_ORCHESTRATOR_PROMPT,
+            )
+            data = self._parse_json_object(raw_resp)
+            overrides = data.get("config_overrides")
+            if isinstance(overrides, dict) and overrides:
+                return overrides
+        except Exception as e:
+            logger.warning(f"Config repair attempt failed: {e}")
+        return None
+
     def synthesize_strategy(
         self,
         hypothesis: HypothesisProposal,
@@ -734,7 +853,10 @@ Return your response in clear markdown format.
                     if is_valid:
                         validated_policy = inline_policy
                     else:
-                        logger.warning(f"Inline hypothesis policy failed pre-flight validation: {msg}. Discarding policy_code.")
+                        logger.warning(f"Inline hypothesis policy failed pre-flight validation: {msg}. Attempting 1x repair...")
+                        validated_policy = self._repair_policy_code(inline_policy, msg, hypothesis, base_config)
+                        if not validated_policy:
+                            logger.warning("Discarding inline policy_code after failed repair.")
                 return StrategySynthesis(
                     explanation=hypothesis.economic_rationale or "Applied structured hypothesis parameters directly.",
                     config_overrides=dict(hypothesis.suggested_changes or {}),
@@ -779,8 +901,11 @@ Produce a StrategySynthesis with:
             if synthesis.policy_code:
                 is_valid, msg, _ = PreFlightValidator.validate(synthesis.policy_code)
                 if not is_valid:
-                    logger.warning(f"Generated policy failed pre-flight validation: {msg}. Discarding policy_code.")
-                    synthesis.policy_code = None
+                    logger.warning(f"Generated policy failed pre-flight validation: {msg}. Attempting 1x repair...")
+                    repaired = self._repair_policy_code(synthesis.policy_code, msg, hypothesis, base_config)
+                    synthesis.policy_code = repaired
+                    if not repaired:
+                        logger.warning("Discarding policy_code after failed repair.")
             return synthesis
         except Exception:
             return StrategySynthesis(
@@ -1239,16 +1364,26 @@ Produce a StrategySynthesis with:
                 progress_callback(step_info)
 
             # 1. Hypothesize (building cumulatively on parent_config_dict, Leaderboard benchmarks, KB context, & full session history)
-            hypo = self.generate_hypothesis(
-                goal=goal,
-                parent_hypothesis={"text": last_hypothesis.hypothesis_text} if last_hypothesis else None,
-                previous_metrics=last_metrics,
-                base_config=parent_config_dict,
-                focus_areas=focus_areas,
-                knowledge_context=kb_context_str,
-                session_history=history_results,
-                leaderboard_context=leaderboard_context_str,
-            )
+            try:
+                hypo = self.generate_hypothesis(
+                    goal=goal,
+                    parent_hypothesis={"text": last_hypothesis.hypothesis_text} if last_hypothesis else None,
+                    previous_metrics=last_metrics,
+                    base_config=parent_config_dict,
+                    focus_areas=focus_areas,
+                    knowledge_context=kb_context_str,
+                    session_history=history_results,
+                    leaderboard_context=leaderboard_context_str,
+                )
+            except Exception as api_err:
+                logger.error(f"Hypothesis generation failed in iteration {iteration + 1}: {api_err}")
+                if progress_callback:
+                    progress_callback({
+                        "iteration": iteration + 1,
+                        "status": "API_ERROR",
+                        "error": str(api_err),
+                    })
+                break
             if _is_cancelled():
                 logger.info(f"Sweep session {session_id} cancelled after hypothesis generation in iteration {iteration + 1}.")
                 break
@@ -1290,13 +1425,26 @@ Produce a StrategySynthesis with:
             prim_domain = hypo.primary_domain if (hypo.primary_domain and hypo.primary_domain != "00_strategy_general") else inferred_prim
             sec_domains = sorted(list(set((hypo.secondary_domains or []) + inferred_sec)))
 
-            # 3. Deterministic Backtest Execution
+            # 3. Deterministic Backtest Execution (with 1x Config Repair Loop on validation error)
             if progress_callback:
                 progress_callback({"iteration": iteration + 1, "status": "RUNNING_BACKTEST"})
 
+            cfg = None
             try:
                 clean_active_dict = self._prepare_clean_config(active_cfg_dict, valid_keys)
-                cfg = BacktestConfig(**clean_active_dict)
+                try:
+                    cfg = BacktestConfig(**clean_active_dict)
+                except Exception as cfg_err:
+                    logger.warning(f"BacktestConfig validation failed in iteration {iteration + 1}: {cfg_err}. Attempting 1x repair...")
+                    repaired_overrides = self._repair_config_overrides(active_cfg_dict, str(cfg_err), hypo)
+                    if repaired_overrides:
+                        active_cfg_dict = self._apply_config_overrides(
+                            active_cfg_dict,
+                            repaired_overrides,
+                            repaired_overrides.get("policy_code", synthesis.policy_code),
+                        )
+                        clean_active_dict = self._prepare_clean_config(active_cfg_dict, valid_keys)
+                    cfg = BacktestConfig(**clean_active_dict)
                 _, closed_trades, metrics = execute_backtest_with_metrics(cfg)
             except Exception as e:
                 logger.exception(f"Backtest iteration {iteration + 1} failed: {e}")
@@ -1314,10 +1462,11 @@ Produce a StrategySynthesis with:
             if progress_callback:
                 progress_callback({"iteration": iteration + 1, "status": "STRESS_TESTING"})
             shock_results = []
-            try:
-                shock_results = stress_tester.evaluate_strategy(cfg)
-            except Exception as e:
-                logger.warning(f"Stress test failed: {e}")
+            if cfg is not None:
+                try:
+                    shock_results = stress_tester.evaluate_strategy(cfg)
+                except Exception as e:
+                    logger.warning(f"Stress test failed: {e}")
 
             # 5. Persist to Experiment Store
             effective_policy_code = active_cfg_dict.get("policy_code")
@@ -1335,12 +1484,32 @@ Produce a StrategySynthesis with:
             if progress_callback:
                 progress_callback({"iteration": iteration + 1, "status": "CRITIQUING", "sharpe": metrics.get("sharpe_ratio", 0.0)})
             loss_trades = [t for t in closed_trades if extract_trade_pnl(t) < 0]
-            critique = self.critique_results(
-                hypothesis=hypo.hypothesis_text,
-                metrics=metrics,
-                shock_results=shock_results,
-                loss_trades=loss_trades
-            )
+            iteration_api_error: Optional[str] = None
+            try:
+                critique = self.critique_results(
+                    hypothesis=hypo.hypothesis_text,
+                    metrics=metrics,
+                    shock_results=shock_results,
+                    loss_trades=loss_trades
+                )
+            except Exception as api_err:
+                iteration_api_error = str(api_err)
+                logger.error(f"Critique failed in iteration {iteration + 1}: {api_err}")
+                if progress_callback:
+                    progress_callback({
+                        "iteration": iteration + 1,
+                        "status": "API_ERROR",
+                        "error": iteration_api_error,
+                    })
+                sharpe_val = metrics.get("sharpe_ratio", 0.0)
+                critique = StrategyCritique(
+                    verdict="FAILED" if "error" in metrics else ("PROMISING" if sharpe_val >= 1.2 else "NEUTRAL"),
+                    supports_hypothesis=None,
+                    failure_reason=f"Critique API error: {iteration_api_error}",
+                    strengths=[],
+                    weaknesses=[],
+                    loss_clusters_analysis=f"Critique skipped due to API error: {iteration_api_error}",
+                )
 
             delta_vs_baseline = None
             if baseline_metrics:
@@ -1462,6 +1631,7 @@ Produce a StrategySynthesis with:
                 "total_trades": metrics.get("total_trades", len(closed_trades)),
                 "verdict": verdict_str,
                 "error": metrics.get("error"),
+                "api_error": iteration_api_error,
                 "policy_synthesized": synthesis.policy_code is not None,
                 "config": active_cfg_dict,
                 "policy_code": effective_policy_code,
