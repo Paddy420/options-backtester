@@ -913,8 +913,19 @@
 				}));
 				loadTopExperiments();
 			} else {
-				const err = await res.json();
-				alert(`Backtest Fehler: ${err.detail || err.message}`);
+				let errDetail = '';
+				try {
+					const err = await res.json();
+					errDetail = err.detail || err.message || JSON.stringify(err);
+				} catch (_) {
+					const rawText = await res.text().catch(() => '');
+					errDetail = rawText ? rawText.slice(0, 160) : `${res.status} ${res.statusText}`;
+				}
+				if (res.status === 502 || res.status === 504) {
+					alert(`Server-Verbindung unterbrochen (${res.status} Bad Gateway):\n\nDer Server wurde während des Backtests neu gestartet (z.B. durch ein automatisches Dokploy-Deployment), hat ein Proxy-Timeout erreicht oder wurde beendet. Die Optionsdaten liegen lokal vor und benötigen keine externe Internetverbindung. Bitte versuche es in wenigen Sekunden erneut.`);
+				} else {
+					alert(`Backtest Fehler (${res.status}): ${errDetail}`);
+				}
 			}
 		} catch (e) {
 			alert(`Verbindungsfehler beim Backtest: ${e}`);

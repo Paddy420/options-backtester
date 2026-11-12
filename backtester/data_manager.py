@@ -10,7 +10,7 @@ class DataManager:
     # Process-wide LRU cache of loaded year DataFrames and day partitions
     # Keyed by (abs_file_path, file_mtime, year) -> (df_year, day_cache_dict)
     _GLOBAL_YEAR_CACHE = {}
-    _MAX_CACHED_YEARS = 12
+    _MAX_CACHED_YEARS = 2
 
     def __init__(self, options_dir: str):
         self.options_dir = os.path.abspath(options_dir)
@@ -105,9 +105,14 @@ class DataManager:
         else:
             self._day_cache = {}
 
-        if len(DataManager._GLOBAL_YEAR_CACHE) >= DataManager._MAX_CACHED_YEARS:
+        while len(DataManager._GLOBAL_YEAR_CACHE) >= DataManager._MAX_CACHED_YEARS:
             oldest_key = next(iter(DataManager._GLOBAL_YEAR_CACHE))
             DataManager._GLOBAL_YEAR_CACHE.pop(oldest_key, None)
+            try:
+                import gc
+                gc.collect()
+            except Exception:
+                pass
         DataManager._GLOBAL_YEAR_CACHE[cache_key] = (df_year, self._day_cache)
 
         self.df_year = df_year
