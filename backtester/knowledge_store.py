@@ -1045,7 +1045,9 @@ class KnowledgeStore:
             if e["primary_domain"] in domains or any(sd in domains for sd in (e.get("secondary_domains") or []))
         ]
 
-        selected_details = filtered_entries[:max_detailed_files]
+        # Sort neutrally by entry ID so SUPPORTED, OPEN, and CONTRADICTED are treated equally
+        filtered_entries.sort(key=lambda x: str(x.get("id", "")))
+        selected_details = filtered_entries[:max_detailed_files] if max_detailed_files > 0 else []
         return {
             "strategy": strategy,
             "domains": domains,

@@ -7,7 +7,7 @@ from datetime import date
 from backtester.knowledge_store import KnowledgeStore
 from backtester.experiment_store import ExperimentStore
 from backtester.agent.orchestrator import StrategyAgentOrchestrator
-from backtester.agent.models import KnowledgeScoutDecision, SessionReview
+from backtester.agent.models import KnowledgeScoutDecision, SessionReview, HypothesisProposal
 
 
 def test_scout_knowledge_retrieves_agent_selected_dossiers(tmp_path):
@@ -223,3 +223,189 @@ def test_autonomous_sweep_end_to_end_with_handover_in_kb(tmp_path):
     assert len(all_entries) >= 1
     dossier = all_entries[0]
     assert "Session Handover & Best-Run Review" in dossier["body"]
+
+
+def test_session_review_confirms_superior_heuristic_candidate_and_passes_trades_and_critique(tmp_path):
+    kb = KnowledgeStore(base_dir=str(tmp_path / "kb"), db_path=str(tmp_path / "test.db"))
+    store = ExperimentStore(db_path=str(tmp_path / "test.db"))
+    orchestrator = StrategyAgentOrchestrator(api_key=None, kb_store=kb, exp_store=store)
+
+    history_results = [
+        {
+            "run_id": 10,
+            "iteration": 1,
+            "sharpe_ratio": 1.10,
+            "cagr": 9.0,
+            "max_drawdown_pct": 18.0,
+            "win_rate": 0.72,
+            "total_trades": 80,
+            "hypothesis": "Baseline delta",
+            "critique": {"verdict": "NEUTRAL", "loss_clusters_analysis": "Moderate 2022 drawdown."},
+        },
+        {
+            "run_id": 11,
+            "iteration": 2,
+            "sharpe_ratio": 1.85,
+            "cagr": 16.0,
+            "max_drawdown_pct": 9.5,
+            "win_rate": 0.88,
+            "total_trades": 140,
+            "hypothesis": "50% PT + VIX filter",
+            "critique": {"verdict": "PROMISING", "loss_clusters_analysis": "Controlled tail losses across 2020/2022."},
+        },
+    ]
+
+    captured_prompts = []
+
+    def mock_gemini(prompt, response_schema=None):
+        captured_prompts.append(prompt)
+        return json.dumps({
+            "verified_best_run_id": 11,
+            "heuristic_candidate_id": 11,
+            "heuristic_overridden": False,
+            "best_run_rationale": "Run 11 dominates on Sharpe, MaxDD, and sample size (140 trades).",
+            "iteration_budget_exhaustion_analysis": "2 iterations covered primary hypothesis.",
+            "validated_insights": [],
+            "untested_blindspots": [],
+            "open_questions": [],
+            "next_recommended_hypotheses": [],
+        })
+
+    orchestrator._call_gemini = mock_gemini
+
+    review = orchestrator.review_and_finalize_session(
+        goal="Improve risk-adjusted return",
+        base_config={"symbol": "SPX"},
+        baseline_metrics=None,
+        history_results=history_results,
+        candidate_best_run=history_results[1],
+        iterations_executed=2,
+        max_iterations=2,
+    )
+
+    assert review.verified_best_run_id == 11
+    assert review.heuristic_overridden is False
+    assert len(captured_prompts) == 1
+    assert "Trades: 140" in captured_prompts[0]
+    assert "Controlled tail losses across 2020/2022." in captured_prompts[0]
+
+
+def test_session_review_graceful_fallback_on_api_error(tmp_path):
+    kb = KnowledgeStore(base_dir=str(tmp_path / "kb"), db_path=str(tmp_path / "test.db"))
+    store = ExperimentStore(db_path=str(tmp_path / "test.db"))
+    orchestrator = StrategyAgentOrchestrator(api_key=None, kb_store=kb, exp_store=store)
+
+    def failing_gemini(prompt, response_schema=None):
+        raise RuntimeError("429 Quota exceeded")
+
+    orchestrator._call_gemini = failing_gemini
+
+    history_results = [
+        {"run_id": 5, "iteration": 1, "sharpe_ratio": 1.42, "cagr": 12.0, "max_drawdown_pct": 11.0, "total_trades": 95}
+    ]
+    review = orchestrator.review_and_finalize_session(
+        goal="Fallback test",
+        base_config={"symbol": "SPX"},
+        baseline_metrics=None,
+        history_results=history_results,
+        candidate_best_run=history_results[0],
+        iterations_executed=1,
+        max_iterations=1,
+    )
+
+    assert review.verified_best_run_id == 5
+    assert review.heuristic_overridden is False
+    assert "1.42" in review.best_run_rationale
+
+
+def test_autonomous_sweep_persists_validated_insights_and_caps_scout(tmp_path):
+    kb_dir = str(tmp_path / "kb")
+    db_file = str(tmp_path / "test.db")
+    kb = KnowledgeStore(base_dir=kb_dir, db_path=db_file)
+    store = ExperimentStore(db_path=db_file)
+    orchestrator = StrategyAgentOrchestrator(api_key=None, kb_store=kb, exp_store=store)
+
+    # Seed 4 dossiers so we can verify scout caps retrieval at 3
+    for i in range(1, 5):
+        kb.upsert_hypothesis(
+            entry_id=f"H00{i}",
+            strategy="naked_put",
+            title=f"Prior Hypothesis {i}",
+            primary_domain="03_exit_and_rolling",
+            supporting_runs=[i],
+            body=f"Full body for H00{i}",
+        )
+
+    index_file = os.path.join(tmp_path, "index.csv")
+    options_dir = os.path.join(tmp_path, "options")
+    os.makedirs(options_dir, exist_ok=True)
+    pl.DataFrame({"quote_date": ["2023-10-02", "2023-10-03"], "underlying_last": [4300.0, 4280.0]}).write_csv(index_file)
+    pl.DataFrame([{
+        "quote_date": date(2023, 10, 2), "underlying_last": 4300.0, "expire_date": date(2023, 11, 3),
+        "dte": 32.0, "strike": 4200.0, "option_type": "P", "bid": 4.0, "ask": 4.2, "last": 4.1,
+        "delta": -0.25, "gamma": 0.01, "theta": -0.05, "vega": 0.10, "implied_volatility": 0.20,
+    }]).write_parquet(os.path.join(options_dir, "spx_eod_2023.parquet"))
+
+    captured_hypo_prompts = []
+
+    def mock_gemini(prompt, response_schema=None):
+        if response_schema == KnowledgeScoutDecision:
+            return json.dumps({
+                "needed_entry_ids": ["H001", "H002", "H003", "H004"],
+                "scout_rationale": "Requesting 4 entries to test cap at 3.",
+            })
+        if response_schema == SessionReview:
+            return json.dumps({
+                "verified_best_run_id": 1,
+                "heuristic_candidate_id": 1,
+                "heuristic_overridden": False,
+                "best_run_rationale": "Verified best run.",
+                "iteration_budget_exhaustion_analysis": "1 iteration executed.",
+                "validated_insights": [
+                    {
+                        "title": "50% Profit Target Guardrail",
+                        "insight_type": "RULE",
+                        "primary_domain": "03_exit_and_rolling",
+                        "description": "Take profit at 50% to cap gamma tail exposure.",
+                        "boundary_conditions": "SPX 30-45 DTE short puts",
+                    }
+                ],
+                "untested_blindspots": [],
+                "open_questions": [],
+                "next_recommended_hypotheses": [],
+            })
+        if response_schema == HypothesisProposal:
+            captured_hypo_prompts.append(prompt)
+        return orchestrator._offline_fallback_response(prompt)
+
+    orchestrator._call_gemini = mock_gemini
+
+    base_cfg = {
+        "start_date": "2023-10-02",
+        "end_date": "2023-10-03",
+        "initial_capital": 100000.0,
+        "index_file_path": index_file,
+        "options_dir": options_dir,
+        "legs": [{"action": "SELL", "option_type": "P", "target_delta": 0.25, "target_dte": 30}],
+        "entry_filters": {"weekdays": [0]},
+        "exit_rules": {"profit_target_pct": 0.50},
+    }
+
+    s_id = store.create_session("Test validated insights")
+    orchestrator.run_autonomous_sweep(
+        session_id=s_id,
+        goal="Test profit target",
+        base_config_dict=base_cfg,
+        max_iterations=1,
+        store=store,
+        include_baseline=False,
+    )
+
+    assert len(captured_hypo_prompts) == 1
+    assert "Full body for H001" in captured_hypo_prompts[0]
+    assert "Full body for H003" in captured_hypo_prompts[0]
+    assert "Full body for H004" not in captured_hypo_prompts[0]
+
+    insights = kb.search_entries(strategy="naked_put", category="insights")
+    assert any(ins["title"] == "50% Profit Target Guardrail" for ins in insights)
+

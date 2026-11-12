@@ -880,6 +880,15 @@ Output JSON matching:
 
         compact_history = []
         for r in history_results:
+            critique_obj = r.get("critique")
+            compact_critique = None
+            if isinstance(critique_obj, dict):
+                compact_critique = {
+                    "verdict": critique_obj.get("verdict"),
+                    "loss_clusters_analysis": critique_obj.get("loss_clusters_analysis"),
+                    "weaknesses": critique_obj.get("weaknesses"),
+                    "failure_reason": critique_obj.get("failure_reason"),
+                }
             compact_history.append({
                 "run_id": r.get("run_id"),
                 "iteration": r.get("iteration"),
@@ -891,9 +900,11 @@ Output JSON matching:
                 "cagr": r.get("cagr"),
                 "max_drawdown_pct": r.get("max_drawdown_pct"),
                 "win_rate": r.get("win_rate"),
+                "total_trades": r.get("total_trades", 0),
                 "verdict": r.get("verdict"),
                 "shock_results": r.get("shock_results"),
                 "mutations": r.get("mutations"),
+                "critique": compact_critique,
             })
 
         prompt = SESSION_REVIEW_PROMPT.format(
@@ -916,17 +927,19 @@ Output JSON matching:
             '"untested_blindspots": ["..."], "open_questions": ["..."], "next_recommended_hypotheses": ["..."]}'
         )
 
-        raw_resp = self._invoke_gemini(prompt, response_schema=SessionReview)
         try:
+            raw_resp = self._invoke_gemini(prompt, response_schema=SessionReview)
             data = self._parse_json_object(raw_resp)
             review = SessionReview(**data)
             all_run_ids = {r.get("run_id") for r in history_results if r.get("run_id") is not None}
             if review.verified_best_run_id not in all_run_ids:
                 review.verified_best_run_id = cand_id
-                review.heuristic_overridden = False
+            if cand_id is not None:
+                review.heuristic_candidate_id = cand_id
+                review.heuristic_overridden = (review.verified_best_run_id != cand_id)
             return review
         except Exception as e:
-            logger.warning(f"Failed to parse LLM SessionReview, falling back to deterministic candidate: {e}")
+            logger.warning(f"Failed to complete LLM SessionReview, falling back to deterministic candidate: {e}")
             return SessionReview(
                 verified_best_run_id=cand_id,
                 heuristic_candidate_id=cand_id,
@@ -1049,7 +1062,7 @@ Output JSON matching:
         scout_decision = self.scout_knowledge(goal=goal, domain_indexes=kb_indexes_str)
         selected_entries = []
         if scout_decision and scout_decision.needed_entry_ids:
-            selected_entries = kb_store.read_entry_bodies(scout_decision.needed_entry_ids, strategy=base_strat_slug)
+            selected_entries = kb_store.read_entry_bodies(scout_decision.needed_entry_ids[:3], strategy=base_strat_slug)
 
         kb_context_str = kb_indexes_str
         for entry in selected_entries:
@@ -1122,6 +1135,7 @@ Output JSON matching:
                 "cagr": baseline_metrics.get("cagr", 0.0),
                 "max_drawdown_pct": baseline_metrics.get("max_drawdown_pct", 0.0),
                 "win_rate": baseline_metrics.get("win_rate", 0.0),
+                "total_trades": baseline_metrics.get("total_trades", len(closed_trades)),
                 "verdict": "BASELINE",
                 "error": baseline_metrics.get("error"),
                 "is_baseline": True,
@@ -1384,6 +1398,7 @@ Output JSON matching:
                 "cagr": metrics.get("cagr", 0.0),
                 "max_drawdown_pct": metrics.get("max_drawdown_pct", 0.0),
                 "win_rate": metrics.get("win_rate", 0.0),
+                "total_trades": metrics.get("total_trades", len(closed_trades)),
                 "verdict": verdict_str,
                 "error": metrics.get("error"),
                 "policy_synthesized": synthesis.policy_code is not None,
@@ -1503,6 +1518,38 @@ Output JSON matching:
                         )
                 except Exception as kb_handover_err:
                     logger.warning(f"Could not write handover into KB dossier {strat_kb_id}: {kb_handover_err}")
+
+            # Persist LLM-validated insights from Phase 4 SessionReview into KB
+            default_derived = list(session_kb_hypo_by_strategy.values())
+            for ins in (session_review.validated_insights or []):
+                if not isinstance(ins, dict):
+                    continue
+                ins_title = str(ins.get("title") or ins.get("rule") or ins.get("name") or "").strip()
+                if not ins_title:
+                    continue
+                derived = ins.get("derived_from") or default_derived
+                if not derived:
+                    continue
+                try:
+                    ins_type = str(ins.get("insight_type") or ins.get("type") or "RULE").upper()
+                    if ins_type not in ("RULE", "GUARDRAIL", "PLAYBOOK", "REGIME_CONDITION"):
+                        ins_type = "RULE"
+                    ins_body = str(ins.get("body") or ins.get("description") or ins.get("rationale") or ins_title).strip()
+                    kb_store.upsert_insight(
+                        strategy=str(ins.get("strategy") or base_strat_slug),
+                        title=ins_title,
+                        derived_from=list(derived),
+                        primary_domain=str(ins.get("primary_domain") or "00_strategy_general"),
+                        secondary_domains=ins.get("secondary_domains") or [],
+                        related_strategies=ins.get("related_strategies") or [],
+                        insight_type=ins_type,
+                        supporting_runs_count=int(ins.get("supporting_runs_count") or len(history_results)),
+                        tested_scope=str(ins.get("tested_scope") or ""),
+                        boundary_conditions=str(ins.get("boundary_conditions") or ""),
+                        body=f"# {ins_title}\n\n{ins_body}\n",
+                    )
+                except Exception as val_ins_err:
+                    logger.warning(f"Could not persist validated insight '{ins_title}': {val_ins_err}")
 
             # If the session produced a clear finding or guardrail in any KB dossier, distill/update its Insight
             for strat_kb_id in session_kb_hypo_by_strategy.values():
