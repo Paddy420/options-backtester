@@ -512,10 +512,7 @@ Rationale: {hypothesis.economic_rationale}
 Suggested Changes: {json.dumps(hypothesis.suggested_changes)}
 
 Task:
-Produce a StrategySynthesis with:
-1. explanation: concise explanation of changes.
-2. config_overrides: dictionary of parameter overrides (e.g. target_dte, risk_pct).
-3. policy_code: optional valid Python policy class (implementing evaluate, calculate_contracts, or allow_entry).
+Translate the hypothesis into deterministic `config_overrides` and, only if declarative parameters/rules are insufficient, a valid Python `policy_code` class implementing `evaluate`, `calculate_contracts`, or `allow_entry`.
 """
         raw_resp = self._invoke_gemini(
             prompt,
