@@ -822,6 +822,54 @@ class TestAgentOrchestrator(unittest.TestCase):
         self.assertEqual(prod_orch.client.models.calls, 2)
         self.assertIsNone(prod_orch.last_api_error)
 
+    def test_gemini_developer_api_schema_serialization_uses_response_json_schema(self):
+        from google.genai import types, models as gm
+        from google.genai._api_client import BaseApiClient
+        from google.genai.types import HttpOptions
+        from backtester.agent.models import (
+            HypothesisProposal,
+            StrategySynthesis,
+            StrategyCritique,
+            KnowledgeScoutDecision,
+            SessionReview,
+        )
+
+        captured_configs = []
+
+        class CapturingModels:
+            def generate_content(self, model, contents, config):
+                captured_configs.append(config)
+                # Verify real google-genai mldev serialization does NOT fail on additionalProperties
+                dummy_api_client = BaseApiClient(vertexai=False, api_key="dummy", http_options=HttpOptions())
+                body = gm._GenerateContentConfig_to_mldev(
+                    dummy_api_client,
+                    types.GenerateContentConfig(**config),
+                    {},
+                )
+                assert "responseJsonSchema" in body
+                return type("Resp", (), {"text": "{}"})()
+
+        class CapturingClient:
+            def __init__(self):
+                self.models = CapturingModels()
+
+        orch = StrategyAgentOrchestrator(api_key="", allow_offline_mock=False, retry_delays=())
+        orch.client = CapturingClient()
+
+        for schema_cls in (
+            HypothesisProposal,
+            StrategySynthesis,
+            StrategyCritique,
+            KnowledgeScoutDecision,
+            SessionReview,
+        ):
+            orch._call_gemini("Test prompt", response_schema=schema_cls)
+
+        self.assertEqual(len(captured_configs), 5)
+        for cfg in captured_configs:
+            self.assertIn("response_json_schema", cfg)
+            self.assertNotIn("response_schema", cfg)
+
 
 if __name__ == "__main__":
     unittest.main()

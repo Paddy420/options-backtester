@@ -1,5 +1,8 @@
 import ast
+import sys
+import time
 import inspect
+from contextlib import contextmanager
 from datetime import date
 from typing import Tuple, Optional, Any, List
 import polars as pl
@@ -62,8 +65,38 @@ class PreFlightValidationError(Exception):
 class PreFlightValidator:
     """
     Validates, type-checks, and smoke-tests agent-generated Python policies
-    in an isolated 50ms sandbox before allowing them into the backtest engine.
+    in an isolated time-bounded sandbox before allowing them into the backtest engine.
     """
+
+    DEFAULT_TIMEOUT_SEC = 0.5
+
+    @classmethod
+    @contextmanager
+    def _execution_timeout(cls, timeout_sec: float):
+        """
+        Thread-safe execution deadline guard using `sys.settrace`.
+        Terminates infinite loops or runaway code inside `compile_policy` / smoke tests
+        across any worker thread without requiring main-thread signals.
+        """
+        if timeout_sec is None or timeout_sec <= 0:
+            yield
+            return
+
+        prev_trace = sys.gettrace()
+        deadline = time.monotonic() + timeout_sec
+
+        def _trace_guard(frame, event, arg):
+            if time.monotonic() > deadline:
+                raise PreFlightValidationError(
+                    f"Policy execution timed out (exceeded {timeout_sec:.2f}s limit)."
+                )
+            return _trace_guard
+
+        sys.settrace(_trace_guard)
+        try:
+            yield
+        finally:
+            sys.settrace(prev_trace)
 
     @classmethod
     def validate_code_ast(cls, code: str) -> None:
@@ -86,8 +119,14 @@ class PreFlightValidator:
                     root_mod = mod.split(".")[0]
                     if root_mod in FORBIDDEN_MODULE_STRINGS:
                         raise PreFlightValidationError(f"Forbidden module import: '{mod}'")
-                    # Only allow math, datetime, typing, polars
-                    if root_mod not in {"math", "datetime", "typing", "polars", "dataclasses", "backtester"}:
+                    if root_mod == "backtester":
+                        if mod not in {"backtester.policies", "backtester.policies.base"}:
+                            raise PreFlightValidationError(f"Unauthorized module import: '{mod}'")
+                        if isinstance(node, ast.ImportFrom):
+                            imported_names = {alias.name for alias in node.names}
+                            if imported_names & {"sandbox", "PreFlightValidator", "PreFlightValidationError"}:
+                                raise PreFlightValidationError(f"Unauthorized import from '{mod}'")
+                    elif root_mod not in {"math", "datetime", "typing", "polars", "dataclasses"}:
                         raise PreFlightValidationError(f"Unauthorized module import: '{mod}'")
 
             # Check calls
@@ -134,6 +173,8 @@ class PreFlightValidator:
         try:
             compiled = compile(code, "<agent_policy>", "exec")
             exec(compiled, namespace)
+        except PreFlightValidationError:
+            raise
         except Exception as e:
             raise PreFlightValidationError(f"Execution failed during policy compilation: {e}")
 
@@ -150,6 +191,8 @@ class PreFlightValidator:
         policy_cls = candidates[0]
         try:
             instance = policy_cls()
+        except PreFlightValidationError:
+            raise
         except Exception as e:
             raise PreFlightValidationError(f"Failed to instantiate policy class '{policy_cls.__name__}': {e}")
 
@@ -217,6 +260,8 @@ class PreFlightValidator:
         # Test normal evaluation
         try:
             actions = policy.evaluate(mock_trade, date(2023, 10, 13), mock_chain, mock_market)
+        except PreFlightValidationError:
+            raise
         except Exception as e:
             raise PreFlightValidationError(f"Smoke test failed during evaluate(): {e}")
 
@@ -233,6 +278,8 @@ class PreFlightValidator:
             edge_actions = policy.evaluate(mock_trade, date(2023, 10, 13), empty_chain, mock_market)
             if not isinstance(edge_actions, list):
                 raise PreFlightValidationError("evaluate() failed on empty option chain DataFrame.")
+        except PreFlightValidationError:
+            raise
         except Exception as e:
             raise PreFlightValidationError(f"Policy crashed on empty option chain: {e}")
 
@@ -248,6 +295,8 @@ class PreFlightValidator:
 
         try:
             contracts = policy.calculate_contracts(portfolio, setup, market)
+        except PreFlightValidationError:
+            raise
         except Exception as e:
             raise PreFlightValidationError(f"Smoke test failed during calculate_contracts(): {e}")
 
@@ -258,6 +307,8 @@ class PreFlightValidator:
     def _smoke_test_filter_policy(cls, policy: Any) -> None:
         try:
             allowed = policy.allow_entry(date(2023, 10, 13), {"vix": 20.0, "underlying_last": 4200.0})
+        except PreFlightValidationError:
+            raise
         except Exception as e:
             raise PreFlightValidationError(f"Smoke test failed during allow_entry(): {e}")
 
@@ -265,14 +316,15 @@ class PreFlightValidator:
             raise PreFlightValidationError(f"allow_entry() must return a boolean, got {type(allowed)}")
 
     @classmethod
-    def validate(cls, code: str) -> Tuple[bool, str, Optional[Any]]:
+    def validate(cls, code: str, timeout_sec: float = DEFAULT_TIMEOUT_SEC) -> Tuple[bool, str, Optional[Any]]:
         """
         Main entry point for agent rule validation.
         Returns: (is_valid: bool, message: str, policy_instance: Optional[Any])
         """
         try:
-            instance = cls.compile_policy(code)
-            cls.smoke_test_instance(instance)
+            with cls._execution_timeout(timeout_sec):
+                instance = cls.compile_policy(code)
+                cls.smoke_test_instance(instance)
             return True, "Policy code passed all syntax, security, and smoke tests.", instance
         except PreFlightValidationError as e:
             return False, str(e), None

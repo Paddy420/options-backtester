@@ -270,5 +270,54 @@ class EarlyDteExitPolicy:
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
 
+    def test_preflight_validator_blocks_infinite_loops_with_timeout(self):
+        loop_in_eval = """
+class InfiniteEvalPolicy:
+    def evaluate(self, trade, quote_date, chain, market_data):
+        while True:
+            pass
+        return []
+"""
+        is_valid, msg, inst = PreFlightValidator.validate(loop_in_eval, timeout_sec=0.05)
+        self.assertFalse(is_valid)
+        self.assertIsNone(inst)
+        self.assertIn("timed out", msg.lower())
+
+        loop_in_compile = """
+while True:
+    pass
+class InfiniteTopLevelPolicy:
+    def allow_entry(self, quote_date, market_data):
+        return True
+"""
+        is_valid2, msg2, inst2 = PreFlightValidator.validate(loop_in_compile, timeout_sec=0.05)
+        self.assertFalse(is_valid2)
+        self.assertIsNone(inst2)
+        self.assertIn("timed out", msg2.lower())
+
+    def test_preflight_validator_restricts_backtester_submodule_imports(self):
+        bad_submod = """
+from backtester.experiment_store import ExperimentStore
+class BadSubmodPolicy:
+    def allow_entry(self, quote_date, market_data):
+        return True
+"""
+        is_valid, msg, _ = PreFlightValidator.validate(bad_submod)
+        self.assertFalse(is_valid)
+        self.assertIn("Unauthorized module import", msg)
+
+        bad_sandbox = """
+from backtester.policies import sandbox
+class BadSandboxPolicy:
+    def allow_entry(self, quote_date, market_data):
+        return True
+"""
+        is_valid_sb, msg_sb, _ = PreFlightValidator.validate(bad_sandbox)
+        self.assertFalse(is_valid_sb)
+        self.assertIn("Unauthorized import", msg_sb)
+
+        # AST check allows backtester.policies.base
+        PreFlightValidator.validate_code_ast("from backtester.policies.base import CloseTradeAction")
+
 if __name__ == "__main__":
     unittest.main()

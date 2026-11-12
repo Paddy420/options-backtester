@@ -427,7 +427,12 @@ class StrategyAgentOrchestrator:
         }
         if response_schema is not None:
             gen_config["response_mime_type"] = "application/json"
-            gen_config["response_schema"] = response_schema
+            if hasattr(response_schema, "model_json_schema"):
+                gen_config["response_json_schema"] = response_schema.model_json_schema()
+            elif isinstance(response_schema, dict):
+                gen_config["response_json_schema"] = response_schema
+            else:
+                gen_config["response_schema"] = response_schema
 
         attempts = 1 + len(self.retry_delays)
         last_exc: Optional[Exception] = None
