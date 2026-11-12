@@ -217,6 +217,29 @@ class ExperimentStore:
             except Exception:
                 pass
 
+            # 5. Backfill start_date and end_date in run_metrics from strategy_configs.config_json if missing
+            try:
+                missing_rows = cursor.execute("""
+                    SELECT r.id, sc.config_json
+                    FROM run_metrics r
+                    JOIN strategy_configs sc ON r.hypothesis_id = sc.hypothesis_id
+                    WHERE (r.start_date IS NULL OR r.start_date = '' OR r.end_date IS NULL OR r.end_date = '')
+                """).fetchall()
+                for m_row in missing_rows:
+                    try:
+                        cfg_dict = json.loads(m_row["config_json"])
+                        s_d = cfg_dict.get("start_date")
+                        e_d = cfg_dict.get("end_date")
+                        if s_d or e_d:
+                            cursor.execute(
+                                "UPDATE run_metrics SET start_date = COALESCE(NULLIF(start_date, ''), ?), end_date = COALESCE(NULLIF(end_date, ''), ?) WHERE id = ?",
+                                (str(s_d) if s_d else None, str(e_d) if e_d else None, m_row["id"])
+                            )
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
             conn.commit()
 
     def create_session(self, goal_prompt: str, model: str = "gemini-3.8-flash", session_id: Optional[str] = None) -> str:
@@ -375,7 +398,10 @@ class ExperimentStore:
         limit: int = 50,
         source: Optional[str] = "all",
         best_only: bool = False,
-        strategy: Optional[str] = "all"
+        strategy: Optional[str] = "all",
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        min_days: Optional[int] = 0
     ) -> List[Dict[str, Any]]:
         valid_metrics = {"sharpe_ratio", "sortino_ratio", "cagr", "total_return_pct", "win_rate", "max_drawdown_pct"}
         sort_col = metric if metric in valid_metrics else "sharpe_ratio"
@@ -398,6 +424,20 @@ class ExperimentStore:
             where_clauses.append("COALESCE(sc.strategy_type, 'custom') = ?")
             params.append(strategy)
 
+        if start_date:
+            where_clauses.append("r.start_date IS NOT NULL AND r.start_date >= ?")
+            params.append(start_date)
+
+        if end_date:
+            where_clauses.append("r.end_date IS NOT NULL AND r.end_date <= ?")
+            params.append(end_date)
+
+        if min_days and min_days > 0:
+            where_clauses.append(
+                "r.start_date IS NOT NULL AND r.end_date IS NOT NULL AND (julianday(r.end_date) - julianday(r.start_date) + 1) >= ?"
+            )
+            params.append(min_days)
+
         where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
         params.append(limit)
 
@@ -406,7 +446,7 @@ class ExperimentStore:
                    h.kb_hypothesis_id,
                    s.goal_prompt as session_goal,
                    CASE WHEN h.session_id = 'studio_manual' THEN 'STUDIO' ELSE 'LAB' END as source,
-                   r.id as run_id, r.sharpe_ratio, COALESCE(r.sortino_ratio, 0.0) as sortino_ratio,
+                   r.id as run_id, r.start_date, r.end_date, r.sharpe_ratio, COALESCE(r.sortino_ratio, 0.0) as sortino_ratio,
                    r.cagr, r.total_return_pct, r.max_drawdown_pct, r.win_rate, r.total_trades,
                    COALESCE(r.is_best_in_session, 0) as is_best_in_session,
                    COALESCE(sc.strategy_type, 'custom') as strategy_type,

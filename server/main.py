@@ -293,14 +293,20 @@ def get_top_experiments(
     limit: int = 50,
     source: Optional[str] = "all",
     best_only: bool = False,
-    strategy: Optional[str] = "all"
+    strategy: Optional[str] = "all",
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    min_days: Optional[int] = 0
 ):
     rows = store.get_top_hypotheses(
         metric=metric,
         limit=limit,
         source=source,
         best_only=best_only,
-        strategy=strategy
+        strategy=strategy,
+        start_date=start_date,
+        end_date=end_date,
+        min_days=min_days
     )
     for r in rows:
         if "config_json" in r and isinstance(r["config_json"], str):

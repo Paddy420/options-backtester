@@ -40,7 +40,12 @@
 		Download,
 		RotateCw,
 		Trophy,
-		Scale
+		Scale,
+		ChevronDown,
+		ChevronUp,
+		Copy,
+		Clock,
+		Filter
 	} from 'lucide-svelte';
 
 	// Navigation Tabs
@@ -1307,6 +1312,12 @@
 	let leaderboardBestOnly = $state(false);
 	let leaderboardLimit = $state(50);
 	let leaderboardStrategy = $state('all');
+	let leaderboardPeriodPreset = $state('all');
+	let leaderboardStartDate = $state('');
+	let leaderboardEndDate = $state('');
+	let leaderboardMinDays = $state(0);
+	let expandedExpId = $state<number | string | null>(null);
+	let copiedExpId = $state<number | string | null>(null);
 
 	// Knowledge Base (LLM-Wiki) State
 	let kbEntries = $state<any[]>([]);
@@ -1453,6 +1464,10 @@
 				best_only: String(leaderboardBestOnly),
 				strategy: leaderboardStrategy
 			});
+			if (leaderboardStartDate) params.set('start_date', leaderboardStartDate);
+			if (leaderboardEndDate) params.set('end_date', leaderboardEndDate);
+			if (leaderboardMinDays > 0) params.set('min_days', String(leaderboardMinDays));
+
 			const res = await fetch(`/api/experiments/top?${params.toString()}`);
 			if (res.ok) {
 				topExperiments = await res.json();
@@ -1460,6 +1475,153 @@
 		} catch (e) {
 			console.warn('Backend not yet reachable on static build:', e);
 		}
+	}
+
+	function handlePeriodPresetChange(preset: string) {
+		leaderboardPeriodPreset = preset;
+		if (preset === 'all') {
+			leaderboardStartDate = '';
+			leaderboardEndDate = '';
+		} else if (preset === '2024') {
+			leaderboardStartDate = '2024-01-01';
+			leaderboardEndDate = '2024-12-31';
+		} else if (preset === '2023') {
+			leaderboardStartDate = '2023-01-01';
+			leaderboardEndDate = '2023-12-31';
+		} else if (preset === 'last3y') {
+			leaderboardStartDate = '2022-01-01';
+			leaderboardEndDate = '2024-12-31';
+		} else if (preset === 'last5y') {
+			leaderboardStartDate = '2020-01-01';
+			leaderboardEndDate = '2024-12-31';
+		} else if (preset === 'full') {
+			leaderboardStartDate = '2010-01-01';
+			leaderboardEndDate = '2025-12-31';
+		}
+		loadTopExperiments();
+	}
+
+	function handleCustomDateInput() {
+		leaderboardPeriodPreset = 'custom';
+		loadTopExperiments();
+	}
+
+	function resetLeaderboardFilters() {
+		leaderboardPeriodPreset = 'all';
+		leaderboardStartDate = '';
+		leaderboardEndDate = '';
+		leaderboardMinDays = 0;
+		leaderboardStrategy = 'all';
+		leaderboardSource = 'all';
+		leaderboardBestOnly = false;
+		loadTopExperiments();
+	}
+
+	function toggleExpandRow(id: any) {
+		expandedExpId = expandedExpId === id ? null : id;
+	}
+
+	async function copyConfigJson(exp: any) {
+		try {
+			const cfg = exp.config || {};
+			await navigator.clipboard.writeText(JSON.stringify(cfg, null, 2));
+			const expKey = exp.run_id ?? exp.id ?? exp.hypothesis_id;
+			copiedExpId = expKey;
+			setTimeout(() => {
+				if (copiedExpId === expKey) {
+					copiedExpId = null;
+				}
+			}, 2000);
+		} catch (err) {
+			console.warn('Could not copy config JSON:', err);
+		}
+	}
+
+	function getCoreParamPills(exp: any): { label: string; cls: string; tip?: string }[] {
+		const cfg = exp.config || {};
+		const pills: { label: string; cls: string; tip?: string }[] = [];
+
+		// 1. Legs / Structure (DTE & Delta / Wings)
+		if (cfg.legs && Array.isArray(cfg.legs) && cfg.legs.length > 0) {
+			if (cfg.legs.length === 1) {
+				const l = cfg.legs[0];
+				const dte = l.target_dte ?? 30;
+				const delta = l.target_delta ? `${Math.round(Math.abs(l.target_delta) * 100)}Δ` : '';
+				const opt = l.option_type === 'P' ? 'Put' : 'Call';
+				pills.push({
+					label: `${dte} DTE${delta ? ` · ${delta}` : ''} ${opt}`,
+					cls: 'bg-sky-500/10 text-sky-300 border-sky-500/30'
+				});
+			} else if (cfg.legs.length === 2) {
+				const shortLeg = cfg.legs.find((l: any) => l.action === 'SELL') || cfg.legs[0];
+				const longLeg = cfg.legs.find((l: any) => l.action === 'BUY') || cfg.legs[1];
+				const dte = shortLeg.target_dte ?? cfg.legs[0].target_dte ?? 30;
+				const shortDelta = shortLeg.target_delta ? `${Math.round(Math.abs(shortLeg.target_delta) * 100)}Δ` : '';
+				let wingText = '';
+				if (longLeg?.strike_offset !== undefined && longLeg?.strike_offset !== null) {
+					wingText = `${Math.abs(longLeg.strike_offset)}pt Wing`;
+				} else if (longLeg?.target_delta) {
+					wingText = `${Math.round(Math.abs(longLeg.target_delta) * 100)}Δ`;
+				}
+				pills.push({
+					label: `${dte} DTE${shortDelta ? ` · ${shortDelta}` : ''}${wingText ? ` / ${wingText}` : ''}`,
+					cls: 'bg-sky-500/10 text-sky-300 border-sky-500/30'
+				});
+			} else {
+				const dte = cfg.legs[0].target_dte ?? 30;
+				pills.push({
+					label: `${dte} DTE · ${cfg.legs.length} Legs`,
+					cls: 'bg-sky-500/10 text-sky-300 border-sky-500/30'
+				});
+			}
+		}
+
+		// 2. Exit Rules (TP / SL / DTE Exit)
+		const er = cfg.exit_rules || {};
+		const exitParts: string[] = [];
+		if (er.profit_target_pct !== undefined && er.profit_target_pct !== null) {
+			exitParts.push(`TP ${(er.profit_target_pct * 100).toFixed(0)}%`);
+		}
+		if (er.stop_loss_pct !== undefined && er.stop_loss_pct !== null) {
+			exitParts.push(`SL ${(er.stop_loss_pct * 100).toFixed(0)}%`);
+		}
+		if (er.dte_limit !== undefined && er.dte_limit !== null && er.dte_limit > 0) {
+			exitParts.push(`Exit ${er.dte_limit} DTE`);
+		}
+		if (exitParts.length > 0) {
+			pills.push({
+				label: exitParts.join(' · '),
+				cls: 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
+			});
+		}
+
+		// 3. Roll Rules
+		if (cfg.roll_rules && Array.isArray(cfg.roll_rules) && cfg.roll_rules.length > 0) {
+			const r = cfg.roll_rules[0];
+			const val = r.trigger_value !== undefined && r.trigger_value !== null ? ` ${r.trigger_value}` : '';
+			pills.push({
+				label: `Roll @ ${r.trigger_event}${val}`,
+				cls: 'bg-purple-500/10 text-purple-300 border-purple-500/30'
+			});
+		}
+
+		// 4. Entry Filters
+		const ef = cfg.entry_filters || {};
+		const filterParts: string[] = [];
+		if (ef.custom_entry_rules && Array.isArray(ef.custom_entry_rules) && ef.custom_entry_rules.length > 0) {
+			filterParts.push(ef.custom_entry_rules[0].slice(0, 18));
+		}
+		if (ef.distance_to_sma_atr_min !== undefined && ef.distance_to_sma_atr_min !== null) {
+			filterParts.push(`SMA${ef.sma_period || 50} Trend`);
+		}
+		if (filterParts.length > 0) {
+			pills.push({
+				label: filterParts.join(' · '),
+				cls: 'bg-amber-500/10 text-amber-300 border-amber-500/30'
+			});
+		}
+
+		return pills;
 	}
 
 	async function markRunAsBest(runId: number) {
@@ -3286,16 +3448,17 @@
 								</div>
 
 								{#if hoveredIndex !== null && equityCurve[hoveredIndex]}
+									{@const hPoint = equityCurve[hoveredIndex]}
 									<div class="flex flex-wrap items-center gap-3 font-mono text-xs">
-										<span class="text-slate-400">{equityCurve[hoveredIndex].quote_date}:</span>
+										<span class="text-slate-400">{hPoint.quote_date}:</span>
 										<span class="font-bold text-emerald-400">
-											Strategie: ${equityCurve[hoveredIndex].total_equity.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+											Strategie: ${hPoint.total_equity.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
 										</span>
-										{#if showBenchmark && equityCurve[hoveredIndex].underlying_equity !== null && equityCurve[hoveredIndex].underlying_equity !== undefined}
+										{#if showBenchmark && hPoint.underlying_equity !== null && hPoint.underlying_equity !== undefined}
 											<span class="font-bold text-indigo-400">
-												B&H: ${equityCurve[hoveredIndex].underlying_equity.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+												B&H: ${hPoint.underlying_equity.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
 											</span>
-											{@const diff = equityCurve[hoveredIndex].total_equity - equityCurve[hoveredIndex].underlying_equity}
+											{@const diff = hPoint.total_equity - hPoint.underlying_equity}
 											<span class="font-bold {diff >= 0 ? 'text-emerald-400' : 'text-rose-400'}">
 												({diff >= 0 ? '+' : ''}${diff.toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 0 })} Alpha)
 											</span>
@@ -4109,104 +4272,183 @@
 			</div>
 		{:else if activeTab === 'experiments'}
 			<!-- Tab 3: Leaderboard & SQLite Store -->
-			<div class="w-full flex flex-col space-y-5 max-w-5xl mx-auto pb-16">
+			<div class="w-full flex flex-col space-y-5 max-w-7xl mx-auto pb-16">
 				<!-- Header & Interactive Filter Bar -->
-				<div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
-					<div>
-						<h2 class="text-sm font-bold text-white flex items-center gap-2">
-							<BarChart3 class="h-4 w-4 text-sky-400" />
-							<span>Strategie-Leaderboard (SQLite Store)</span>
-						</h2>
-						<p class="text-xs text-slate-400">Alle vom Agenten im Labor sowie im Studio erprobten Hypothesen & Backtests</p>
+				<div class="flex flex-col gap-3 border-b border-slate-800 pb-4">
+					<!-- Top Bar: Title & Primary Controls -->
+					<div class="flex flex-wrap items-center justify-between gap-3">
+						<div>
+							<h2 class="text-sm font-bold text-white flex items-center gap-2">
+								<BarChart3 class="h-4 w-4 text-sky-400" />
+								<span>Strategie-Leaderboard (SQLite Store)</span>
+							</h2>
+							<p class="text-xs text-slate-400">Alle vom Agenten im Labor sowie im Studio erprobten Hypothesen & Backtests</p>
+						</div>
+
+						<div class="flex flex-wrap items-center gap-2.5">
+							<!-- Source Filter Tabs -->
+							<div class="flex items-center rounded-lg border border-slate-800 bg-slate-950 p-0.5">
+								<button
+									type="button"
+									onclick={() => { leaderboardSource = 'all'; loadTopExperiments(); }}
+									class="rounded-md px-2.5 py-1 text-xs font-medium transition {leaderboardSource === 'all' ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-white'}"
+								>
+									Alle ({topExperiments.length})
+								</button>
+								<button
+									type="button"
+									onclick={() => { leaderboardSource = 'lab'; loadTopExperiments(); }}
+									class="flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium transition {leaderboardSource === 'lab' ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-white'}"
+								>
+									<Sparkles class="h-3 w-3" />
+									<span>Labor</span>
+								</button>
+								<button
+									type="button"
+									onclick={() => { leaderboardSource = 'studio'; loadTopExperiments(); }}
+									class="flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium transition {leaderboardSource === 'studio' ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-white'}"
+								>
+									<Sliders class="h-3 w-3" />
+									<span>Studio</span>
+								</button>
+							</div>
+
+							<!-- Only Best per Session Checkbox -->
+							<label class="flex items-center gap-1.5 cursor-pointer text-xs text-slate-300 bg-slate-900 border border-slate-800 px-2 py-1 rounded-lg">
+								<input
+									type="checkbox"
+									bind:checked={leaderboardBestOnly}
+									onchange={loadTopExperiments}
+									class="rounded border-slate-700 bg-slate-950 text-sky-500 focus:ring-0"
+								/>
+								<span class="text-[11px] font-medium flex items-center gap-1">
+									<Trophy class="h-3 w-3 text-amber-400" />
+									<span>Nur Session-Beste</span>
+								</span>
+							</label>
+
+							<!-- Sort Select -->
+							<div class="flex items-center gap-1 text-xs text-slate-400">
+								<span>Sortierung:</span>
+								<select
+									bind:value={selectedSort}
+									onchange={loadTopExperiments}
+									class="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-white"
+								>
+									<option value="sharpe_ratio">Sharpe Ratio</option>
+									<option value="cagr">CAGR (%)</option>
+									<option value="max_drawdown_pct">Niedrigster MaxDD</option>
+									<option value="win_rate">Win Rate (%)</option>
+									<option value="total_return_pct">Total Return (%)</option>
+								</select>
+							</div>
+
+							<!-- Limit Select -->
+							<div class="flex items-center gap-1 text-xs text-slate-400">
+								<span>Limit:</span>
+								<select
+									bind:value={leaderboardLimit}
+									onchange={loadTopExperiments}
+									class="rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-white"
+								>
+									<option value={10}>10</option>
+									<option value={25}>25</option>
+									<option value={50}>50</option>
+									<option value={100}>100</option>
+								</select>
+							</div>
+						</div>
 					</div>
 
-					<div class="flex flex-wrap items-center gap-2.5">
-						<!-- Source Filter Tabs -->
-						<div class="flex items-center rounded-lg border border-slate-800 bg-slate-950 p-0.5">
+					<!-- Second Row: Time Horizon & Parameter Filtering Bar -->
+					<div class="flex flex-wrap items-center justify-between gap-2.5 pt-1 text-xs text-slate-400">
+						<div class="flex flex-wrap items-center gap-2">
+							<!-- Time Horizon Presets -->
+							<div class="flex items-center gap-1">
+								<Calendar class="h-3.5 w-3.5 text-sky-400" />
+								<span>Zeitfenster:</span>
+								<select
+									value={leaderboardPeriodPreset}
+									onchange={(e) => handlePeriodPresetChange(e.currentTarget.value)}
+									class="rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-white"
+								>
+									<option value="all">Alle Zeiträume</option>
+									<option value="2024">2024 (01/24 - 12/24)</option>
+									<option value="2023">2023 (01/23 - 12/23)</option>
+									<option value="last3y">Letzte 3 Jahre (2022-2024)</option>
+									<option value="last5y">Letzte 5 Jahre (2020-2024)</option>
+									<option value="full">Full History (2010-2025)</option>
+									<option value="custom">Freie Datumswahl</option>
+								</select>
+							</div>
+
+							<!-- Manual Date Inputs (From / To) -->
+							<div class="flex items-center gap-1.5 bg-slate-900/90 border border-slate-800 rounded-lg px-2 py-0.5">
+								<span class="text-[11px] text-slate-400">Von:</span>
+								<input
+									type="date"
+									bind:value={leaderboardStartDate}
+									onchange={handleCustomDateInput}
+									class="bg-transparent border-0 text-slate-200 text-xs p-0.5 focus:ring-0 focus:outline-none w-28 font-mono"
+								/>
+								<span class="text-[11px] text-slate-500">&rarr;</span>
+								<span class="text-[11px] text-slate-400">Bis:</span>
+								<input
+									type="date"
+									bind:value={leaderboardEndDate}
+									onchange={handleCustomDateInput}
+									class="bg-transparent border-0 text-slate-200 text-xs p-0.5 focus:ring-0 focus:outline-none w-28 font-mono"
+								/>
+							</div>
+
+							<!-- Minimum Test Duration Filter -->
+							<div class="flex items-center gap-1">
+								<Clock class="h-3.5 w-3.5 text-amber-400" />
+								<span>Mindestdauer:</span>
+								<select
+									bind:value={leaderboardMinDays}
+									onchange={loadTopExperiments}
+									class="rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-white"
+								>
+									<option value={0}>Alle Laufzeiten</option>
+									<option value={30}>&ge; 1 Monat (30 Tage)</option>
+									<option value={90}>&ge; 3 Monate (90 Tage)</option>
+									<option value={180}>&ge; 6 Monate (180 Tage)</option>
+									<option value={365}>&ge; 1 Jahr (365 Tage)</option>
+									<option value={1095}>&ge; 3 Jahre</option>
+									<option value={1825}>&ge; 5 Jahre</option>
+									<option value={3650}>&ge; 10 Jahre</option>
+								</select>
+							</div>
+
+							<!-- Strategy Filter Select -->
+							<div class="flex items-center gap-1">
+								<Filter class="h-3.5 w-3.5 text-sky-400" />
+								<span>Strategie:</span>
+								<select
+									bind:value={leaderboardStrategy}
+									onchange={loadTopExperiments}
+									class="rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-white"
+								>
+									<option value="all">Alle Strategien</option>
+									{#each kbStrategies.filter((s) => s.slug !== '_global') as st}
+										<option value={st.slug}>{st.label}</option>
+									{/each}
+								</select>
+							</div>
+						</div>
+
+						<!-- Reset Filters Button if any filter active -->
+						{#if leaderboardPeriodPreset !== 'all' || leaderboardStartDate || leaderboardEndDate || leaderboardMinDays > 0 || leaderboardStrategy !== 'all' || leaderboardSource !== 'all' || leaderboardBestOnly}
 							<button
 								type="button"
-								onclick={() => { leaderboardSource = 'all'; loadTopExperiments(); }}
-								class="rounded-md px-2.5 py-1 text-xs font-medium transition {leaderboardSource === 'all' ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-white'}"
+								onclick={resetLeaderboardFilters}
+								class="flex items-center gap-1 text-[11px] text-slate-400 hover:text-amber-400 transition underline underline-offset-2 ml-auto"
 							>
-								Alle ({topExperiments.length})
+								<Undo2 class="h-3 w-3" />
+								<span>Filter zurücksetzen</span>
 							</button>
-							<button
-								type="button"
-								onclick={() => { leaderboardSource = 'lab'; loadTopExperiments(); }}
-								class="flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium transition {leaderboardSource === 'lab' ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-white'}"
-							>
-								<Sparkles class="h-3 w-3" />
-								<span>Labor</span>
-							</button>
-							<button
-								type="button"
-								onclick={() => { leaderboardSource = 'studio'; loadTopExperiments(); }}
-								class="flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium transition {leaderboardSource === 'studio' ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-white'}"
-							>
-								<Sliders class="h-3 w-3" />
-								<span>Studio</span>
-							</button>
-						</div>
-
-						<!-- Only Best per Session Checkbox -->
-						<label class="flex items-center gap-1.5 cursor-pointer text-xs text-slate-300 bg-slate-900 border border-slate-800 px-2 py-1 rounded-lg">
-							<input
-								type="checkbox"
-								bind:checked={leaderboardBestOnly}
-								onchange={loadTopExperiments}
-								class="rounded border-slate-700 bg-slate-950 text-sky-500 focus:ring-0"
-							/>
-							<span class="text-[11px] font-medium flex items-center gap-1">
-								<Trophy class="h-3 w-3 text-amber-400" />
-								<span>Nur Session-Beste</span>
-							</span>
-						</label>
-
-						<!-- Strategy Filter Select -->
-						<div class="flex items-center gap-1 text-xs text-slate-400">
-							<span>Strategie:</span>
-							<select
-								bind:value={leaderboardStrategy}
-								onchange={loadTopExperiments}
-								class="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-white"
-							>
-								<option value="all">Alle Strategien</option>
-								{#each kbStrategies.filter((s) => s.slug !== '_global') as st}
-									<option value={st.slug}>{st.label}</option>
-								{/each}
-							</select>
-						</div>
-
-						<!-- Limit Select -->
-						<div class="flex items-center gap-1 text-xs text-slate-400">
-							<span>Limit:</span>
-							<select
-								bind:value={leaderboardLimit}
-								onchange={loadTopExperiments}
-								class="rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-white"
-							>
-								<option value={10}>10</option>
-								<option value={25}>25</option>
-								<option value={50}>50</option>
-								<option value={100}>100</option>
-							</select>
-						</div>
-
-						<!-- Sort Select -->
-						<div class="flex items-center gap-1 text-xs text-slate-400">
-							<span>Sortierung:</span>
-							<select
-								bind:value={selectedSort}
-								onchange={loadTopExperiments}
-								class="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-white"
-							>
-								<option value="sharpe_ratio">Sharpe Ratio</option>
-								<option value="cagr">CAGR (%)</option>
-								<option value="max_drawdown_pct">Niedrigster MaxDD</option>
-								<option value="win_rate">Win Rate (%)</option>
-								<option value="total_return_pct">Total Return (%)</option>
-							</select>
-						</div>
+						{/if}
 					</div>
 				</div>
 
@@ -4214,8 +4456,10 @@
 					<table class="w-full text-left text-xs">
 						<thead class="sticky top-0 bg-slate-900 text-[10px] uppercase text-slate-400 border-b border-slate-800">
 							<tr>
+								<th class="p-2.5 w-8"></th>
 								<th class="p-2.5">Quelle & Strategie</th>
-								<th class="p-2.5">Hypothese & Parameter</th>
+								<th class="p-2.5">Test-Zeitraum</th>
+								<th class="p-2.5">Hypothese & Parameter-DNA</th>
 								<th class="p-2.5">Sharpe</th>
 								<th class="p-2.5">CAGR</th>
 								<th class="p-2.5">Max DD</th>
@@ -4226,7 +4470,27 @@
 						</thead>
 						<tbody class="divide-y divide-slate-800 font-mono text-[11px]">
 							{#each topExperiments as exp}
-								<tr class="hover:bg-slate-800/40">
+								{@const expKey = exp.run_id ?? exp.id ?? exp.hypothesis_id}
+								{@const isExpanded = expandedExpId === expKey}
+								{@const pills = getCoreParamPills(exp)}
+								<tr class="hover:bg-slate-800/40 transition-colors {isExpanded ? 'bg-slate-800/30' : ''}">
+									<!-- Expand / Collapse Toggle -->
+									<td class="p-2 text-center w-8">
+										<button
+											type="button"
+											onclick={() => toggleExpandRow(expKey)}
+											class="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white transition"
+											title={isExpanded ? 'Details zuklappen' : 'Parameter & Details aufklappen'}
+										>
+											{#if isExpanded}
+												<ChevronUp class="h-3.5 w-3.5 text-sky-400" />
+											{:else}
+												<ChevronDown class="h-3.5 w-3.5 text-slate-400" />
+											{/if}
+										</button>
+									</td>
+
+									<!-- Source & Archetype -->
 									<td class="p-2.5 font-sans whitespace-nowrap">
 										<div class="flex flex-col gap-1 items-start">
 											{#if exp.source === 'LAB' || (exp.session_id && exp.session_id !== 'studio_manual')}
@@ -4270,32 +4534,291 @@
 											</div>
 										</div>
 									</td>
-									<td class="p-2.5 font-sans">
+
+									<!-- Test Period (Start to End) -->
+									<td class="p-2.5 font-mono text-[11px] whitespace-nowrap text-slate-300">
+										{#if exp.start_date && exp.end_date}
+											<div class="flex items-center gap-1.5">
+												<span>{exp.start_date}</span>
+												<span class="text-slate-500">&rarr;</span>
+												<span>{exp.end_date}</span>
+											</div>
+										{:else if exp.config?.start_date && exp.config?.end_date}
+											<div class="flex items-center gap-1.5">
+												<span>{exp.config.start_date}</span>
+												<span class="text-slate-500">&rarr;</span>
+												<span>{exp.config.end_date}</span>
+											</div>
+										{:else}
+											<span class="text-slate-500 italic">-</span>
+										{/if}
+									</td>
+
+									<!-- Hypothesis & Core Parameter DNA -->
+									<td class="p-2.5 font-sans min-w-[240px]">
 										<div class="font-medium text-slate-200">{exp.hypothesis_text}</div>
 										{#if exp.session_goal && exp.session_id !== 'studio_manual'}
 											<div class="text-[10px] text-slate-400 italic">Ziel: "{exp.session_goal}"</div>
 										{:else if exp.economic_rationale}
 											<div class="text-[10px] text-slate-400 italic">{exp.economic_rationale}</div>
 										{/if}
+
+										<!-- Core-4 Parameter DNA Badges -->
+										{#if pills.length > 0}
+											<div class="mt-1.5 flex flex-wrap items-center gap-1 font-mono text-[10px]">
+												{#each pills as pill}
+													<span class="rounded border px-1.5 py-0.5 font-semibold {pill.cls}">
+														{pill.label}
+													</span>
+												{/each}
+											</div>
+										{/if}
 									</td>
+
+									<!-- Metrics -->
 									<td class="p-2.5 font-bold text-sky-400">{exp.sharpe_ratio?.toFixed(2)}</td>
 									<td class="p-2.5 text-emerald-400">{exp.cagr?.toFixed(1)}%</td>
 									<td class="p-2.5 text-rose-400">{exp.max_drawdown_pct?.toFixed(1)}%</td>
 									<td class="p-2.5 text-amber-400">{((exp.win_rate !== undefined && exp.win_rate !== null ? (exp.win_rate > 1 ? exp.win_rate : exp.win_rate * 100) : 0)).toFixed(0)}%</td>
 									<td class="p-2.5 text-slate-300">{exp.total_trades ?? '-'}</td>
+
+									<!-- Actions -->
 									<td class="p-2.5 text-right whitespace-nowrap">
-										<button
-											onclick={() => loadExperimentIntoStudio(exp)}
-											class="rounded bg-sky-600/30 px-3 py-1 text-[11px] font-semibold text-sky-400 hover:bg-sky-600 hover:text-white transition font-sans"
-										>
-											Im Studio öffnen
-										</button>
+										<div class="flex items-center justify-end gap-1.5">
+											<button
+												onclick={() => loadExperimentIntoStudio(exp)}
+												class="rounded bg-sky-600/30 px-2.5 py-1 text-[11px] font-semibold text-sky-400 hover:bg-sky-600 hover:text-white transition font-sans"
+											>
+												Im Studio öffnen
+											</button>
+											<button
+												type="button"
+												onclick={() => toggleExpandRow(expKey)}
+												class="rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-300 hover:bg-slate-700 hover:text-white transition font-sans"
+											>
+												{isExpanded ? 'Schließen' : 'Details'}
+											</button>
+										</div>
 									</td>
 								</tr>
+
+								<!-- Expandable Detailed Configuration Drawer -->
+								{#if isExpanded}
+									<tr class="bg-slate-950/70 border-b border-slate-800">
+										<td colspan="10" class="p-4 font-sans">
+											<div class="space-y-4 rounded-xl border border-slate-800/90 bg-slate-900/90 p-4 text-xs">
+												<!-- Drawer Header Bar -->
+												<div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-2.5">
+													<div class="flex items-center gap-2">
+														<Sliders class="h-4 w-4 text-sky-400" />
+														<span class="font-bold text-slate-100">Vollständige Konfiguration & Parameter</span>
+														<span class="text-[11px] text-slate-400 font-mono">({exp.strategy_label || exp.strategy_type || 'Custom'})</span>
+													</div>
+													<div class="flex items-center gap-2 font-sans">
+														<button
+															type="button"
+															onclick={() => copyConfigJson(exp)}
+															class="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-700 hover:text-white transition"
+														>
+															{#if copiedExpId === expKey}
+																<Check class="h-3.5 w-3.5 text-emerald-400" />
+																<span class="text-emerald-400">Kopiert!</span>
+															{:else}
+																<Copy class="h-3.5 w-3.5 text-slate-400" />
+																<span>JSON kopieren</span>
+															{/if}
+														</button>
+														<button
+															type="button"
+															onclick={() => loadExperimentIntoStudio(exp)}
+															class="flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1 text-xs font-semibold text-white hover:bg-sky-500 transition"
+														>
+															<Sliders class="h-3.5 w-3.5" />
+															<span>Im Studio laden</span>
+														</button>
+													</div>
+												</div>
+
+												<!-- 4-Card Responsive Parameter Grid -->
+												<div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+													<!-- Card 1: Setup & Legs -->
+													<div class="rounded-lg border border-slate-800 bg-slate-950/60 p-3 space-y-2">
+														<div class="font-bold text-sky-400 flex items-center gap-1.5 text-[11px] uppercase tracking-wider">
+															<Layers class="h-3.5 w-3.5" />
+															<span>Setup & Legs</span>
+														</div>
+														{#if exp.config?.legs && exp.config.legs.length > 0}
+															<div class="space-y-1.5 font-mono text-[11px]">
+																{#each exp.config.legs as leg}
+																	<div class="rounded bg-slate-900 border border-slate-800/80 p-1.5 flex items-center justify-between">
+																		<div class="flex items-center gap-1.5">
+																			<span class="font-bold {leg.action === 'SELL' ? 'text-rose-400' : 'text-emerald-400'}">
+																				{leg.action}
+																			</span>
+																			<span class="text-slate-200">{leg.option_type === 'P' ? 'PUT' : 'CALL'}</span>
+																			<span class="text-slate-400">({leg.contracts || 1}x)</span>
+																		</div>
+																		<div class="text-right text-[10px] text-slate-300">
+																			{#if leg.strike_offset !== undefined && leg.strike_offset !== null}
+																				<span>Offset: {leg.strike_offset > 0 ? `+${leg.strike_offset}` : leg.strike_offset}</span>
+																			{:else if leg.target_delta}
+																				<span>Delta: {leg.target_delta}</span>
+																			{/if}
+																			<span class="text-slate-500 ml-1">&bull; {leg.target_dte} DTE</span>
+																		</div>
+																	</div>
+																{/each}
+															</div>
+														{:else}
+															<div class="text-slate-500 italic text-[11px]">Keine Legs definiert</div>
+														{/if}
+													</div>
+
+													<!-- Card 2: Entry-Regeln & Filter -->
+													<div class="rounded-lg border border-slate-800 bg-slate-950/60 p-3 space-y-2">
+														<div class="font-bold text-amber-400 flex items-center gap-1.5 text-[11px] uppercase tracking-wider">
+															<Filter class="h-3.5 w-3.5" />
+															<span>Entry & Filter</span>
+														</div>
+														<div class="space-y-1 text-[11px]">
+															<div>
+																<span class="text-slate-400">Tage:</span>
+																<span class="text-slate-200 ml-1 font-mono">
+																	{#if exp.config?.entry_filters?.weekdays && exp.config.entry_filters.weekdays.length > 0}
+																		{exp.config.entry_filters.weekdays.map((d: number) => ['Mo','Di','Mi','Do','Fr','Sa','So'][d]).join(', ')}
+																	{:else}
+																		Alle Tage
+																	{/if}
+																</span>
+															</div>
+															{#if exp.config?.entry_filters?.min_underlying_price}
+																<div>
+																	<span class="text-slate-400">Min. Kurs:</span>
+																	<span class="text-slate-200 ml-1 font-mono">${exp.config.entry_filters.min_underlying_price}</span>
+																</div>
+															{/if}
+															{#if exp.config?.entry_filters?.min_entry_premium}
+																<div>
+																	<span class="text-slate-400">Min. Prämie:</span>
+																	<span class="text-slate-200 ml-1 font-mono">${exp.config.entry_filters.min_entry_premium}</span>
+																</div>
+															{/if}
+															{#if exp.config?.entry_filters?.distance_to_sma_atr_min !== undefined && exp.config?.entry_filters?.distance_to_sma_atr_min !== null}
+																<div>
+																	<span class="text-slate-400">SMA/ATR:</span>
+																	<span class="text-slate-200 ml-1 font-mono">SMA({exp.config.entry_filters.sma_period || 50}) / ATR({exp.config.entry_filters.atr_period || 14})</span>
+																</div>
+															{/if}
+															{#if exp.config?.entry_filters?.custom_entry_rules && exp.config.entry_filters.custom_entry_rules.length > 0}
+																<div class="pt-1">
+																	<span class="text-slate-400 block mb-0.5">Custom Entry Rules:</span>
+																	<div class="space-y-1">
+																		{#each exp.config.entry_filters.custom_entry_rules as r}
+																			<span class="block rounded bg-slate-900 border border-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">{r}</span>
+																		{/each}
+																	</div>
+																</div>
+															{/if}
+														</div>
+													</div>
+
+													<!-- Card 3: Exit- & Roll-Regeln -->
+													<div class="rounded-lg border border-slate-800 bg-slate-950/60 p-3 space-y-2">
+														<div class="font-bold text-emerald-400 flex items-center gap-1.5 text-[11px] uppercase tracking-wider">
+															<ShieldCheck class="h-3.5 w-3.5" />
+															<span>Exit & Rolling</span>
+														</div>
+														<div class="space-y-1 text-[11px]">
+															<div>
+																<span class="text-slate-400">Take Profit:</span>
+																<span class="text-emerald-400 ml-1 font-mono">
+																	{exp.config?.exit_rules?.profit_target_pct !== undefined && exp.config?.exit_rules?.profit_target_pct !== null ? `${(exp.config.exit_rules.profit_target_pct * 100).toFixed(0)}%` : '-'}
+																</span>
+															</div>
+															<div>
+																<span class="text-slate-400">Stop Loss:</span>
+																<span class="text-rose-400 ml-1 font-mono">
+																	{exp.config?.exit_rules?.stop_loss_pct !== undefined && exp.config?.exit_rules?.stop_loss_pct !== null ? `${(exp.config.exit_rules.stop_loss_pct * 100).toFixed(0)}%` : '-'}
+																</span>
+															</div>
+															<div>
+																<span class="text-slate-400">DTE Exit:</span>
+																<span class="text-slate-200 ml-1 font-mono">
+																	{exp.config?.exit_rules?.dte_limit !== undefined && exp.config?.exit_rules?.dte_limit !== null ? `${exp.config.exit_rules.dte_limit} DTE` : '-'}
+																</span>
+															</div>
+															{#if exp.config?.roll_rules && exp.config.roll_rules.length > 0}
+																<div class="pt-1">
+																	<span class="text-slate-400 block mb-0.5">Roll-Regeln ({exp.config.roll_rules.length}):</span>
+																	<div class="space-y-1">
+																		{#each exp.config.roll_rules as rr}
+																			<div class="rounded bg-slate-900 border border-slate-800 p-1 font-mono text-[10px] text-purple-300">
+																				{rr.trigger_event}{rr.trigger_value !== undefined && rr.trigger_value !== null ? ` ${rr.trigger_value}` : ''} &rarr; {rr.roll_action}
+																			</div>
+																		{/each}
+																	</div>
+																</div>
+															{/if}
+														</div>
+													</div>
+
+													<!-- Card 4: Kapital & Portfolio -->
+													<div class="rounded-lg border border-slate-800 bg-slate-950/60 p-3 space-y-2">
+														<div class="font-bold text-sky-400 flex items-center gap-1.5 text-[11px] uppercase tracking-wider">
+															<DollarSign class="h-3.5 w-3.5" />
+															<span>Kapital & Sizing</span>
+														</div>
+														<div class="space-y-1 text-[11px]">
+															<div>
+																<span class="text-slate-400">Startkapital:</span>
+																<span class="text-slate-200 ml-1 font-mono">${(exp.config?.initial_capital || 100000).toLocaleString()}</span>
+															</div>
+															<div>
+																<span class="text-slate-400">Sizing:</span>
+																<span class="text-slate-200 ml-1 font-mono">
+																	{#if exp.config?.sizing_mode === 'RISK_PCT'}
+																		Risk {((exp.config.risk_pct || 0.02) * 100).toFixed(1)}%
+																	{:else if exp.config?.sizing_mode === 'FIXED_CONTRACTS'}
+																		{exp.config.fixed_contracts || 1} Kontrakt(e)
+																	{:else}
+																		{exp.config?.sizing_mode || 'Risk 2%'}
+																	{/if}
+																</span>
+															</div>
+															<div>
+																<span class="text-slate-400">Margin:</span>
+																<span class="text-slate-200 ml-1 font-mono">
+																	{exp.config?.margin_mode || 'PORTFOLIO'} (Max {((exp.config?.max_margin_usage_pct || 0.70) * 100).toFixed(0)}%)
+																</span>
+															</div>
+															<div>
+																<span class="text-slate-400">Slippage:</span>
+																<span class="text-slate-200 ml-1 font-mono">${exp.config?.slippage ?? 0.05} / Leg</span>
+															</div>
+														</div>
+													</div>
+												</div>
+
+												<!-- Policy Code if custom -->
+												{#if exp.policy_code || exp.config?.policy_code}
+													<div class="rounded-lg border border-slate-800 bg-slate-950/80 p-3 space-y-1.5">
+														<div class="flex items-center justify-between text-[11px]">
+															<span class="font-bold text-purple-400 flex items-center gap-1.5 uppercase tracking-wider">
+																<Terminal class="h-3.5 w-3.5" />
+																<span>Synthetisierter Policy Code</span>
+															</span>
+														</div>
+														<pre class="max-h-48 overflow-y-auto rounded bg-slate-900/90 p-2 font-mono text-[10px] text-slate-300 border border-slate-800">{exp.policy_code || exp.config?.policy_code}</pre>
+													</div>
+												{/if}
+											</div>
+										</td>
+									</tr>
+								{/if}
 							{/each}
 							{#if topExperiments.length === 0}
 								<tr>
-									<td colspan="8" class="p-8 text-center text-slate-500 italic font-sans text-xs">
+									<td colspan="10" class="p-8 text-center text-slate-500 italic font-sans text-xs">
 										Keine Experimente für diesen Filter gefunden. Starte einen Lauf im Studio oder führe eine Forschung im Labor durch!
 									</td>
 								</tr>

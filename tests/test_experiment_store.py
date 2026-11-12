@@ -242,5 +242,87 @@ class TestExperimentStoreAndStress(unittest.TestCase):
         self.assertEqual(len(best_after_reopen), 1)
         self.assertEqual(best_after_reopen[0]["hypothesis_id"], h_lab2)
 
+    def test_date_and_duration_filtering(self):
+        s_id = self.store.create_session("Date Filter Session")
+
+        # Run 1: 1 year test in 2023
+        h1 = self.store.save_hypothesis(s_id, "2023 Full Year Test", generation=0)
+        self.store.save_run_result(
+            hypothesis_id=h1,
+            config_dict={"start_date": "2023-01-01", "end_date": "2023-12-31"},
+            policy_code=None,
+            metrics={"sharpe_ratio": 2.5, "start_date": "2023-01-01", "end_date": "2023-12-31", "total_trades": 10},
+            closed_trades=[]
+        )
+
+        # Run 2: 15-year test (2010 to 2025)
+        h2 = self.store.save_hypothesis(s_id, "15 Year All-Weather Test", generation=1)
+        self.store.save_run_result(
+            hypothesis_id=h2,
+            config_dict={"start_date": "2010-01-01", "end_date": "2025-01-01"},
+            policy_code=None,
+            metrics={"sharpe_ratio": 1.8, "start_date": "2010-01-01", "end_date": "2025-01-01", "total_trades": 150},
+            closed_trades=[]
+        )
+
+        # Run 3: Short 3-month test in 2024
+        h3 = self.store.save_hypothesis(s_id, "3 Month Test in 2024", generation=2)
+        self.store.save_run_result(
+            hypothesis_id=h3,
+            config_dict={"start_date": "2024-01-01", "end_date": "2024-03-31"},
+            policy_code=None,
+            metrics={"sharpe_ratio": 3.0, "start_date": "2024-01-01", "end_date": "2024-03-31", "total_trades": 5},
+            closed_trades=[]
+        )
+
+        # 1. Verify start_date and end_date are retrieved
+        all_results = self.store.get_top_hypotheses(metric="sharpe_ratio", limit=10)
+        h1_res = next(r for r in all_results if r["hypothesis_id"] == h1)
+        self.assertEqual(h1_res["start_date"], "2023-01-01")
+        self.assertEqual(h1_res["end_date"], "2023-12-31")
+
+        # 2. Filter by min_days = 365 (should match h1 and h2, but exclude h3)
+        long_runs = self.store.get_top_hypotheses(min_days=365, limit=10)
+        hypo_ids = [r["hypothesis_id"] for r in long_runs]
+        self.assertIn(h1, hypo_ids)
+        self.assertIn(h2, hypo_ids)
+        self.assertNotIn(h3, hypo_ids)
+
+        # 3. Filter by min_days = 1825 (>= 5 years: should only match h2)
+        multi_year_runs = self.store.get_top_hypotheses(min_days=1825, limit=10)
+        self.assertEqual(len(multi_year_runs), 1)
+        self.assertEqual(multi_year_runs[0]["hypothesis_id"], h2)
+
+        # 4. Filter by start_date >= 2023-01-01 (should exclude 2010 test h2)
+        recent_starts = self.store.get_top_hypotheses(start_date="2023-01-01", limit=10)
+        recent_ids = [r["hypothesis_id"] for r in recent_starts]
+        self.assertIn(h1, recent_ids)
+        self.assertIn(h3, recent_ids)
+        self.assertNotIn(h2, recent_ids)
+
+        # 5. Filter by end_date <= 2023-12-31 (should only match h1)
+        end_2023 = self.store.get_top_hypotheses(start_date="2023-01-01", end_date="2023-12-31", limit=10)
+        self.assertEqual(len(end_2023), 1)
+        self.assertEqual(end_2023[0]["hypothesis_id"], h1)
+
+    def test_backfill_missing_dates(self):
+        s_id = self.store.create_session("Backfill Session")
+        h0 = self.store.save_hypothesis(s_id, "Missing Date Hypothesis")
+        # Save run without start_date / end_date in metrics, but with start_date / end_date in config_dict
+        r_id = self.store.save_run_result(
+            hypothesis_id=h0,
+            config_dict={"start_date": "2021-06-01", "end_date": "2022-06-01"},
+            policy_code=None,
+            metrics={"sharpe_ratio": 1.5, "total_trades": 8},  # No start_date, end_date here
+            closed_trades=[]
+        )
+
+        # Reopen store to trigger _init_db self-healing migration
+        reopened = ExperimentStore(self.db_path)
+        top = reopened.get_top_hypotheses(limit=5)
+        matched = next(r for r in top if r["hypothesis_id"] == h0)
+        self.assertEqual(matched["start_date"], "2021-06-01")
+        self.assertEqual(matched["end_date"], "2022-06-01")
+
 if __name__ == "__main__":
     unittest.main()
