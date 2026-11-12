@@ -16,6 +16,10 @@ from backtester.agent.models import (
 )
 from backtester.agent.prompts import (
     SYSTEM_ORCHESTRATOR_PROMPT,
+    SYSTEM_SCOUT_PROMPT,
+    SYSTEM_HYPOTHESIS_PROMPT,
+    SYSTEM_CRITIQUE_PROMPT,
+    SYSTEM_REVIEW_PROMPT,
     HYPOTHESIS_GENERATION_PROMPT,
     CRITIQUE_PROMPT,
     SCOUT_KNOWLEDGE_PROMPT,
@@ -102,10 +106,10 @@ class StrategyAgentOrchestrator:
                 rows = store.get_top_hypotheses(metric="sharpe_ratio", limit=limit, strategy="all")
 
             if not rows:
-                return "Keine bisherigen Runs auf dem Leaderboard gefunden."
+                return "No prior leaderboard runs found."
 
-            strat_title = strategy or "alle Strategien"
-            lines = [f"Bisherige Top-Runs / Benchmarks (Leaderboard für '{strat_title}'):"]
+            strat_title = strategy or "all strategies"
+            lines = [f"Prior Top Runs / Benchmarks (Leaderboard for '{strat_title}'):"]
             for idx, r in enumerate(rows, 1):
                 run_id = r.get("run_id") or r.get("id") or "?"
                 source = r.get("source") or ("STUDIO" if r.get("session_id") == "studio_manual" else "LAB")
@@ -129,7 +133,7 @@ class StrategyAgentOrchestrator:
                 desc = r.get("hypothesis_text") or "Standard Setup"
                 start_d = r.get("start_date") or ""
                 end_d = r.get("end_date") or ""
-                period_str = f" | {start_d} bis {end_d}" if start_d and end_d else ""
+                period_str = f" | {start_d} to {end_d}" if start_d and end_d else ""
 
                 # Extract key setup parameter snapshot from config_json if available
                 setup_parts = []
@@ -415,17 +419,27 @@ class StrategyAgentOrchestrator:
             logger.error(f"Gemini API invocation failed: {e}")
             return self._offline_fallback_response(prompt)
 
-    def _invoke_gemini(self, prompt: str, response_schema: Any = None) -> str:
+    def _invoke_gemini(
+        self,
+        prompt: str,
+        response_schema: Any = None,
+        system_instruction: str = SYSTEM_ORCHESTRATOR_PROMPT,
+    ) -> str:
         """
-        Calls `self._call_gemini`, passing `response_schema` when supported while remaining
-        backward-compatible with 1-arg test mocks (`orchestrator._call_gemini = lambda p: ...`).
+        Calls `self._call_gemini`, passing `response_schema` and `system_instruction` when supported
+        while remaining backward-compatible with 1-arg test mocks (`orchestrator._call_gemini = lambda p: ...`).
         """
         try:
             sig = inspect.signature(self._call_gemini)
-            if "response_schema" in sig.parameters or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-            ):
-                return self._call_gemini(prompt, response_schema=response_schema)
+            params = sig.parameters
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            kwargs: Dict[str, Any] = {}
+            if has_varkw or "response_schema" in params:
+                kwargs["response_schema"] = response_schema
+            if has_varkw or "system_instruction" in params:
+                kwargs["system_instruction"] = system_instruction
+            if kwargs:
+                return self._call_gemini(prompt, **kwargs)
         except Exception:
             pass
         return self._call_gemini(prompt)
@@ -531,7 +545,7 @@ class StrategyAgentOrchestrator:
         leaderboard_section = ""
         try:
             lb_text = self.get_leaderboard_context(strategy=strat_slug, exp_store=exp_store, limit=5)
-            if lb_text and "Keine bisherigen Runs" not in lb_text:
+            if lb_text and "No prior leaderboard runs" not in lb_text:
                 leaderboard_section = f"\nPrior Leaderboard Benchmarks ({strat_slug} & Studio/Lab Top Runs):\n{lb_text}\n"
         except Exception as lb_err:
             logger.debug(f"Could not attach Leaderboard context to discuss_strategy: {lb_err}")
@@ -670,15 +684,11 @@ Return your response in clear markdown format.
             ]
             prompt += f"\nAll Runs in Current Session So Far:\n{json.dumps(compact_hist, indent=2, default=str)}\n"
 
-        prompt += (
-            "\nOutput JSON matching format: "
-            "{\"hypothesis_text\": \"...\", \"economic_rationale\": \"...\", "
-            "\"suggested_changes\": {...}, \"requires_policy_synthesis\": false, \"policy_code\": null, "
-            "\"kb_hypothesis_id\": \"H001 or NEW\", \"kb_hypothesis_title\": \"...\", "
-            "\"primary_domain\": \"01_setup_and_legs\", \"secondary_domains\": []}"
+        raw_resp = self._invoke_gemini(
+            prompt,
+            response_schema=HypothesisProposal,
+            system_instruction=SYSTEM_HYPOTHESIS_PROMPT,
         )
-
-        raw_resp = self._invoke_gemini(prompt, response_schema=HypothesisProposal)
         try:
             data = self._parse_json_object(raw_resp)
             return HypothesisProposal(**data)
@@ -745,11 +755,12 @@ Produce a StrategySynthesis with:
 1. explanation: concise explanation of changes.
 2. config_overrides: dictionary of parameter overrides (e.g. target_dte, risk_pct).
 3. policy_code: optional valid Python policy class (implementing evaluate, calculate_contracts, or allow_entry).
-
-Output JSON matching:
-{{"explanation": "...", "config_overrides": {{...}}, "policy_code": "..."}}
 """
-        raw_resp = self._invoke_gemini(prompt, response_schema=StrategySynthesis)
+        raw_resp = self._invoke_gemini(
+            prompt,
+            response_schema=StrategySynthesis,
+            system_instruction=SYSTEM_ORCHESTRATOR_PROMPT,
+        )
         try:
             data = self._parse_json_object(raw_resp)
             synthesis = StrategySynthesis(**data)
@@ -802,15 +813,11 @@ Output JSON matching:
             shock_summary=json.dumps(shock_results, indent=2, default=str),
             loss_trades_summary="\n".join(loss_summary) if loss_summary else "No major losses."
         )
-        prompt += (
-            "\nOutput JSON matching format: "
-            "{\"verdict\": \"PROMISING|NEUTRAL|FAILED\", \"supports_hypothesis\": true, "
-            "\"failure_reason\": null, \"strengths\": [...], \"weaknesses\": [...], "
-            "\"loss_clusters_analysis\": \"...\", \"untested_blindspots\": [...], "
-            "\"open_questions\": [...], \"next_hypotheses\": [...]}"
+        raw_resp = self._invoke_gemini(
+            prompt,
+            response_schema=StrategyCritique,
+            system_instruction=SYSTEM_CRITIQUE_PROMPT,
         )
-
-        raw_resp = self._invoke_gemini(prompt, response_schema=StrategyCritique)
         try:
             data = self._parse_json_object(raw_resp)
             return StrategyCritique(**data)
@@ -844,7 +851,7 @@ Output JSON matching:
         sections = re.split(r"\n(?=## )", text)
         if len(sections) <= 1:
             head_len = max_chars // 4
-            marker = "\n\n... [ältere Iterationen gekürzt] ...\n\n"
+            marker = "\n\n... [older iterations truncated] ...\n\n"
             tail_len = max(100, max_chars - head_len - len(marker))
             return f"{text[:head_len].rstrip()}{marker}{text[-tail_len:].lstrip()}"
 
@@ -858,7 +865,7 @@ Output JSON matching:
                 must_keep.add(idx)
                 break
 
-        marker = "\n\n... [ältere Iterationen gekürzt] ...\n\n"
+        marker = "\n\n... [older iterations truncated] ...\n\n"
         selected = set(must_keep)
         used = sum(len(sections[i]) for i in selected) + max(0, len(selected) - 1) * 2
 
@@ -874,7 +881,7 @@ Output JSON matching:
         parts: List[str] = []
         for pos, idx in enumerate(ordered):
             if pos > 0 and idx != ordered[pos - 1] + 1:
-                parts.append("... [ältere Iterationen gekürzt] ...")
+                parts.append("... [older iterations truncated] ...")
             parts.append(sections[idx].strip())
 
         result = "\n\n".join(parts)
@@ -901,9 +908,11 @@ Output JSON matching:
             goal=goal,
             domain_indexes=domain_indexes
         )
-        prompt += '\nOutput JSON matching format: {"needed_entry_ids": ["H001"], "scout_rationale": "..."}'
-
-        raw_resp = self._invoke_gemini(prompt, response_schema=KnowledgeScoutDecision)
+        raw_resp = self._invoke_gemini(
+            prompt,
+            response_schema=KnowledgeScoutDecision,
+            system_instruction=SYSTEM_SCOUT_PROMPT,
+        )
         try:
             data = self._parse_json_object(raw_resp)
             return KnowledgeScoutDecision(**data)
@@ -974,15 +983,12 @@ Output JSON matching:
             iterations_executed=iterations_executed,
             max_iterations=max_iterations,
         )
-        prompt += (
-            '\nOutput JSON matching format: {"verified_best_run_id": 1, "heuristic_candidate_id": 1, '
-            '"heuristic_overridden": false, "best_run_rationale": "...", '
-            '"iteration_budget_exhaustion_analysis": "...", "validated_insights": [], '
-            '"untested_blindspots": ["..."], "open_questions": ["..."], "next_recommended_hypotheses": ["..."]}'
-        )
-
         try:
-            raw_resp = self._invoke_gemini(prompt, response_schema=SessionReview)
+            raw_resp = self._invoke_gemini(
+                prompt,
+                response_schema=SessionReview,
+                system_instruction=SYSTEM_REVIEW_PROMPT,
+            )
             data = self._parse_json_object(raw_resp)
             review = SessionReview(**data)
             all_run_ids = {r.get("run_id") for r in history_results if r.get("run_id") is not None}
@@ -1099,7 +1105,7 @@ Output JSON matching:
         leaderboard_context_str = ""
         try:
             lb_text = self.get_leaderboard_context(strategy=base_strat_slug, exp_store=exp_store, limit=5)
-            if lb_text and "Keine bisherigen Runs" not in lb_text:
+            if lb_text and "No prior leaderboard runs" not in lb_text:
                 leaderboard_context_str = lb_text
         except Exception as lb_err:
             logger.debug(f"Could not build leaderboard context for sweep: {lb_err}")

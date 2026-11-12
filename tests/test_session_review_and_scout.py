@@ -430,6 +430,65 @@ def test_format_dossier_body_preserves_rationale_and_latest_handover():
     assert "Rolling early caps gamma tail risk." in formatted
     assert "## Session Handover & Best-Run Review (Session s_99)" in formatted
     assert "Test 30 DTE vs 45 DTE" in formatted
-    assert "ältere Iterationen gekürzt" in formatted
+    assert "older iterations truncated" in formatted
+
+
+def test_role_specific_system_prompts_and_no_duplicate_json_schema():
+    from backtester.agent.prompts import (
+        SYSTEM_ORCHESTRATOR_PROMPT,
+        SYSTEM_SCOUT_PROMPT,
+        SYSTEM_HYPOTHESIS_PROMPT,
+        SYSTEM_CRITIQUE_PROMPT,
+        SYSTEM_REVIEW_PROMPT,
+    )
+    from backtester.agent.models import HypothesisProposal
+
+    orchestrator = StrategyAgentOrchestrator(api_key=None)
+    calls = []
+
+    def spy_call_gemini(prompt, system_instruction=SYSTEM_ORCHESTRATOR_PROMPT, response_schema=None):
+        calls.append({
+            "prompt": prompt,
+            "system_instruction": system_instruction,
+            "response_schema": response_schema,
+        })
+        if response_schema and response_schema.__name__ == "KnowledgeScoutDecision":
+            return '{"needed_entry_ids": [], "scout_rationale": "ok"}'
+        if response_schema and response_schema.__name__ == "HypothesisProposal":
+            return '{"hypothesis_text": "Test", "economic_rationale": "Test", "suggested_changes": {"risk_pct": 0.01}}'
+        if response_schema and response_schema.__name__ == "StrategySynthesis":
+            return '{"explanation": "ok", "config_overrides": {}, "policy_code": null}'
+        if response_schema and response_schema.__name__ == "StrategyCritique":
+            return '{"verdict": "PROMISING", "loss_clusters_analysis": "none"}'
+        if response_schema and response_schema.__name__ == "SessionReview":
+            return '{"verified_best_run_id": 1, "best_run_rationale": "ok", "iteration_budget_exhaustion_analysis": "ok"}'
+        return "{}"
+
+    orchestrator._call_gemini = spy_call_gemini
+
+    orchestrator.scout_knowledge(goal="Reduce DD", domain_indexes="## H001: Test")
+    hypo = orchestrator.generate_hypothesis(goal="Reduce DD", base_config={"symbol": "SPX"})
+    orchestrator.synthesize_strategy(hypo, {"symbol": "SPX"}, fast_path=False)
+    orchestrator.critique_results(hypothesis="Test", metrics={"sharpe_ratio": 1.2}, shock_results=[], loss_trades=[])
+    orchestrator.review_and_finalize_session(
+        goal="Reduce DD",
+        base_config={"symbol": "SPX"},
+        baseline_metrics={"sharpe_ratio": 1.0},
+        history_results=[{"run_id": 1, "iteration": 1, "sharpe_ratio": 1.2, "cagr": 10.0, "max_drawdown_pct": 5.0}],
+        candidate_best_run={"run_id": 1, "sharpe_ratio": 1.2, "cagr": 10.0, "max_drawdown_pct": 5.0, "total_trades": 20},
+        iterations_executed=1,
+        max_iterations=1,
+    )
+
+    assert len(calls) == 5
+    assert calls[0]["system_instruction"] == SYSTEM_SCOUT_PROMPT
+    assert calls[1]["system_instruction"] == SYSTEM_HYPOTHESIS_PROMPT
+    assert calls[2]["system_instruction"] == SYSTEM_ORCHESTRATOR_PROMPT
+    assert calls[3]["system_instruction"] == SYSTEM_CRITIQUE_PROMPT
+    assert calls[4]["system_instruction"] == SYSTEM_REVIEW_PROMPT
+
+    for c in calls:
+        assert "Output JSON matching" not in c["prompt"]
+
 
 
