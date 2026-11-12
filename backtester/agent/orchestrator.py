@@ -7,11 +7,19 @@ import copy
 from typing import Optional, List, Dict, Any, Callable, Tuple
 from datetime import datetime
 
-from backtester.agent.models import HypothesisProposal, StrategySynthesis, StrategyCritique
+from backtester.agent.models import (
+    HypothesisProposal,
+    StrategySynthesis,
+    StrategyCritique,
+    KnowledgeScoutDecision,
+    SessionReview
+)
 from backtester.agent.prompts import (
     SYSTEM_ORCHESTRATOR_PROMPT,
     HYPOTHESIS_GENERATION_PROMPT,
-    CRITIQUE_PROMPT
+    CRITIQUE_PROMPT,
+    SCOUT_KNOWLEDGE_PROMPT,
+    SESSION_REVIEW_PROMPT
 )
 from backtester.policies.sandbox import PreFlightValidator
 from backtester.experiment_store import ExperimentStore
@@ -414,7 +422,7 @@ class StrategyAgentOrchestrator:
         """
         try:
             sig = inspect.signature(self._call_gemini)
-            if len(sig.parameters) >= 3 or any(
+            if "response_schema" in sig.parameters or any(
                 p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
             ):
                 return self._call_gemini(prompt, response_schema=response_schema)
@@ -461,6 +469,26 @@ class StrategyAgentOrchestrator:
                 "untested_blindspots": ["High-volatility bear market stress regimes (2020/2022)"],
                 "open_questions": ["Does combining an IV regime filter or delta roll improve tail resilience?"],
                 "next_hypotheses": []
+            })
+        elif "domain leaf indexes" in lower_p or "scout" in lower_p:
+            found_ids = re.findall(r"\b([HI]\d{3})\b", prompt)
+            return json.dumps({
+                "needed_entry_ids": found_ids[:2] if found_ids else [],
+                "scout_rationale": "Inspect verified empirical baselines to guide next mutation."
+            })
+        elif "deterministic sharpe candidate" in lower_p or "review and handover" in lower_p:
+            cand_m = re.search(r"Run #(\d+)", prompt)
+            cand_id = int(cand_m.group(1)) if cand_m else 1
+            return json.dumps({
+                "verified_best_run_id": cand_id,
+                "heuristic_candidate_id": cand_id,
+                "heuristic_overridden": False,
+                "best_run_rationale": "Candidate verified; optimal risk-adjusted Sharpe performance confirmed across tested regimes.",
+                "iteration_budget_exhaustion_analysis": "Completed scheduled research iterations. Multi-regime shock testing and fine strike sensitivity remaining for subsequent sweeps.",
+                "validated_insights": [],
+                "untested_blindspots": ["Multi-year regime transitions and extreme tail events"],
+                "open_questions": ["What is the optimal stop-loss threshold under elevated VIX conditions?"],
+                "next_recommended_hypotheses": ["Test dynamic DTE extension during volatility expansions"]
             })
         elif "synthesize" in lower_p or "policy" in lower_p:
             return json.dumps({
@@ -802,6 +830,115 @@ Output JSON matching:
                 next_hypotheses=[]
             )
 
+    def scout_knowledge(
+        self,
+        goal: str,
+        domain_indexes: str
+    ) -> KnowledgeScoutDecision:
+        """
+        Agentic Scout Step (Weg B):
+        Inspects the domain leaf indexes (neutral SUPPORTED, CONTRADICTED, OPEN)
+        and decides whether to retrieve full text for specific dossiers.
+        """
+        if not domain_indexes or "No prior knowledge entries" in domain_indexes:
+            return KnowledgeScoutDecision(needed_entry_ids=[], scout_rationale="No prior entries found in domain.")
+
+        prompt = SCOUT_KNOWLEDGE_PROMPT.format(
+            goal=goal,
+            domain_indexes=domain_indexes
+        )
+        prompt += '\nOutput JSON matching format: {"needed_entry_ids": ["H001"], "scout_rationale": "..."}'
+
+        raw_resp = self._invoke_gemini(prompt, response_schema=KnowledgeScoutDecision)
+        try:
+            data = self._parse_json_object(raw_resp)
+            return KnowledgeScoutDecision(**data)
+        except Exception as e:
+            logger.debug(f"Failed to parse scout decision, continuing with index only: {e}")
+            return KnowledgeScoutDecision(needed_entry_ids=[], scout_rationale="Proceeding with index summaries.")
+
+    def review_and_finalize_session(
+        self,
+        goal: str,
+        base_config: Dict[str, Any],
+        baseline_metrics: Optional[Dict[str, Any]],
+        history_results: List[Dict[str, Any]],
+        candidate_best_run: Optional[Dict[str, Any]],
+        iterations_executed: int,
+        max_iterations: int,
+    ) -> SessionReview:
+        """
+        Conducts Phase 4 Session Review & Handover:
+        Critically evaluates the deterministic Sharpe candidate against robustness, drawdown,
+        trade count, and stress tests. Reflects on iteration budget limits and formulates next steps.
+        """
+        cand_id = candidate_best_run.get("run_id") if candidate_best_run else None
+        cand_sharpe = candidate_best_run.get("sharpe_ratio", 0.0) if candidate_best_run else 0.0
+        cand_cagr = candidate_best_run.get("cagr", 0.0) if candidate_best_run else 0.0
+        cand_maxdd = candidate_best_run.get("max_drawdown_pct", 0.0) if candidate_best_run else 0.0
+        cand_trades = candidate_best_run.get("total_trades", 0) if candidate_best_run else 0
+
+        compact_history = []
+        for r in history_results:
+            compact_history.append({
+                "run_id": r.get("run_id"),
+                "iteration": r.get("iteration"),
+                "is_baseline": r.get("is_baseline", False),
+                "strategy_type": r.get("strategy_type"),
+                "hypothesis": r.get("hypothesis"),
+                "sharpe_ratio": r.get("sharpe_ratio"),
+                "sortino_ratio": r.get("sortino_ratio"),
+                "cagr": r.get("cagr"),
+                "max_drawdown_pct": r.get("max_drawdown_pct"),
+                "win_rate": r.get("win_rate"),
+                "verdict": r.get("verdict"),
+                "shock_results": r.get("shock_results"),
+                "mutations": r.get("mutations"),
+            })
+
+        prompt = SESSION_REVIEW_PROMPT.format(
+            goal=goal,
+            base_config=json.dumps(base_config or {}, default=str),
+            baseline_metrics=json.dumps(baseline_metrics or {}, default=str),
+            session_history=json.dumps(compact_history, indent=2, default=str),
+            candidate_id=cand_id if cand_id is not None else "None",
+            candidate_sharpe=f"{cand_sharpe:.2f}" if cand_id is not None else "0.00",
+            candidate_cagr=f"{cand_cagr:.2f}" if cand_id is not None else "0.00",
+            candidate_maxdd=f"{cand_maxdd:.2f}" if cand_id is not None else "0.00",
+            candidate_trades=cand_trades if cand_id is not None else 0,
+            iterations_executed=iterations_executed,
+            max_iterations=max_iterations,
+        )
+        prompt += (
+            '\nOutput JSON matching format: {"verified_best_run_id": 1, "heuristic_candidate_id": 1, '
+            '"heuristic_overridden": false, "best_run_rationale": "...", '
+            '"iteration_budget_exhaustion_analysis": "...", "validated_insights": [], '
+            '"untested_blindspots": ["..."], "open_questions": ["..."], "next_recommended_hypotheses": ["..."]}'
+        )
+
+        raw_resp = self._invoke_gemini(prompt, response_schema=SessionReview)
+        try:
+            data = self._parse_json_object(raw_resp)
+            review = SessionReview(**data)
+            all_run_ids = {r.get("run_id") for r in history_results if r.get("run_id") is not None}
+            if review.verified_best_run_id not in all_run_ids:
+                review.verified_best_run_id = cand_id
+                review.heuristic_overridden = False
+            return review
+        except Exception as e:
+            logger.warning(f"Failed to parse LLM SessionReview, falling back to deterministic candidate: {e}")
+            return SessionReview(
+                verified_best_run_id=cand_id,
+                heuristic_candidate_id=cand_id,
+                heuristic_overridden=False,
+                best_run_rationale=f"Selected candidate Run #{cand_id} based on optimal Sharpe ratio ({cand_sharpe:.2f}).",
+                iteration_budget_exhaustion_analysis=f"Completed {iterations_executed} allocated research iterations. Multi-regime stress testing remaining for follow-up sweeps.",
+                validated_insights=[],
+                untested_blindspots=["Multi-regime transitions and tail-risk events"],
+                open_questions=["How does the strategy behave under sustained volatility spikes?"],
+                next_recommended_hypotheses=["Refine stop loss and profit targets dynamically based on VIX"]
+            )
+
     def _prepare_clean_config(self, raw_cfg: Dict[str, Any], valid_keys: set) -> Dict[str, Any]:
         """
         Sanitizes and normalizes configuration dict for BacktestConfig:
@@ -900,14 +1037,22 @@ Output JSON matching:
         except Exception as lb_err:
             logger.debug(f"Could not build leaderboard context for sweep: {lb_err}")
 
-        # Phase 1: Retrieve relevant deep domain indexes (Dead-Ends & Open-Loops First)
+        # Phase 1: Retrieve relevant deep domain indexes (Neutral SUPPORTED, CONTRADICTED, OPEN)
         kb_retrieval = kb_store.get_relevant_context_for_sweep(
             strategy=base_strat_slug,
             focus_areas=focus_areas,
-            max_detailed_files=3
+            max_detailed_files=0
         )
-        kb_context_str = kb_retrieval.get("deep_indexes_markdown", "")
-        for entry in kb_retrieval.get("selected_entries", []):
+        kb_indexes_str = kb_retrieval.get("deep_indexes_markdown", "")
+
+        # Agentic Scout Step (Weg B): Let the agent inspect the neutral index and request specific dossiers
+        scout_decision = self.scout_knowledge(goal=goal, domain_indexes=kb_indexes_str)
+        selected_entries = []
+        if scout_decision and scout_decision.needed_entry_ids:
+            selected_entries = kb_store.read_entry_bodies(scout_decision.needed_entry_ids, strategy=base_strat_slug)
+
+        kb_context_str = kb_indexes_str
+        for entry in selected_entries:
             kb_context_str += (
                 f"\n\n### Detailed File [{entry.get('id')}] {entry.get('title')} ({entry.get('bucket')}):\n"
                 f"Scope: {entry.get('tested_scope')}\n"
@@ -1265,54 +1410,137 @@ Output JSON matching:
                 last_metrics = metrics
                 last_hypothesis = hypo
 
-        # Automatically identify and mark the best run of this research session
-        if history_results and exp_store:
+        # Phase 4: Session Review, Heuristic Cross-Check & Handover
+        session_review: Optional[SessionReview] = None
+        if history_results and not _is_cancelled():
             valid_runs = [r for r in history_results if r.get("run_id") and not r.get("error")]
             if not valid_runs:
                 valid_runs = [r for r in history_results if r.get("run_id")]
-            if valid_runs:
-                best_run = max(valid_runs, key=lambda x: x.get("sharpe_ratio", -999.0))
-                best_run_id = best_run.get("run_id")
-                if best_run_id:
-                    try:
-                        exp_store.mark_best_run(session_id, best_run_id)
-                        best_run["is_best_in_session"] = True
-                    except Exception as e:
-                        logger.warning(f"Could not mark best run {best_run_id}: {e}")
 
-                # If the session produced a clear finding or guardrail in any KB dossier, distill/update its Insight
-                for strat_kb_id in session_kb_hypo_by_strategy.values():
-                    try:
-                        dossier = kb_store.read_entry(strat_kb_id)
-                        if dossier:
-                            supp_cnt = len(dossier.get("supporting_runs") or [])
-                            contra_cnt = len(dossier.get("contradicting_runs") or [])
-                            if supp_cnt >= 2 or contra_cnt >= 2:
-                                is_guardrail = contra_cnt > supp_cnt
-                                kb_store.upsert_insight(
-                                    strategy=dossier["strategy"],
-                                    title=f"{'Guardrail: Avoid ' if is_guardrail else 'Distilled Finding: '}{dossier['title']}",
-                                    derived_from=[strat_kb_id],
-                                    primary_domain=dossier["primary_domain"],
-                                    secondary_domains=dossier.get("secondary_domains") or [],
-                                    related_strategies=dossier.get("related_strategies") or [],
-                                    insight_type="GUARDRAIL" if is_guardrail else "RULE",
-                                    supporting_runs_count=supp_cnt + contra_cnt,
-                                    tested_scope=dossier.get("tested_scope", ""),
-                                    boundary_conditions=dossier.get("failure_reason") or "; ".join(dossier.get("untested_blindspots") or []),
-                                    body=(
-                                        f"# {dossier['title']}\n\n"
-                                        f"Derived from Hypothesis `{strat_kb_id}` "
-                                        f"(Supporting runs: {supp_cnt}, Contradicting runs: {contra_cnt}).\n\n"
-                                        f"## Core Takeaway\n{dossier.get('key_finding', '')}\n"
-                                    )
+            candidate_best = max(valid_runs, key=lambda x: x.get("sharpe_ratio", -999.0)) if valid_runs else None
+            candidate_best_id = candidate_best.get("run_id") if candidate_best else None
+
+            if progress_callback:
+                progress_callback({
+                    "status": "REVIEWING",
+                    "candidate_best_run_id": candidate_best_id,
+                    "total_runs": len(history_results)
+                })
+
+            try:
+                session_review = self.review_and_finalize_session(
+                    goal=goal,
+                    base_config=base_config_dict,
+                    baseline_metrics=baseline_metrics,
+                    history_results=history_results,
+                    candidate_best_run=candidate_best,
+                    iterations_executed=len(history_results) - (1 if include_baseline else 0),
+                    max_iterations=max_iterations,
+                )
+            except Exception as rev_err:
+                logger.warning(f"Session review failed: {rev_err}")
+                session_review = SessionReview(
+                    verified_best_run_id=candidate_best_id,
+                    heuristic_candidate_id=candidate_best_id,
+                    heuristic_overridden=False,
+                    best_run_rationale=f"Selected candidate Run #{candidate_best_id} based on optimal Sharpe ratio.",
+                    iteration_budget_exhaustion_analysis="Completed research sweep.",
+                    validated_insights=[],
+                    untested_blindspots=["Multi-regime transitions"],
+                    open_questions=["Further stress test verification"],
+                    next_recommended_hypotheses=[]
+                )
+
+            # Determine final best run (respecting agent veto if set)
+            final_best_run_id = session_review.verified_best_run_id or candidate_best_id
+            if final_best_run_id and exp_store:
+                try:
+                    exp_store.mark_best_run(session_id, final_best_run_id)
+                    for r in history_results:
+                        r["is_best_in_session"] = (r.get("run_id") == final_best_run_id)
+                        if r.get("run_id") == final_best_run_id:
+                            r["session_review"] = session_review.model_dump()
+                except Exception as e:
+                    logger.warning(f"Could not mark best run {final_best_run_id}: {e}")
+
+                try:
+                    review_summary_str = json.dumps(session_review.model_dump(), default=str)
+                    exp_store.update_session_review(
+                        session_id=session_id,
+                        verified_best_run_id=final_best_run_id,
+                        review_summary=review_summary_str,
+                        heuristic_overridden=session_review.heuristic_overridden
+                    )
+                except Exception as e:
+                    logger.warning(f"Could not save session review in ExperimentStore: {e}")
+
+            # Append Handover & Review section to strategy Knowledge Base Dossiers
+            for strat_kb_id in session_kb_hypo_by_strategy.values():
+                try:
+                    dossier = kb_store.read_entry(strat_kb_id)
+                    if dossier:
+                        handover_md = (
+                            f"\n\n## Session Handover & Best-Run Review (Session {session_id})\n"
+                            f"- **Verified Best Run**: Run #{final_best_run_id} "
+                            f"{'(Vetoed Sharpe Heuristic: ' + session_review.best_run_rationale + ')' if session_review.heuristic_overridden else ''}\n"
+                            f"- **Best Run Rationale**: {session_review.best_run_rationale}\n"
+                            f"- **Iteration Budget Exhaustion**: {session_review.iteration_budget_exhaustion_analysis}\n"
+                            f"- **Untested Blindspots**: {'; '.join(session_review.untested_blindspots) if session_review.untested_blindspots else 'None'}\n"
+                            f"- **Open Questions**: {'; '.join(session_review.open_questions) if session_review.open_questions else 'None'}\n"
+                            f"- **Recommended Next Hypotheses**: {'; '.join(session_review.next_recommended_hypotheses) if session_review.next_recommended_hypotheses else 'None'}\n"
+                        )
+                        merged_blindspots = list(dict.fromkeys((dossier.get("untested_blindspots") or []) + session_review.untested_blindspots))
+                        merged_questions = list(dict.fromkeys((dossier.get("open_questions") or []) + session_review.open_questions))
+                        kb_store.upsert_hypothesis(
+                            entry_id=strat_kb_id,
+                            strategy=dossier["strategy"],
+                            title=dossier["title"],
+                            primary_domain=dossier["primary_domain"],
+                            untested_blindspots=merged_blindspots,
+                            open_questions=merged_questions,
+                            body=handover_md,
+                            append_body=True,
+                        )
+                except Exception as kb_handover_err:
+                    logger.warning(f"Could not write handover into KB dossier {strat_kb_id}: {kb_handover_err}")
+
+            # If the session produced a clear finding or guardrail in any KB dossier, distill/update its Insight
+            for strat_kb_id in session_kb_hypo_by_strategy.values():
+                try:
+                    dossier = kb_store.read_entry(strat_kb_id)
+                    if dossier:
+                        supp_cnt = len(dossier.get("supporting_runs") or [])
+                        contra_cnt = len(dossier.get("contradicting_runs") or [])
+                        if supp_cnt >= 2 or contra_cnt >= 2:
+                            is_guardrail = contra_cnt > supp_cnt
+                            kb_store.upsert_insight(
+                                strategy=dossier["strategy"],
+                                title=f"{'Guardrail: Avoid ' if is_guardrail else 'Distilled Finding: '}{dossier['title']}",
+                                derived_from=[strat_kb_id],
+                                primary_domain=dossier["primary_domain"],
+                                secondary_domains=dossier.get("secondary_domains") or [],
+                                related_strategies=dossier.get("related_strategies") or [],
+                                insight_type="GUARDRAIL" if is_guardrail else "RULE",
+                                supporting_runs_count=supp_cnt + contra_cnt,
+                                tested_scope=dossier.get("tested_scope", ""),
+                                boundary_conditions=dossier.get("failure_reason") or "; ".join(dossier.get("untested_blindspots") or []),
+                                body=(
+                                    f"# {dossier['title']}\n\n"
+                                    f"Derived from Hypothesis `{strat_kb_id}` "
+                                    f"(Supporting runs: {supp_cnt}, Contradicting runs: {contra_cnt}).\n\n"
+                                    f"## Core Takeaway\n{dossier.get('key_finding', '')}\n"
                                 )
-                    except Exception as ins_err:
-                        logger.warning(f"Could not distill insight for {strat_kb_id}: {ins_err}")
+                            )
+                except Exception as ins_err:
+                    logger.warning(f"Could not distill insight for {strat_kb_id}: {ins_err}")
 
         final_status = "CANCELLED" if _is_cancelled() else "COMPLETED"
         exp_store.update_session_status(session_id, final_status)
         if progress_callback:
-            progress_callback({"status": "CANCELLED" if _is_cancelled() else "FINISHED", "total_runs": len(history_results)})
+            progress_callback({
+                "status": "CANCELLED" if _is_cancelled() else "FINISHED",
+                "total_runs": len(history_results),
+                "review": session_review.model_dump() if session_review else None
+            })
 
         return history_results

@@ -1289,6 +1289,8 @@
 					sweepStatus = `Führe Benchmark der Ausgangs-Strategie aus...`;
 				} else if (msg.data.status === 'BASELINE_COMPLETED') {
 					sweepStatus = `Ausgangs-Benchmark abgeschlossen (Sharpe: ${msg.data.sharpe?.toFixed(2) || '0.00'})! Starte Mutation...`;
+				} else if (msg.data.status === 'REVIEWING') {
+					sweepStatus = `Phase 4: Agent führt Session-Review & Heuristik-Gegenprüfung durch...`;
 				} else {
 					sweepStatus = `Gen ${msg.data.iteration || ''}: ${msg.data.status || ''} ${msg.data.hypothesis ? '- ' + msg.data.hypothesis : ''}`;
 				}
@@ -4076,6 +4078,49 @@
 					</div>
 
 					<div class="space-y-4">
+						{#if sweepResults.some(r => r.session_review)}
+							{@const review = sweepResults.find(r => r.session_review)?.session_review}
+							{#if review}
+								<div class="rounded-xl border border-indigo-500/40 bg-gradient-to-r from-indigo-950/40 to-purple-950/30 p-4 transition shadow-lg">
+									<div class="flex items-center justify-between mb-2">
+										<div class="flex items-center gap-2">
+											<span class="rounded bg-indigo-500/30 px-2.5 py-0.5 text-[10px] font-bold text-indigo-300 border border-indigo-400/30">
+												Phase 4 • Agent Session Review & Handover
+											</span>
+											{#if review.heuristic_overridden}
+												<span class="rounded bg-amber-500/30 px-2 py-0.5 text-[10px] font-bold text-amber-300 border border-amber-400/30">
+													Heuristik überstimmt (Veto)
+												</span>
+											{:else}
+												<span class="rounded bg-emerald-500/30 px-2 py-0.5 text-[10px] font-bold text-emerald-300 border border-emerald-400/30">
+													Heuristik bestätigt
+												</span>
+											{/if}
+										</div>
+										<span class="text-xs text-indigo-300 font-mono">Bester Run: #{review.verified_best_run_id}</span>
+									</div>
+									<div class="text-xs text-slate-200 mb-2 leading-relaxed">
+										<span class="font-semibold text-indigo-300">Begründung:</span> {review.best_run_rationale}
+									</div>
+									{#if review.iteration_budget_exhaustion_analysis}
+										<div class="text-xs text-slate-300 mb-2 leading-relaxed bg-slate-900/60 p-2.5 rounded-lg border border-slate-800">
+											<span class="font-semibold text-amber-300">Budget- & Grenzen-Analyse:</span> {review.iteration_budget_exhaustion_analysis}
+										</div>
+									{/if}
+									{#if review.untested_blindspots && review.untested_blindspots.length > 0}
+										<div class="text-[11px] text-slate-400 mb-1">
+											<span class="font-semibold text-slate-300">Ungetestete Blindspots:</span> {review.untested_blindspots.join(', ')}
+										</div>
+									{/if}
+									{#if review.next_recommended_hypotheses && review.next_recommended_hypotheses.length > 0}
+										<div class="text-[11px] text-slate-400">
+											<span class="font-semibold text-slate-300">Empfohlene nächste Hypothesen:</span> {review.next_recommended_hypotheses.join(', ')}
+										</div>
+									{/if}
+								</div>
+							{/if}
+						{/if}
+
 						{#each sweepResults as r}
 							{#if r.is_baseline}
 								<!-- Gen 0 Baseline Benchmark Card -->

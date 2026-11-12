@@ -1,6 +1,10 @@
 from pydantic import BaseModel, Field
 from typing import Optional, List, Dict, Any
 
+class KnowledgeScoutDecision(BaseModel):
+    needed_entry_ids: List[str] = Field(default_factory=list, description="List of specific entry IDs (e.g. ['H001', 'H003']) needed in full detail")
+    scout_rationale: str = Field(..., description="Explanation of why these specific entries are needed or why the index is sufficient")
+
 class HypothesisProposal(BaseModel):
     hypothesis_text: str = Field(..., description="Concise statement of the hypothesis (e.g. 'Defend 20 delta put spreads by rolling down and out when delta touches 0.35')")
     economic_rationale: str = Field(..., description="Economic reasoning (e.g. 'Gamma acceleration increases non-linearly; rolling early reduces tail loss clusters')")
@@ -27,3 +31,15 @@ class StrategyCritique(BaseModel):
     failure_reason: Optional[str] = Field(None, description="Specific root cause if the hypothesis failed or proved to be a dead end")
     untested_blindspots: List[str] = Field(default_factory=list, description="Untested regimes or parameter edge cases remaining")
     open_questions: List[str] = Field(default_factory=list, description="Concrete open questions for subsequent runs/sessions")
+
+class SessionReview(BaseModel):
+    verified_best_run_id: Optional[int] = Field(None, description="Run ID of the strategy that represents the best risk-adjusted and robust setup")
+    heuristic_candidate_id: Optional[int] = Field(None, description="Run ID suggested by deterministic Sharpe heuristic")
+    heuristic_overridden: bool = Field(False, description="True if the agent vetoed the Sharpe heuristic in favor of robustness/tail risk")
+    best_run_rationale: str = Field(..., description="Detailed rationale comparing Sharpe, Drawdowns, Trade Count, and Stress resilience")
+    iteration_budget_exhaustion_analysis: str = Field(..., description="Analysis of what could and could not be tested due to iteration limits")
+    validated_insights: List[Dict[str, Any]] = Field(default_factory=list, description="Economically verified rules/guardrails")
+    untested_blindspots: List[str] = Field(default_factory=list, description="Remaining untested regimes or parameters")
+    open_questions: List[str] = Field(default_factory=list, description="Concrete open research questions for subsequent sessions")
+    next_recommended_hypotheses: List[str] = Field(default_factory=list, description="Concrete next steps for subsequent sweeps")
+

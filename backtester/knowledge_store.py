@@ -879,6 +879,23 @@ class KnowledgeStore:
                     return e
         return None
 
+    def read_entry_bodies(self, entry_ids: List[str], strategy: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Reads full entry dicts (including body, scope, failure reasons) for a list of entry IDs."""
+        results: List[Dict[str, Any]] = []
+        seen = set()
+        for eid in entry_ids:
+            if not eid:
+                continue
+            cleaned = str(eid).strip().upper()
+            if cleaned in seen:
+                continue
+            seen.add(cleaned)
+            entry = self.read_entry(cleaned, strategy=strategy)
+            if entry:
+                results.append(entry)
+        return results
+
+
     def search_entries(
         self,
         strategy: Optional[str] = None,

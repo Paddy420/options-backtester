@@ -544,8 +544,8 @@ class TestAgentOrchestrator(unittest.TestCase):
                 focus_areas=["deltas", "exit_rules"]
             )
             self.assertEqual(len(results), 2)
-            # Only 2 LLM calls per iteration (Hypothesize + Critique = 4 calls for 2 iterations, NOT 6)
-            self.assertEqual(len(llm_calls), 4)
+            # 2 calls per iteration (Hypothesize + Critique) + 1 final Phase 4 Session Review = 5 calls (NOT 7)
+            self.assertEqual(len(llm_calls), 5)
         finally:
             self.orchestrator._call_gemini = orig_call
 

@@ -79,3 +79,47 @@ Task:
 2. Assess behavior during the 2018, 2020, and 2022 market shocks.
 3. Explicitly state whether the empirical metrics support or contradict the tested hypothesis (`supports_hypothesis`), document any specific root cause if it failed (`failure_reason`), list remaining untested regimes or parameter edge cases (`untested_blindspots`), and formulate concrete open research questions (`open_questions`) as well as 1-2 testable hypotheses for the next generation.
 """
+
+SCOUT_KNOWLEDGE_PROMPT = """You are an options strategy researcher preparing an empirical hypothesis.
+Research Objective: {goal}
+
+Domain Leaf Indexes (compact directory of existing knowledge entries with statuses SUPPORTED, CONTRADICTED, OPEN):
+{domain_indexes}
+
+Task:
+1. Scan the index entries (titles, statuses, scopes, key findings).
+2. Autonomously decide if you need to inspect the full detailed dossiers for 1-3 specific entries (e.g. ['H001', 'H003']) to build upon verified setups or avoid documented pitfalls.
+3. If the compact index summaries provide sufficient context, return an empty list `[]`.
+4. Provide a brief rationale in `scout_rationale`.
+"""
+
+SESSION_REVIEW_PROMPT = """You are an elite quantitative options portfolio manager conducting the final phase review and handover of an autonomous research sweep.
+
+Research Objective: {goal}
+Baseline Strategy Configuration:
+{base_config}
+Baseline Metrics:
+{baseline_metrics}
+
+Session History (all backtest runs executed in this sweep):
+{session_history}
+
+Deterministic Sharpe Candidate:
+Run #{candidate_id} (Sharpe: {candidate_sharpe}, CAGR: {candidate_cagr}%, MaxDD: {candidate_maxdd}%, Trades: {candidate_trades})
+
+Iterations Budget: {iterations_executed} of {max_iterations} executed.
+
+Task:
+1. Critical Best-Run Review:
+   - Critically evaluate the candidate run selected by the deterministic Sharpe heuristic.
+   - You have the authority to VETO/OVERRIDE this choice (`heuristic_overridden: true`) if another run exhibits clearly superior robustness, significantly lower max drawdown, higher trade sample size, or survived 2020/2022 tail shocks better.
+   - Set `verified_best_run_id` and provide an exhaustive `best_run_rationale`.
+2. Budget Exhaustion & Boundary Analysis:
+   - Detail what was achieved within the {iterations_executed} iterations.
+   - Explicitly highlight what COULD NOT be verified or explored due to the iteration budget limit (e.g. parameter sensitivity, untested stress regimes, alternate DTEs).
+3. Distilled Insights:
+   - Formulate verified rules or guardrails supported by empirical evidence across the runs.
+4. Next Action Recommendations:
+   - Document concrete open questions, untested blindspots, and 2-3 specific hypotheses for the next research session.
+"""
+

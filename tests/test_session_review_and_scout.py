@@ -1,0 +1,225 @@
+import os
+import json
+import pytest
+import polars as pl
+from datetime import date
+
+from backtester.knowledge_store import KnowledgeStore
+from backtester.experiment_store import ExperimentStore
+from backtester.agent.orchestrator import StrategyAgentOrchestrator
+from backtester.agent.models import KnowledgeScoutDecision, SessionReview
+
+
+def test_scout_knowledge_retrieves_agent_selected_dossiers(tmp_path):
+    kb_dir = str(tmp_path / "kb")
+    db_file = str(tmp_path / "test.db")
+    kb = KnowledgeStore(base_dir=kb_dir, db_path=db_file)
+    store = ExperimentStore(db_path=db_file)
+    orchestrator = StrategyAgentOrchestrator(api_key=None, kb_store=kb, exp_store=store)
+
+    # 1. Seed two hypotheses in naked_put / 03_exit_and_rolling
+    kb.upsert_hypothesis(
+        entry_id="H001",
+        strategy="naked_put",
+        title="50% Profit Target Reduces Tail Exposure",
+        primary_domain="03_exit_and_rolling",
+        supporting_runs=[1],
+        tested_scope="SPX 45 DTE",
+        key_finding="Cuts drawdown significantly.",
+        body="Detailed empirical observation for H001: high win rate."
+    )
+    kb.upsert_hypothesis(
+        entry_id="H002",
+        strategy="naked_put",
+        title="Tight Stop Loss Causes Whipsaws",
+        primary_domain="03_exit_and_rolling",
+        contradicting_runs=[2],
+        tested_scope="SPX 45 DTE",
+        failure_reason="Frequent stop triggering on noise.",
+        body="Detailed empirical observation for H002: negative expectancy."
+    )
+
+    # 2. Mock scout decision to request ONLY H001 (supported setup), NOT H002 (failure)
+    def mock_gemini(prompt, response_schema=None):
+        if response_schema == KnowledgeScoutDecision:
+            return json.dumps({
+                "needed_entry_ids": ["H001"],
+                "scout_rationale": "I want to inspect the successful 50% profit target baseline."
+            })
+        return orchestrator._offline_fallback_response(prompt)
+
+    orchestrator._call_gemini = mock_gemini
+
+    domain_idx = kb.get_domain_index_markdown("naked_put", "03_exit_and_rolling", "hypotheses")
+    scout = orchestrator.scout_knowledge(goal="Test profit targets", domain_indexes=domain_idx)
+
+    assert scout.needed_entry_ids == ["H001"]
+    bodies = kb.read_entry_bodies(scout.needed_entry_ids, strategy="naked_put")
+    assert len(bodies) == 1
+    assert bodies[0]["id"] == "H001"
+    assert "high win rate" in bodies[0]["body"]
+
+
+def test_session_review_agent_veto_overrides_sharpe_heuristic(tmp_path):
+    kb_dir = str(tmp_path / "kb")
+    db_file = str(tmp_path / "test.db")
+    kb = KnowledgeStore(base_dir=kb_dir, db_path=db_file)
+    store = ExperimentStore(db_path=db_file)
+    orchestrator = StrategyAgentOrchestrator(api_key=None, kb_store=kb, exp_store=store)
+
+    session_id = store.create_session("Tail risk mitigation sweep")
+
+    # Simulate 2 runs:
+    # Run 1: Sharpe 1.70, MaxDD 12%, 150 trades (very robust)
+    # Run 2: Sharpe 2.10, MaxDD 45%, 4 trades (overfitted outlier)
+    hypo1_id = store.save_hypothesis(session_id, "Robust conservative delta", generation=1)
+    run1_id = store.save_run_result(
+        hypothesis_id=hypo1_id,
+        config_dict={"target_delta": 0.15},
+        policy_code=None,
+        metrics={"sharpe_ratio": 1.70, "cagr": 14.0, "max_drawdown_pct": 12.0, "win_rate": 0.85, "total_trades": 150},
+        closed_trades=[]
+    )
+
+    hypo2_id = store.save_hypothesis(session_id, "Aggressive high delta", generation=2)
+    run2_id = store.save_run_result(
+        hypothesis_id=hypo2_id,
+        config_dict={"target_delta": 0.35},
+        policy_code=None,
+        metrics={"sharpe_ratio": 2.10, "cagr": 25.0, "max_drawdown_pct": 45.0, "win_rate": 0.50, "total_trades": 4},
+        closed_trades=[]
+    )
+
+    history_results = [
+        {"run_id": run1_id, "iteration": 1, "sharpe_ratio": 1.70, "cagr": 14.0, "max_drawdown_pct": 12.0, "win_rate": 0.85, "total_trades": 150, "hypothesis": "Robust conservative delta"},
+        {"run_id": run2_id, "iteration": 2, "sharpe_ratio": 2.10, "cagr": 25.0, "max_drawdown_pct": 45.0, "win_rate": 0.50, "total_trades": 4, "hypothesis": "Aggressive high delta"},
+    ]
+
+    candidate_best = history_results[1]  # Heuristic would pick Run 2 (Sharpe 2.10)
+
+    # Mock agent to VETO Run 2 and pick Run 1 because of tail risk and sample size
+    def mock_gemini(prompt, response_schema=None):
+        if response_schema == SessionReview:
+            return json.dumps({
+                "verified_best_run_id": run1_id,
+                "heuristic_candidate_id": run2_id,
+                "heuristic_overridden": True,
+                "best_run_rationale": "Overrode Sharpe heuristic: Run 2 is overfitted (4 trades, 45% drawdown). Run 1 is robust (150 trades, 12% drawdown).",
+                "iteration_budget_exhaustion_analysis": "2 iterations were insufficient to optimize delta granularity between 0.15 and 0.25.",
+                "validated_insights": [],
+                "untested_blindspots": ["Multi-year bear markets (2022)"],
+                "open_questions": ["What is optimal strike width when VIX exceeds 30?"],
+                "next_recommended_hypotheses": ["Test 0.18-0.22 delta with 15% stop loss"]
+            })
+        return orchestrator._offline_fallback_response(prompt)
+
+    orchestrator._call_gemini = mock_gemini
+
+    review = orchestrator.review_and_finalize_session(
+        goal="Tail risk mitigation",
+        base_config={"symbol": "SPX"},
+        baseline_metrics=None,
+        history_results=history_results,
+        candidate_best_run=candidate_best,
+        iterations_executed=2,
+        max_iterations=2
+    )
+
+    assert review.heuristic_overridden is True
+    assert review.verified_best_run_id == run1_id
+    assert "Overrode Sharpe heuristic" in review.best_run_rationale
+
+    # Now verify saving to SQLite
+    store.update_session_review(
+        session_id=session_id,
+        verified_best_run_id=review.verified_best_run_id,
+        review_summary=json.dumps(review.model_dump()),
+        heuristic_overridden=review.heuristic_overridden
+    )
+    store.mark_best_run(session_id, review.verified_best_run_id)
+
+    sess_row = store.get_session(session_id)
+    assert sess_row is not None
+    assert sess_row["verified_best_run_id"] == run1_id
+    assert sess_row["heuristic_overridden"] is True
+    assert "2 iterations were insufficient" in sess_row["review_summary"]
+
+
+def test_autonomous_sweep_end_to_end_with_handover_in_kb(tmp_path):
+    kb_dir = str(tmp_path / "kb")
+    db_file = str(tmp_path / "test.db")
+    kb = KnowledgeStore(base_dir=kb_dir, db_path=db_file)
+    store = ExperimentStore(db_path=db_file)
+    orchestrator = StrategyAgentOrchestrator(api_key=None, kb_store=kb, exp_store=store)
+
+    index_file = os.path.join(tmp_path, "index.csv")
+    options_dir = os.path.join(tmp_path, "options")
+    os.makedirs(options_dir, exist_ok=True)
+
+    pl.DataFrame({
+        "quote_date": ["2023-10-02", "2023-10-03"],
+        "underlying_last": [4300.0, 4280.0]
+    }).write_csv(index_file)
+
+    pl.DataFrame([{
+        "quote_date": date(2023, 10, 2),
+        "underlying_last": 4300.0,
+        "expire_date": date(2023, 11, 3),
+        "dte": 32.0,
+        "strike": 4200.0,
+        "option_type": "P",
+        "bid": 4.0,
+        "ask": 4.2,
+        "last": 4.1,
+        "delta": -0.25,
+        "gamma": 0.01,
+        "theta": -0.05,
+        "vega": 0.10,
+        "implied_volatility": 0.20
+    }]).write_parquet(os.path.join(options_dir, "spx_eod_2023.parquet"))
+
+    base_cfg = {
+        "start_date": "2023-10-02",
+        "end_date": "2023-10-03",
+        "initial_capital": 100000.0,
+        "index_file_path": index_file,
+        "options_dir": options_dir,
+        "legs": [{"action": "SELL", "option_type": "P", "target_delta": 0.25, "target_dte": 30}],
+        "entry_filters": {"weekdays": [0]},
+        "exit_rules": {"profit_target_pct": 0.50}
+    }
+
+    s_id = store.create_session("Autonomous sweep with review")
+    progress_events = []
+
+    results = orchestrator.run_autonomous_sweep(
+        session_id=s_id,
+        goal="Refine put spread rolling",
+        base_config_dict=base_cfg,
+        max_iterations=1,
+        store=store,
+        include_baseline=False,
+        progress_callback=lambda ev: progress_events.append(ev)
+    )
+
+    assert len(results) == 1
+    # Check that REVIEWING event was emitted
+    reviewing_ev = [ev for ev in progress_events if ev.get("status") == "REVIEWING"]
+    assert len(reviewing_ev) == 1
+
+    # Check that FINISHED event contains review payload
+    finished_ev = [ev for ev in progress_events if ev.get("status") == "FINISHED"]
+    assert len(finished_ev) == 1
+    assert "review" in finished_ev[0]
+
+    # Verify session in DB
+    sess = store.get_session(s_id)
+    assert sess is not None
+    assert sess["verified_best_run_id"] is not None
+    assert sess["review_summary"] is not None
+
+    # Verify KB dossier updated with Handover section
+    all_entries = kb.search_entries(strategy="naked_put")
+    assert len(all_entries) >= 1
+    dossier = all_entries[0]
+    assert "Session Handover & Best-Run Review" in dossier["body"]

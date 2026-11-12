@@ -158,6 +158,22 @@ class ExperimentStore:
             except Exception:
                 pass
 
+            try:
+                cursor.execute("ALTER TABLE sessions ADD COLUMN verified_best_run_id INTEGER")
+            except Exception:
+                pass
+
+            try:
+                cursor.execute("ALTER TABLE sessions ADD COLUMN review_summary TEXT")
+            except Exception:
+                pass
+
+            try:
+                cursor.execute("ALTER TABLE sessions ADD COLUMN heuristic_overridden INTEGER DEFAULT 0")
+            except Exception:
+                pass
+
+
             # Backfill strategy_type from config_json for existing records
             try:
                 rows = cursor.execute(
@@ -320,6 +336,47 @@ class ExperimentStore:
         with self._get_connection() as conn:
             conn.execute("UPDATE sessions SET status = ? WHERE id = ?", (status, session_id))
             conn.commit()
+
+    def update_session_review(
+        self,
+        session_id: str,
+        verified_best_run_id: Optional[int],
+        review_summary: str,
+        heuristic_overridden: bool = False
+    ):
+        """Updates the session with the agent's verified best run and final review summary."""
+        with self._get_connection() as conn:
+            conn.execute(
+                """UPDATE sessions 
+                   SET verified_best_run_id = ?, review_summary = ?, heuristic_overridden = ?
+                   WHERE id = ?""",
+                (verified_best_run_id, review_summary, 1 if heuristic_overridden else 0, session_id)
+            )
+            conn.commit()
+
+    def get_session(self, session_id: str) -> Optional[Dict[str, Any]]:
+        """Retrieves session metadata by ID."""
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            row = cursor.execute(
+                """SELECT id, created_at, goal_prompt, model, status,
+                          verified_best_run_id, review_summary, heuristic_overridden
+                   FROM sessions WHERE id = ?""",
+                (session_id,)
+            ).fetchone()
+            if row:
+                return {
+                    "id": row[0],
+                    "created_at": row[1],
+                    "goal_prompt": row[2],
+                    "model": row[3],
+                    "status": row[4],
+                    "verified_best_run_id": row[5],
+                    "review_summary": row[6],
+                    "heuristic_overridden": bool(row[7]) if row[7] is not None else False
+                }
+            return None
+
 
     def save_hypothesis(
         self,
