@@ -5,6 +5,7 @@ from datetime import datetime, date
 from typing import Optional, List, Dict, Any
 from backtester.strategy_classifier import classify_strategy, get_strategy_label
 from backtester.portfolio import extract_trade_pnl, extract_trade_return_pct
+from backtester.config import compute_config_hash
 
 class ExperimentStore:
     """
@@ -240,6 +241,69 @@ class ExperimentStore:
             except Exception:
                 pass
 
+            # 6. Add config_hash column to strategy_configs and backfill
+            try:
+                cursor.execute("ALTER TABLE strategy_configs ADD COLUMN config_hash TEXT")
+            except Exception:
+                pass
+
+            try:
+                cursor.execute("CREATE INDEX IF NOT EXISTS idx_strategy_configs_hash ON strategy_configs(config_hash)")
+            except Exception:
+                pass
+
+            try:
+                rows = cursor.execute(
+                    "SELECT id, config_json FROM strategy_configs WHERE config_hash IS NULL OR config_hash = ''"
+                ).fetchall()
+                for row in rows:
+                    try:
+                        cfg_dict = json.loads(row["config_json"])
+                        ch = compute_config_hash(cfg_dict)
+                        cursor.execute("UPDATE strategy_configs SET config_hash = ? WHERE id = ?", (ch, row["id"]))
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
+            # 7. Deduplicate existing runs with identical config_hash (keep newest run per hash)
+            try:
+                dup_hashes = cursor.execute("""
+                    SELECT config_hash, COUNT(*) as cnt
+                    FROM strategy_configs
+                    WHERE config_hash IS NOT NULL AND config_hash != ''
+                    GROUP BY config_hash
+                    HAVING cnt > 1
+                """).fetchall()
+
+                for dh in dup_hashes:
+                    ch = dh["config_hash"]
+                    sc_rows = cursor.execute(
+                        """SELECT sc.id as sc_id, sc.hypothesis_id, r.id as run_id
+                           FROM strategy_configs sc
+                           LEFT JOIN run_metrics r ON sc.hypothesis_id = r.hypothesis_id
+                           WHERE sc.config_hash = ?
+                           ORDER BY COALESCE(r.id, sc.id) DESC""",
+                        (ch,)
+                    ).fetchall()
+                    if len(sc_rows) > 1:
+                        # sc_rows[0] is newest, delete older duplicates
+                        for old in sc_rows[1:]:
+                            del_run_id = old["run_id"]
+                            del_hypo_id = old["hypothesis_id"]
+                            del_sc_id = old["sc_id"]
+                            if del_run_id:
+                                cursor.execute("DELETE FROM trade_summaries WHERE run_id = ?", (del_run_id,))
+                                cursor.execute("DELETE FROM shock_stress_results WHERE run_id = ?", (del_run_id,))
+                                cursor.execute("DELETE FROM run_metrics WHERE id = ?", (del_run_id,))
+                            cursor.execute("DELETE FROM strategy_configs WHERE id = ?", (del_sc_id,))
+                            cursor.execute(
+                                "DELETE FROM hypotheses WHERE id = ? AND (session_id = 'studio_manual' OR id NOT IN (SELECT hypothesis_id FROM strategy_configs))",
+                                (del_hypo_id,)
+                            )
+            except Exception:
+                pass
+
             conn.commit()
 
     def create_session(self, goal_prompt: str, model: str = "gemini-3.8-flash", session_id: Optional[str] = None) -> str:
@@ -292,16 +356,18 @@ class ExperimentStore:
         policy_code: Optional[str],
         metrics: dict,
         closed_trades: List[Any],
-        shock_results: Optional[List[dict]] = None
+        shock_results: Optional[List[dict]] = None,
+        config_hash: Optional[str] = None
     ) -> int:
         strat_slug, _ = classify_strategy(config_dict)
+        cfg_hash = config_hash or compute_config_hash(config_dict)
         with self._get_connection() as conn:
             cursor = conn.cursor()
 
-            # 1. Save Strategy Config with run-exact strategy_type classification
+            # 1. Save Strategy Config with run-exact strategy_type and config_hash
             cursor.execute(
-                "INSERT INTO strategy_configs (hypothesis_id, config_json, policy_code, strategy_type) VALUES (?, ?, ?, ?)",
-                (hypothesis_id, json.dumps(config_dict, default=str), policy_code, strat_slug)
+                "INSERT INTO strategy_configs (hypothesis_id, config_json, policy_code, strategy_type, config_hash) VALUES (?, ?, ?, ?, ?)",
+                (hypothesis_id, json.dumps(config_dict, default=str), policy_code, strat_slug, cfg_hash)
             )
 
             # 2. Save Metrics
@@ -381,6 +447,122 @@ class ExperimentStore:
             conn.commit()
             return run_id
 
+    def find_run_by_config_hash(self, config_hash: str) -> Optional[Dict[str, Any]]:
+        """
+        Looks up an existing run by its deterministic config_hash.
+        Returns the hypothesis and run metrics dict if found, else None.
+        """
+        if not config_hash:
+            return None
+        with self._get_connection() as conn:
+            row = conn.execute("""
+                SELECT h.id as hypothesis_id, h.session_id, h.hypothesis_text,
+                       r.id as run_id, r.start_date, r.end_date, r.sharpe_ratio, r.cagr,
+                       r.total_return_pct, r.max_drawdown_pct, r.win_rate, r.total_trades,
+                       sc.strategy_type, sc.config_hash
+                FROM strategy_configs sc
+                JOIN hypotheses h ON sc.hypothesis_id = h.id
+                JOIN run_metrics r ON h.id = r.hypothesis_id
+                WHERE sc.config_hash = ?
+                ORDER BY r.id DESC
+                LIMIT 1
+            """, (config_hash,)).fetchone()
+            return dict(row) if row else None
+
+    def update_run_result(
+        self,
+        run_id: int,
+        metrics: dict,
+        closed_trades: Optional[List[Any]] = None,
+        shock_results: Optional[List[dict]] = None
+    ):
+        """Updates the metrics and trades of an existing run without creating a duplicate row."""
+        win_rate = metrics.get("win_rate")
+        if win_rate is None and "win_rate_pct" in metrics:
+            win_rate = metrics["win_rate_pct"] / 100.0
+        elif win_rate is not None and win_rate > 1.0:
+            win_rate = win_rate / 100.0
+        elif (win_rate is None or win_rate == 0.0) and closed_trades:
+            trade_pnls = [extract_trade_pnl(t) for t in closed_trades]
+            wins = sum(1 for p in trade_pnls if p > 0)
+            win_rate = (wins / len(trade_pnls)) if trade_pnls else 0.0
+
+        if win_rate is None:
+            win_rate = 0.0
+
+        total_trades = metrics.get("total_trades", len(closed_trades) if closed_trades is not None else 0)
+        profit_factor = metrics.get("profit_factor", 0.0)
+
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                UPDATE run_metrics SET
+                    start_date = COALESCE(?, start_date),
+                    end_date = COALESCE(?, end_date),
+                    initial_capital = ?,
+                    ending_equity = ?,
+                    total_return_pct = ?,
+                    cagr = ?,
+                    max_drawdown_pct = ?,
+                    sharpe_ratio = ?,
+                    sortino_ratio = ?,
+                    win_rate = ?,
+                    total_trades = ?,
+                    profit_factor = ?,
+                    execution_time_seconds = ?,
+                    created_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+            """, (
+                metrics.get("start_date"),
+                metrics.get("end_date"),
+                metrics.get("initial_capital", 0.0),
+                metrics.get("ending_equity", 0.0),
+                metrics.get("total_return_pct", 0.0),
+                metrics.get("cagr", 0.0),
+                metrics.get("max_drawdown_pct", 0.0),
+                metrics.get("sharpe_ratio", 0.0),
+                metrics.get("sortino_ratio", 0.0),
+                float(win_rate),
+                int(total_trades),
+                float(profit_factor),
+                metrics.get("execution_time_seconds", 0.0),
+                run_id
+            ))
+
+            if closed_trades is not None:
+                cursor.execute("DELETE FROM trade_summaries WHERE run_id = ?", (run_id,))
+                for trade in closed_trades:
+                    trade_id = getattr(trade, "id", str(trade))
+                    entry_date = str(getattr(trade, "entry_date", ""))
+                    exit_date = str(getattr(trade, "exit_date", ""))
+                    pnl = extract_trade_pnl(trade)
+                    ret_pct = extract_trade_return_pct(trade)
+                    exit_reason = getattr(trade, "exit_reason", "")
+                    cursor.execute("""
+                        INSERT INTO trade_summaries (
+                            run_id, trade_id, entry_date, exit_date, pnl, return_pct, exit_reason
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """, (run_id, trade_id, entry_date, exit_date, round(pnl, 2), round(ret_pct, 2), exit_reason))
+
+            if shock_results is not None:
+                cursor.execute("DELETE FROM shock_stress_results WHERE run_id = ?", (run_id,))
+                for sr in shock_results:
+                    cursor.execute("""
+                        INSERT INTO shock_stress_results (
+                            run_id, shock_name, start_date, end_date, max_drawdown_pct, return_pct, trades_count
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """, (
+                        run_id,
+                        sr.get("shock_name"),
+                        sr.get("start_date"),
+                        sr.get("end_date"),
+                        sr.get("max_drawdown_pct", 0.0),
+                        sr.get("return_pct", 0.0),
+                        sr.get("trades_count", 0)
+                    ))
+
+            conn.commit()
+
     def mark_best_run(self, session_id: str, run_id: int):
         """Marks a specific run as the best run in its session."""
         with self._get_connection() as conn:
@@ -450,7 +632,7 @@ class ExperimentStore:
                    r.cagr, r.total_return_pct, r.max_drawdown_pct, r.win_rate, r.total_trades,
                    COALESCE(r.is_best_in_session, 0) as is_best_in_session,
                    COALESCE(sc.strategy_type, 'custom') as strategy_type,
-                   sc.config_json, sc.policy_code
+                   sc.config_json, sc.policy_code, sc.config_hash
             FROM hypotheses h
             JOIN run_metrics r ON h.id = r.hypothesis_id
             LEFT JOIN sessions s ON h.session_id = s.id

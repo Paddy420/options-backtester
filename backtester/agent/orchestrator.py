@@ -17,7 +17,7 @@ from backtester.policies.sandbox import PreFlightValidator
 from backtester.experiment_store import ExperimentStore
 from backtester.knowledge_store import KnowledgeStore
 from backtester.strategy_classifier import classify_strategy, get_strategy_label, VALID_DOMAIN_SLUGS
-from backtester.config import BacktestConfig
+from backtester.config import BacktestConfig, compute_config_hash
 from backtester.api import resolve_relative_data_paths, execute_backtest_with_metrics
 from backtester.portfolio import extract_trade_pnl
 from backtester.stress_tester import ShockStressTester
@@ -812,7 +812,8 @@ Output JSON matching:
                 policy_code=base_config_dict.get("policy_code"),
                 metrics=baseline_metrics,
                 closed_trades=closed_trades,
-                shock_results=[]
+                shock_results=[],
+                config_hash=compute_config_hash(base_config_dict)
             )
 
             base_summary = {
@@ -957,7 +958,8 @@ Output JSON matching:
                 policy_code=effective_policy_code,
                 metrics=metrics,
                 closed_trades=closed_trades,
-                shock_results=shock_results
+                shock_results=shock_results,
+                config_hash=compute_config_hash(active_cfg_dict)
             )
 
             # 6. Critique & Self-Reflect

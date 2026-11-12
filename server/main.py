@@ -12,7 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from backtester.config import BacktestConfig
+from backtester.config import BacktestConfig, compute_config_hash
 from backtester.api import (
     resolve_relative_data_paths,
     ensure_index_ohlc_synced,
@@ -153,44 +153,15 @@ def run_backtest(config: BacktestConfig):
             for t in closed_trades
         ]
 
-        # Track manual run in ExperimentStore so it permanently appears in the Leaderboard
+        # Track manual run in ExperimentStore so it permanently appears in the Leaderboard without duplicate entries
         try:
             session_id = "studio_manual"
             store.create_session("Studio Manual Runs", session_id=session_id)
 
-            symbol = getattr(config, "symbol", None)
-            if not symbol:
-                parts = [p for p in config.options_dir.replace("\\", "/").split("/") if p and p != "parquet"]
-                symbol = parts[-1].upper() if parts else "SPX"
+            config_dict = config.model_dump()
+            cfg_hash = compute_config_hash(config_dict)
+            existing_run = store.find_run_by_config_hash(cfg_hash)
 
-            def _format_leg(l):
-                if l.strike_offset is not None:
-                    try:
-                        offset_val = int(l.strike_offset) if float(l.strike_offset).is_integer() else l.strike_offset
-                    except Exception:
-                        offset_val = l.strike_offset
-                    return f"{l.action} {l.option_type} (Offset {offset_val})"
-                return f"{l.action} {l.option_type} (Delta {l.target_delta})"
-
-            legs_summary = " / ".join([_format_leg(l) for l in config.legs])
-            hypo_text = f"{symbol} {legs_summary}"
-            rationale_parts = [
-                f"{config.start_date} bis {config.end_date}",
-                f"Sizing: {config.sizing_mode} ({(config.risk_pct*100):.1f}%)",
-                f"Margin: {config.margin_mode} (Max {(config.max_margin_usage_pct*100):.0f}%)"
-            ]
-            if config.entry_filters.custom_entry_rules:
-                rationale_parts.append(f"Entries: {'; '.join(config.entry_filters.custom_entry_rules)}")
-            if config.exit_rules.custom_exit_rules:
-                rationale_parts.append(f"Exits: {'; '.join(config.exit_rules.custom_exit_rules)}")
-            if config.roll_rules:
-                rationale_parts.append(f"Rolls: {'; '.join([f'{r.trigger_event}->{r.roll_action}' for r in config.roll_rules])}")
-
-            h_id = store.save_hypothesis(
-                session_id=session_id,
-                hypothesis_text=hypo_text,
-                rationale=" | ".join(rationale_parts)
-            )
             run_metrics = {
                 **metrics,
                 "start_date": metrics.get("start_date") or str(config.start_date),
@@ -198,14 +169,65 @@ def run_backtest(config: BacktestConfig):
                 "ending_equity": metrics.get("ending_equity", metrics.get("final_equity", 0.0)),
                 "win_rate": metrics.get("win_rate", (metrics.get("win_rate_pct", 0.0) / 100.0) if "win_rate_pct" in metrics else 0.0)
             }
-            store.save_run_result(
-                hypothesis_id=h_id,
-                config_dict=config.model_dump(),
-                policy_code=config.policy_code,
-                metrics=run_metrics,
-                closed_trades=closed_trades
-            )
-            metrics["hypothesis_id"] = h_id
+
+            if existing_run:
+                # Existing run with exact same configuration found:
+                # Refresh its metrics/trades instead of inserting duplicate rows into the database
+                h_id = existing_run["hypothesis_id"]
+                run_id = existing_run["run_id"]
+                store.update_run_result(
+                    run_id=run_id,
+                    metrics=run_metrics,
+                    closed_trades=closed_trades
+                )
+                metrics["hypothesis_id"] = h_id
+                metrics["run_id"] = run_id
+            else:
+                h_id = f"studio_{cfg_hash}"
+                symbol = getattr(config, "symbol", None)
+                if not symbol:
+                    parts = [p for p in config.options_dir.replace("\\", "/").split("/") if p and p != "parquet"]
+                    symbol = parts[-1].upper() if parts else "SPX"
+
+                def _format_leg(l):
+                    if l.strike_offset is not None:
+                        try:
+                            offset_val = int(l.strike_offset) if float(l.strike_offset).is_integer() else l.strike_offset
+                        except Exception:
+                            offset_val = l.strike_offset
+                        return f"{l.action} {l.option_type} (Offset {offset_val})"
+                    return f"{l.action} {l.option_type} (Delta {l.target_delta})"
+
+                legs_summary = " / ".join([_format_leg(l) for l in config.legs])
+                hypo_text = f"{symbol} {legs_summary}"
+                rationale_parts = [
+                    f"{config.start_date} bis {config.end_date}",
+                    f"Sizing: {config.sizing_mode} ({(config.risk_pct*100):.1f}%)",
+                    f"Margin: {config.margin_mode} (Max {(config.max_margin_usage_pct*100):.0f}%)"
+                ]
+                if config.entry_filters.custom_entry_rules:
+                    rationale_parts.append(f"Entries: {'; '.join(config.entry_filters.custom_entry_rules)}")
+                if config.exit_rules.custom_exit_rules:
+                    rationale_parts.append(f"Exits: {'; '.join(config.exit_rules.custom_exit_rules)}")
+                if config.roll_rules:
+                    rationale_parts.append(f"Rolls: {'; '.join([f'{r.trigger_event}->{r.roll_action}' for r in config.roll_rules])}")
+
+                store.save_hypothesis(
+                    session_id=session_id,
+                    hypothesis_text=hypo_text,
+                    rationale=" | ".join(rationale_parts),
+                    hypo_id=h_id
+                )
+                run_id = store.save_run_result(
+                    hypothesis_id=h_id,
+                    config_dict=config_dict,
+                    policy_code=config.policy_code,
+                    metrics=run_metrics,
+                    closed_trades=closed_trades,
+                    config_hash=cfg_hash
+                )
+                metrics["hypothesis_id"] = h_id
+                metrics["run_id"] = run_id
         except Exception as e:
             logger.warning(f"Could not persist manual run to experiment store: {e}")
 

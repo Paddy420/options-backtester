@@ -324,5 +324,118 @@ class TestExperimentStoreAndStress(unittest.TestCase):
         self.assertEqual(matched["start_date"], "2021-06-01")
         self.assertEqual(matched["end_date"], "2022-06-01")
 
+    def test_compute_config_hash_invariance(self):
+        from backtester.config import compute_config_hash
+
+        cfg1 = {
+            "symbol": "SPX",
+            "start_date": "2023-01-01",
+            "end_date": "2023-12-31",
+            "initial_capital": 100000.0,
+            "options_dir": "/app/historical_data/SPX",
+            "legs": [{"action": "SELL", "option_type": "P", "target_delta": 0.2, "target_dte": 30}],
+            "entry_filters": {"weekdays": [0, 2, 4]}
+        }
+        cfg2 = {
+            "entry_filters": {"weekdays": [4, 0, 2]},
+            "legs": [{"action": "SELL", "option_type": "P", "target_dte": 30, "target_delta": 0.2}],
+            "options_dir": "/workspace/mvp3/historical_data/SPX",  # different path
+            "symbol": "SPX",
+            "initial_capital": 100000.0,
+            "end_date": "2023-12-31",
+            "start_date": "2023-01-01"
+        }
+        h1 = compute_config_hash(cfg1)
+        h2 = compute_config_hash(cfg2)
+        self.assertEqual(h1, h2)
+
+        # Changing delta changes hash
+        cfg3 = dict(cfg1)
+        cfg3["legs"] = [{"action": "SELL", "option_type": "P", "target_delta": 0.15, "target_dte": 30}]
+        self.assertNotEqual(h1, compute_config_hash(cfg3))
+
+    def test_find_run_by_config_hash_and_update(self):
+        from backtester.config import compute_config_hash
+
+        s_id = self.store.create_session("Studio Dedup Session")
+        cfg = {
+            "symbol": "SPX",
+            "start_date": "2024-01-01",
+            "end_date": "2024-06-30",
+            "legs": [{"action": "SELL", "option_type": "P", "target_delta": 0.2, "target_dte": 30}]
+        }
+        cfg_hash = compute_config_hash(cfg)
+        h_id = f"studio_{cfg_hash}"
+        self.store.save_hypothesis(s_id, "Test Studio Hypo", hypo_id=h_id)
+
+        r_id = self.store.save_run_result(
+            hypothesis_id=h_id,
+            config_dict=cfg,
+            policy_code=None,
+            metrics={"sharpe_ratio": 1.2, "cagr": 12.0, "total_trades": 10},
+            closed_trades=[MockTradeSummary("T1", 300.0)],
+            config_hash=cfg_hash
+        )
+
+        found = self.store.find_run_by_config_hash(cfg_hash)
+        self.assertIsNotNone(found)
+        self.assertEqual(found["run_id"], r_id)
+        self.assertEqual(found["hypothesis_id"], h_id)
+        self.assertEqual(found["sharpe_ratio"], 1.2)
+
+        # Update run result in-place
+        self.store.update_run_result(
+            run_id=r_id,
+            metrics={"sharpe_ratio": 1.6, "cagr": 15.0, "total_trades": 12},
+            closed_trades=[MockTradeSummary("T1", 300.0), MockTradeSummary("T2", 200.0)]
+        )
+        updated = self.store.find_run_by_config_hash(cfg_hash)
+        self.assertEqual(updated["sharpe_ratio"], 1.6)
+        self.assertEqual(updated["cagr"], 15.0)
+
+        # Verify only 1 row in leaderboard
+        top = self.store.get_top_hypotheses(limit=10)
+        self.assertEqual(len(top), 1)
+
+    def test_deduplication_cleanup_migration(self):
+        from backtester.config import compute_config_hash
+
+        cfg = {
+            "symbol": "SPX",
+            "start_date": "2024-01-01",
+            "end_date": "2024-06-30",
+            "legs": [{"action": "SELL", "option_type": "P", "target_delta": 0.2, "target_dte": 30}]
+        }
+        cfg_hash = compute_config_hash(cfg)
+
+        # Manually create two duplicate runs with the same config_hash
+        s_id = self.store.create_session("Legacy Session", session_id="studio_manual")
+        h1 = self.store.save_hypothesis(s_id, "Legacy Run 1")
+        r1 = self.store.save_run_result(
+            hypothesis_id=h1,
+            config_dict=cfg,
+            policy_code=None,
+            metrics={"sharpe_ratio": 1.0, "total_trades": 5},
+            closed_trades=[]
+        )
+        h2 = self.store.save_hypothesis(s_id, "Legacy Run 2")
+        r2 = self.store.save_run_result(
+            hypothesis_id=h2,
+            config_dict=cfg,
+            policy_code=None,
+            metrics={"sharpe_ratio": 1.5, "total_trades": 8},
+            closed_trades=[]
+        )
+
+        top_before = self.store.get_top_hypotheses(limit=10)
+        self.assertEqual(len(top_before), 2)
+
+        # Reopen store to trigger deduplication cleanup
+        reopened = ExperimentStore(self.db_path)
+        top_after = reopened.get_top_hypotheses(limit=10)
+        self.assertEqual(len(top_after), 1)
+        # Verify the newest run (r2) was retained
+        self.assertEqual(top_after[0]["run_id"], r2)
+
 if __name__ == "__main__":
     unittest.main()

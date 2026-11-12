@@ -1,3 +1,5 @@
+import hashlib
+import json
 from datetime import date
 from typing import List, Literal, Optional, Dict, Any
 from pydantic import BaseModel, Field, ConfigDict, model_validator
@@ -98,3 +100,98 @@ class BacktestConfig(BaseModel):
             if self.legs[0].strike_offset is not None:
                 raise ValueError("The first option leg cannot have a strike_offset. It must be defined by target_delta.")
         return self
+
+
+def compute_config_hash(cfg: Any) -> str:
+    """
+    Computes a deterministic 16-character SHA-256 fingerprint for a strategy configuration.
+    Canonicalizes all parameters that affect backtesting logic, ignoring runtime file paths.
+    """
+    if hasattr(cfg, "model_dump"):
+        cfg_dict = cfg.model_dump()
+    elif isinstance(cfg, dict):
+        cfg_dict = cfg
+    else:
+        cfg_dict = dict(cfg)
+
+    symbol = cfg_dict.get("symbol")
+    if not symbol and "options_dir" in cfg_dict:
+        parts = [p for p in str(cfg_dict["options_dir"]).replace("\\", "/").split("/") if p and p != "parquet"]
+        symbol = parts[-1].upper() if parts else "SPX"
+    symbol = str(symbol or "SPX").upper()
+
+    legs = []
+    for l in cfg_dict.get("legs", []) or []:
+        l_dict = l if isinstance(l, dict) else (l.model_dump() if hasattr(l, "model_dump") else dict(l))
+        legs.append({
+            "action": str(l_dict.get("action", "")).upper(),
+            "option_type": str(l_dict.get("option_type", "")).upper(),
+            "contracts": int(l_dict.get("contracts", 1)),
+            "target_dte": int(l_dict.get("target_dte", 30)),
+            "target_delta": round(float(l_dict["target_delta"]), 4) if l_dict.get("target_delta") is not None else None,
+            "strike_offset": round(float(l_dict["strike_offset"]), 2) if l_dict.get("strike_offset") is not None else None,
+        })
+
+    ef = cfg_dict.get("entry_filters") or {}
+    if hasattr(ef, "model_dump"):
+        ef = ef.model_dump()
+    entry_filters = {
+        "weekdays": sorted(list(ef.get("weekdays") or [])),
+        "min_underlying_price": round(float(ef["min_underlying_price"]), 2) if ef.get("min_underlying_price") is not None else None,
+        "sma_period": int(ef.get("sma_period", 50)),
+        "atr_period": int(ef.get("atr_period", 14)),
+        "distance_to_sma_atr_min": round(float(ef["distance_to_sma_atr_min"]), 4) if ef.get("distance_to_sma_atr_min") is not None else None,
+        "distance_to_sma_atr_max": round(float(ef["distance_to_sma_atr_max"]), 4) if ef.get("distance_to_sma_atr_max") is not None else None,
+        "custom_entry_rules": sorted([str(r).strip() for r in (ef.get("custom_entry_rules") or []) if str(r).strip()]),
+        "min_entry_premium": round(float(ef["min_entry_premium"]), 4) if ef.get("min_entry_premium") is not None else None,
+    }
+
+    er = cfg_dict.get("exit_rules") or {}
+    if hasattr(er, "model_dump"):
+        er = er.model_dump()
+    exit_rules = {
+        "profit_target_pct": round(float(er["profit_target_pct"]), 4) if er.get("profit_target_pct") is not None else None,
+        "stop_loss_pct": round(float(er["stop_loss_pct"]), 4) if er.get("stop_loss_pct") is not None else None,
+        "dte_limit": int(er["dte_limit"]) if er.get("dte_limit") is not None else None,
+        "custom_exit_rules": sorted([str(r).strip() for r in (er.get("custom_exit_rules") or []) if str(r).strip()]),
+    }
+
+    rr_list = []
+    for r in cfg_dict.get("roll_rules", []) or []:
+        r_dict = r if isinstance(r, dict) else (r.model_dump() if hasattr(r, "model_dump") else dict(r))
+        rr_list.append({
+            "trigger_event": str(r_dict.get("trigger_event", "")).upper(),
+            "trigger_value": round(float(r_dict["trigger_value"]), 4) if r_dict.get("trigger_value") is not None else None,
+            "trigger_rule": str(r_dict.get("trigger_rule", "")).strip() or None,
+            "roll_action": str(r_dict.get("roll_action", "")).upper(),
+            "target_dte": int(r_dict["target_dte"]) if r_dict.get("target_dte") is not None else None,
+            "target_delta": round(float(r_dict["target_delta"]), 4) if r_dict.get("target_delta") is not None else None,
+            "max_roll_delta": round(float(r_dict["max_roll_delta"]), 4) if r_dict.get("max_roll_delta") is not None else None,
+            "max_target_dte": int(r_dict["max_target_dte"]) if r_dict.get("max_target_dte") is not None else None,
+            "keep_expiration": bool(r_dict.get("keep_expiration", False)),
+            "min_roll_premium": round(float(r_dict["min_roll_premium"]), 4) if r_dict.get("min_roll_premium") is not None else None,
+        })
+    rr_list.sort(key=lambda x: (x["trigger_event"], str(x["trigger_value"]), x["roll_action"]))
+
+    canonical = {
+        "symbol": symbol,
+        "start_date": str(cfg_dict.get("start_date", "")),
+        "end_date": str(cfg_dict.get("end_date", "")),
+        "initial_capital": round(float(cfg_dict.get("initial_capital", 100000.0)), 2),
+        "slippage": round(float(cfg_dict.get("slippage", 0.05)), 4),
+        "sizing_mode": str(cfg_dict.get("sizing_mode", "STATIC")).upper(),
+        "risk_pct": round(float(cfg_dict.get("risk_pct", 0.01)), 4),
+        "fixed_contracts": int(cfg_dict.get("fixed_contracts", 1)) if cfg_dict.get("fixed_contracts") is not None else 1,
+        "margin_mode": str(cfg_dict.get("margin_mode", "REG_T")).upper(),
+        "max_margin_usage_pct": round(float(cfg_dict.get("max_margin_usage_pct", 1.0)), 4),
+        "earn_interest": bool(cfg_dict.get("earn_interest", True)),
+        "close_open_trades_on_end": bool(cfg_dict.get("close_open_trades_on_end", False)),
+        "legs": legs,
+        "entry_filters": entry_filters,
+        "exit_rules": exit_rules,
+        "roll_rules": rr_list,
+        "policy_code": (cfg_dict.get("policy_code") or "").strip() or None,
+    }
+    encoded = json.dumps(canonical, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:16]
+
