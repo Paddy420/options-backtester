@@ -1,0 +1,2 @@
+# Optional standalone dependency for pull_thetadata.py (x86_64 / macOS)
+thetadatadx-py>=0.8.2

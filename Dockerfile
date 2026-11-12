@@ -19,10 +19,9 @@ WORKDIR /app
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
 
-# Install build dependencies (curl for healthchecks, build-essential for linking native PyO3 Rust wheels on aarch64)
+# Install dependencies (curl for healthchecks)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
-    build-essential \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt ./
