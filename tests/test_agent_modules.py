@@ -429,3 +429,52 @@ def test_sweep_fast_rejects_zero_trade_runs(tmp_path, monkeypatch):
     assert results[0]["verdict"] == "FAILED"
     assert stress_calls["n"] == 0
     assert critique_calls["n"] == 0
+
+
+def test_chat_parameter_extraction_prefers_last_parameters_block_and_new_keys():
+    reply = """Old setup:
+```json
+{"target_dte": 30}
+```
+First draft:
+```json:parameters
+{"target_dte": 35}
+```
+Final recommendation:
+```json:parameters
+{"target_dte": 45, "fixed_contracts": 2, "strategy_name": "SPX 45 DTE"}
+```"""
+    suggested, changed = extract_chat_parameter_updates(reply)
+    assert suggested is not None
+    assert suggested["target_dte"] == 45
+    assert suggested["fixed_contracts"] == 2
+    assert suggested["strategy_name"] == "SPX 45 DTE"
+    assert "fixed_contracts" in changed
+
+
+def test_discuss_strategy_warns_or_repairs_invalid_policy_and_prompts_have_roll_fields():
+    import json
+    from backtester.agent.orchestrator import StrategyAgentOrchestrator
+    from backtester.agent.prompts import SYSTEM_HYPOTHESIS_PROMPT, SYSTEM_ORCHESTRATOR_PROMPT
+
+    assert "trigger_rule" in SYSTEM_HYPOTHESIS_PROMPT
+    assert "min_roll_premium" in SYSTEM_ORCHESTRATOR_PROMPT
+
+    orch = StrategyAgentOrchestrator(api_key=None)
+    orch._call_gemini = lambda p, **kw: "Try this:\n```python\nimport os\nclass BadPolicy:\n    def allow_entry(self, q, m): return True\n```"
+    res = orch.discuss_strategy("Write a filter policy", {"initial_capital": 100000.0})
+    assert res["policy_code"] is None
+    assert "Sandbox-Validierung nicht bestanden" in res["reply"]
+
+    valid_code = "class GoodFilter:\n    def allow_entry(self, quote_date, market_data):\n        return True\n"
+    calls = {"n": 0}
+    def repair_mock(p, **kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return "Try this:\n```python\nimport os\nclass BadPolicy:\n    def allow_entry(self, q, m): return True\n```"
+        return json.dumps({"explanation": "Fixed", "config_overrides": {}, "policy_code": valid_code})
+
+    orch._call_gemini = repair_mock
+    res_repaired = orch.discuss_strategy("Write a filter policy", {"initial_capital": 100000.0})
+    assert res_repaired["policy_code"] == valid_code
+    assert "Sandbox-Validierung nicht bestanden" not in res_repaired["reply"]

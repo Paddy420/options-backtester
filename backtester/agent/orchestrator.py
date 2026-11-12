@@ -344,16 +344,14 @@ User Instruction / Question:
 {user_message}
 
 Task:
-1. Provide a sharp, quantitative answer addressing the user's trading logic (and reference prior Leaderboard benchmark runs and Knowledge Base findings/guardrails if applicable).
-2. If you suggest changing or setting specific strategy parameters (e.g. target_dte, target_delta, strike_offset, initial_capital, risk_pct, sizing_mode, margin_mode, max_margin_usage_pct, earn_interest, custom_entry_rules, custom_exit_rules, profit_target_pct, stop_loss_pct, dte_limit, weekdays, legs, roll_rules), output a JSON block with tag ```json:parameters
+1. Provide a sharp, quantitative answer addressing the user's trading logic (referencing Leaderboard benchmarks and Knowledge Base findings/guardrails if applicable).
+2. If you suggest parameter changes, output ONLY the changed fields in a ```json:parameters
 {{
   "field_name": new_value
 }}
 ```
-For legs, wings (leg > 1) can specify `strike_offset` (points offset relative to previous leg, e.g. -25.0) or `target_delta`.
-For indicators / market filters, PREFER concise expressions in `custom_entry_rules` or `custom_exit_rules` (e.g. ["(price - sma(200)) / atr(14) < 13", "vix < 25"]).
-Only include fields that are newly set or altered.
-3. Only if you need advanced programmatic order execution (like rolling legs or dynamic contract sizing), synthesize a Composable Policy (AdjustmentPolicy, SizingPolicy, or FilterPolicy) in a ```python ``` code block.
+block (preferring declarative parameters and `custom_entry_rules`/`custom_exit_rules`).
+3. Only if declarative config/rules cannot express the logic, provide a Composable Policy class in a ```python ``` block.
 Return your response in clear markdown format.
 """
         try:
@@ -384,6 +382,22 @@ Return your response in clear markdown format.
                     policy_code = code_segment
                 else:
                     logger.warning(f"Extracted policy code failed pre-flight: {msg}")
+                    repaired_code = self._repair_policy_code(
+                        code_segment,
+                        msg,
+                        HypothesisProposal(
+                            hypothesis_text=user_message[:200],
+                            economic_rationale="Conversational policy synthesis request.",
+                        ),
+                        current_config,
+                    )
+                    if repaired_code:
+                        policy_code = repaired_code
+                    else:
+                        response_text += (
+                            f"\n\n> ⚠️ **Hinweis:** Der vorgeschlagene Python-Policy-Code hat die "
+                            f"Sandbox-Validierung nicht bestanden ({msg}) und wurde nicht übernommen."
+                        )
 
         suggested_config, changed_fields = extract_chat_parameter_updates(response_text)
 

@@ -7,7 +7,7 @@ _SHARED_CONFIG_AND_RULES_GUIDELINES = """Strategy Parameters & Legs Guidelines:
 - Wing / Spread legs (leg > 1): defined by EITHER `target_delta` OR `strike_offset` (points relative to previous leg's strike, e.g. -25 for a 25-pt put spread, +25 for a call spread).
 - Sizing & Margin: `sizing_mode` ("RISK_PCT"|"STATIC"), `risk_pct` (e.g. 0.015), `margin_mode` ("REG_T"|"CASH_SECURED"), `max_margin_usage_pct` (e.g. 0.80), `earn_interest` (bool).
 - Exit rules: `profit_target_pct` (fraction of credit, e.g. 0.50), `stop_loss_pct` (multiple of credit, e.g. 2.00 = 200% loss), `dte_limit` (int).
-- Roll rules (`roll_rules` list of dicts): each dict requires `trigger_event` ("DTE"|"PROFIT"|"LOSS"|"UNDERLYING_TOUCH"|"DELTA"|"CUSTOM"), `trigger_value` (float, required unless UNDERLYING_TOUCH/CUSTOM), `roll_action` ("RECENTER"|"ROLL_OUT"|"ROLL_CREDIT"), and optional `target_dte`, `target_delta`, `max_roll_delta`/`max_target_dte` (only for `ROLL_CREDIT`).
+- Roll rules (`roll_rules` list of dicts): each dict requires `trigger_event` ("DTE"|"PROFIT"|"LOSS"|"UNDERLYING_TOUCH"|"DELTA"|"CUSTOM"), `roll_action` ("RECENTER"|"ROLL_OUT"|"ROLL_CREDIT"), `trigger_value` (float, required unless `UNDERLYING_TOUCH` or `CUSTOM`), `trigger_rule` (expression string, required for `CUSTOM`), and optional `target_dte`, `target_delta`, `keep_expiration` (bool), `min_roll_premium` (float), `max_roll_delta`/`max_target_dte` (only for `ROLL_CREDIT`).
 
 Custom Rules Guidelines (PREFER THIS for market & indicator filters):
 - Specify concise one-liner text expressions in `custom_entry_rules` and `custom_exit_rules`.
@@ -66,14 +66,9 @@ Parent Hypothesis (if any): {parent_hypothesis}
 Previous Performance Baseline (if any): {previous_metrics}
 
 Requirements:
-- Ground the hypothesis in economic market mechanisms (e.g. Volatility Risk Premium harvest, IV skew asymmetry, gamma risk mitigation near expiration).
-- Take top historical benchmark runs from the leaderboard into account: learn from prior top-performing setups (from Studio and Lab), avoid duplicating already tested inferior configurations, and aim to improve risk-adjusted metrics (Sharpe, CAGR, MaxDD).
-- Clearly define the rationale and put the COMPLETE, directly executable parameter, filter, exit, leg, or roll adjustments in `suggested_changes` (e.g. `target_dte`, `target_delta`, `strike_offset`, `risk_pct`, `profit_target_pct`, `stop_loss_pct`, `dte_limit`, `custom_entry_rules`, `custom_exit_rules`, `roll_rules`, `legs`).
-- Prefer declarative parameters and concise `custom_entry_rules` / `custom_exit_rules` / `roll_rules` in `suggested_changes`. Set `requires_policy_synthesis: false` unless a custom Python `AdjustmentPolicy`/`SizingPolicy`/`FilterPolicy` class is strictly required for logic that cannot be expressed via configuration parameters.
-- If a previously active `policy_code` should be removed to test pure parameter/rule behavior, include `"policy_code": null` in `suggested_changes`.
-- Take the baseline strategy into account and propose targeted modifications that advance the objective.
-- Keep mutations focused (1-2 related parameters per iteration) and set `parent_run_id` when branching from a specific prior `run_id` in the session history.
-- If specific focus areas are requested, prioritize mutating those parameters (e.g. strike deltas, dte, profit targets, indicators/filters, sizing).
+- Ground the hypothesis in economic mechanisms (VRP, IV skew, gamma/tail risk) and learn from top leaderboard benchmarks without duplicating inferior setups.
+- Put ONLY the targeted parameter, rule, leg, or roll mutations in `suggested_changes` (and include `"policy_code": null` if an active `policy_code` should be removed).
+- Prioritize the requested `focus_areas` when choosing which parameters to mutate.
 """
 
 CRITIQUE_PROMPT = """Analyze the completed backtest run and historical shock results:
@@ -95,12 +90,10 @@ Task:
 
 SCOUT_KNOWLEDGE_PROMPT = """Research Objective: {goal}
 
-Domain Leaf Indexes (compact directory of existing knowledge entries with statuses SUPPORTED, CONTRADICTED, OPEN):
+Domain Leaf Indexes (compact directory of existing knowledge entries):
 {domain_indexes}
 
-Task:
-1. Scan the index entries (titles, statuses, scopes, key findings) and select 1-3 entry IDs (e.g. ['H001', 'H003']) whose full dossiers are needed to build upon verified setups or avoid documented pitfalls.
-2. Return an empty list `[]` if the index summaries already provide sufficient context, and explain briefly in `scout_rationale`.
+Select 1-3 entry IDs (e.g. ['H001', 'H003']) whose full dossiers are needed, or return `[]` if the index summaries suffice, with a brief `scout_rationale`.
 """
 
 SESSION_REVIEW_PROMPT = """Research Objective: {goal}
@@ -109,7 +102,7 @@ Baseline Strategy Configuration:
 Baseline Metrics:
 {baseline_metrics}
 
-Session History (all backtest runs executed in this sweep):
+Session History:
 {session_history}
 
 Deterministic Sharpe Candidate:
@@ -118,16 +111,9 @@ Run #{candidate_id} (Sharpe: {candidate_sharpe}, CAGR: {candidate_cagr}%, MaxDD:
 Iterations Budget: {iterations_executed} of {max_iterations} executed.
 
 Task:
-1. Critical Best-Run Review:
-   - Critically evaluate the candidate run selected by the deterministic Sharpe heuristic.
-   - You have the authority to VETO/OVERRIDE this choice (`heuristic_overridden: true`) if another run exhibits clearly superior robustness, significantly lower max drawdown, higher trade sample size, or survived 2020/2022 tail shocks better.
-   - Set `verified_best_run_id` and provide an exhaustive `best_run_rationale`.
-2. Budget Exhaustion & Boundary Analysis:
-   - Detail what was achieved within the {iterations_executed} iterations.
-   - Explicitly highlight what COULD NOT be verified or explored due to the iteration budget limit (e.g. parameter sensitivity, untested stress regimes, alternate DTEs).
-3. Distilled Insights:
-   - Formulate verified rules or guardrails supported by empirical evidence across the runs.
-4. Next Action Recommendations:
-   - Document concrete open questions, untested blindspots, and 2-3 specific hypotheses for the next research session.
+1. Best-Run Audit: Verify or VETO (`heuristic_overridden: true`) the Sharpe candidate based on drawdown, trade count, and 2020/2022 shock resilience; set `verified_best_run_id` and `best_run_rationale`.
+2. Budget Boundary Analysis: Summarize what the {iterations_executed} iterations covered and what remains untested.
+3. Distilled Insights: Populate `validated_insights` (`RULE`, `GUARDRAIL`, `PLAYBOOK`, or `REGIME_CONDITION`) backed by the session runs.
+4. Handover: List concrete `untested_blindspots`, `open_questions`, and 2-3 `next_recommended_hypotheses`.
 """
 

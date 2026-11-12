@@ -24,6 +24,7 @@ VALID_CHAT_PARAM_KEYS = {
     "distance_to_sma_atr_min", "distance_to_sma_atr_max",
     "start_date", "end_date", "slippage", "sharpe_frequency",
     "close_open_trades_on_end", "symbol", "policy_code",
+    "fixed_contracts", "strategy_name",
 }
 
 
@@ -205,25 +206,30 @@ def prepare_clean_config(raw_cfg: Dict[str, Any], valid_keys: set) -> Dict[str, 
 def extract_chat_parameter_updates(response_text: str) -> Tuple[Optional[Dict[str, Any]], List[str]]:
     """
     Extracts structured parameter overrides from a conversational LLM reply
-    containing ```json:parameters or ```json blocks.
+    containing ```json:parameters or ```json blocks, preferring ```json:parameters
+    and the final valid block when multiple blocks appear.
     """
     suggested_config = None
     for tag in ("```json:parameters", "```json"):
         if tag in response_text:
-            try:
-                seg = response_text.split(tag)[1].split("```")[0].strip()
-                parsed = json.loads(seg)
-                if isinstance(parsed, dict) and any(k in parsed for k in VALID_CHAT_PARAM_KEYS):
-                    normalized = dict(parsed)
-                    for nested_key in ("entry_filters", "exit_rules"):
-                        if isinstance(normalized.get(nested_key), dict):
-                            for nk, nv in normalized[nested_key].items():
-                                if nk in VALID_CHAT_PARAM_KEYS and nk not in normalized:
-                                    normalized[nk] = nv
-                    suggested_config = normalized
-                    break
-            except Exception:
-                pass
+            segments = response_text.split(tag)[1:]
+            for seg_raw in reversed(segments):
+                try:
+                    seg = seg_raw.split("```", 1)[0].strip()
+                    parsed = json.loads(seg)
+                    if isinstance(parsed, dict) and any(k in parsed for k in VALID_CHAT_PARAM_KEYS):
+                        normalized = dict(parsed)
+                        for nested_key in ("entry_filters", "exit_rules"):
+                            if isinstance(normalized.get(nested_key), dict):
+                                for nk, nv in normalized[nested_key].items():
+                                    if nk in VALID_CHAT_PARAM_KEYS and nk not in normalized:
+                                        normalized[nk] = nv
+                        suggested_config = normalized
+                        break
+                except Exception:
+                    pass
+            if suggested_config is not None:
+                break
 
     changed_fields = [k for k in (suggested_config or {}).keys() if k not in ("entry_filters", "exit_rules")] or (
         list(suggested_config.keys()) if suggested_config else []
