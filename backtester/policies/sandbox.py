@@ -44,10 +44,9 @@ SAFE_BUILTINS = {
     "print": lambda *args, **kwargs: None,  # no-op logger
 }
 
-FORBIDDEN_AST_NODES = (
-    ast.Import,
-    ast.ImportFrom,
-)
+ALLOWED_POLICY_MODULES = frozenset({
+    "math", "datetime", "typing", "polars", "dataclasses",
+})
 
 FORBIDDEN_CALL_NAMES = {
     "eval", "exec", "compile", "__import__", "open", "input",
@@ -126,7 +125,7 @@ class PreFlightValidator:
                             imported_names = {alias.name for alias in node.names}
                             if imported_names & {"sandbox", "PreFlightValidator", "PreFlightValidationError"}:
                                 raise PreFlightValidationError(f"Unauthorized import from '{mod}'")
-                    elif root_mod not in {"math", "datetime", "typing", "polars", "dataclasses"}:
+                    elif root_mod not in ALLOWED_POLICY_MODULES:
                         raise PreFlightValidationError(f"Unauthorized module import: '{mod}'")
 
             # Check calls

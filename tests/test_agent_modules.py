@@ -574,3 +574,145 @@ def test_sweep_kb_index_budget_and_review_fallback_flag(tmp_path):
     assert review.verified_best_run_id == 1
     assert orch.last_parse_error is not None
     assert "SessionReview fallback" in orch.last_parse_error
+
+
+def test_scout_knowledge_api_error_graceful_fallback(tmp_path, monkeypatch):
+    from backtester.agent.orchestrator import StrategyAgentOrchestrator
+
+    db_file = str(tmp_path / "exp_scout_err.db")
+    kb = KnowledgeStore(base_dir=str(tmp_path / "kb_scout_err"), db_path=db_file)
+    exp = ExperimentStore(db_path=db_file)
+    s_id = exp.create_session("Scout Error Fallback")
+
+    orch = StrategyAgentOrchestrator(api_key=None, kb_store=kb, exp_store=exp, allow_offline_mock=True)
+    monkeypatch.setattr(orch, "scout_knowledge", lambda **kwargs: (_ for _ in ()).throw(RuntimeError("503 unavailable")))
+    monkeypatch.setattr(
+        "backtester.agent.orchestrator.execute_backtest_with_metrics",
+        lambda cfg: (
+            [{"date": "2023-01-02"}],
+            [{"pnl": 100.0}],
+            {"sharpe_ratio": 1.1, "cagr": 8.0, "max_drawdown_pct": 5.0, "win_rate": 0.7, "total_trades": 5},
+        ),
+    )
+    monkeypatch.setattr("backtester.agent.orchestrator.ShockStressTester.evaluate_strategy", lambda self, cfg: [])
+
+    results = orch.run_autonomous_sweep(
+        session_id=s_id,
+        goal="Improve Sharpe",
+        base_config_dict={"symbol": "SPX", "start_date": "2023-01-01", "end_date": "2023-02-01", "legs": []},
+        max_iterations=1,
+        store=exp,
+        include_baseline=False,
+    )
+    assert len(results) == 1
+    assert results[0]["error"] is None
+    assert results[0]["sharpe_ratio"] == 1.1
+
+
+def test_sweep_parent_promotion_guards_low_sample_and_zero_trade_runs():
+    from backtester.agent.sweep_runner import _should_promote_parent
+
+    assert not _should_promote_parent(
+        metrics={"sharpe_ratio": 3.0},
+        run_sharpe=3.0,
+        parent_sharpe=1.0,
+        run_trades=0,
+        parent_trades=20,
+        daily_records_len=250,
+        fast_rejected_zero_trades=False,
+    )
+    assert not _should_promote_parent(
+        metrics={"sharpe_ratio": 3.5},
+        run_sharpe=3.5,
+        parent_sharpe=1.0,
+        run_trades=2,
+        parent_trades=20,
+        daily_records_len=250,
+        fast_rejected_zero_trades=False,
+    )
+    assert _should_promote_parent(
+        metrics={"sharpe_ratio": 1.5},
+        run_sharpe=1.5,
+        parent_sharpe=1.0,
+        run_trades=18,
+        parent_trades=20,
+        daily_records_len=250,
+        fast_rejected_zero_trades=False,
+    )
+
+
+def test_knowledge_curator_skips_duplicate_distillation_when_validated_insight_covers_dossier(tmp_path):
+    db_file = str(tmp_path / "exp_dedup_ins.db")
+    kb = KnowledgeStore(base_dir=str(tmp_path / "kb_dedup_ins"), db_path=db_file)
+    exp = ExperimentStore(db_path=db_file)
+    s_id = exp.create_session("Dedup insight")
+    session_title_to_kb = {}
+    touched_kb_ids = []
+
+    for i in (1, 2):
+        hypo = HypothesisProposal(
+            hypothesis_text=f"Use 45 DTE iteration {i}",
+            economic_rationale="Better theta",
+            kb_hypothesis_title="45 DTE Setup",
+        )
+        hypo_id = exp.save_hypothesis(s_id, hypo.hypothesis_text, hypo.economic_rationale, generation=i)
+        run_id = exp.save_run_result(
+            hypothesis_id=hypo_id,
+            config_dict={"symbol": "SPX"},
+            policy_code=None,
+            metrics={"sharpe_ratio": 1.3, "cagr": 11.0, "max_drawdown_pct": 10.0, "total_trades": 15},
+            closed_trades=[],
+            shock_results=[],
+        )
+        critique = StrategyCritique(
+            verdict="PROMISING",
+            supports_hypothesis=True,
+            loss_clusters_analysis="Low tail losses.",
+        )
+        record_iteration_observation(
+            kb_store=kb,
+            exp_store=exp,
+            session_title_to_kb=session_title_to_kb,
+            touched_kb_ids=touched_kb_ids,
+            hypo=hypo,
+            hypo_id=hypo_id,
+            run_id=run_id,
+            goal="Improve Sharpe",
+            base_strat_slug="put_credit_spread",
+            run_strat_slug="put_credit_spread",
+            prim_domain="01_setup_and_legs",
+            sec_domains=[],
+            active_cfg_dict={"symbol": "SPX", "start_date": "2020-01-01", "end_date": "2023-12-31"},
+            metrics={"sharpe_ratio": 1.3, "cagr": 11.0, "max_drawdown_pct": 10.0},
+            shock_results=[],
+            critique=critique,
+            delta_vs_baseline=None,
+        )
+
+    review = SessionReview(
+        verified_best_run_id=2,
+        best_run_rationale="Run 2 optimal",
+        iteration_budget_exhaustion_analysis="Done",
+        validated_insights=[
+            ValidatedInsight(
+                title="Prefer 45 DTE Entry on Put Credit Spreads",
+                insight_type="RULE",
+                primary_domain="01_setup_and_legs",
+                derived_from=["H001"],
+                body="Empirically verified across 2 runs.",
+            )
+        ],
+    )
+    finalize_session_knowledge(
+        kb_store=kb,
+        session_id=s_id,
+        base_strat_slug="put_credit_spread",
+        touched_kb_ids=touched_kb_ids,
+        session_review=review,
+        final_best_run_id=2,
+        history_results=[{"run_id": 1, "total_trades": 15, "error": None}, {"run_id": 2, "total_trades": 15, "error": None}],
+    )
+    insights = kb.search_entries(strategy="put_credit_spread", category="insights")
+    assert len(insights) == 1
+    assert insights[0]["title"] == "Prefer 45 DTE Entry on Put Credit Spreads"
+

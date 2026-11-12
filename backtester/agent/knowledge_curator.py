@@ -201,6 +201,7 @@ def finalize_session_knowledge(
             f"Session {session_id}: skipping {len(session_review.validated_insights)} validated_insights "
             "because no non-error run executed trades."
         )
+    covered_kb_ids = set()
     for ins in (session_review.validated_insights or [] if has_valid_traded_run else []):
         ins_dict = ins.model_dump() if hasattr(ins, "model_dump") else (ins if isinstance(ins, dict) else {})
         if not ins_dict:
@@ -230,10 +231,13 @@ def finalize_session_knowledge(
                 boundary_conditions=str(ins_dict.get("boundary_conditions") or ""),
                 body=f"# {ins_title}\n\n{ins_body}\n",
             )
+            covered_kb_ids.update(str(d) for d in derived if d)
         except Exception as val_ins_err:
             logger.warning(f"Could not persist validated insight '{ins_title}': {val_ins_err}")
 
     for strat_kb_id in unique_kb_ids:
+        if strat_kb_id in covered_kb_ids:
+            continue
         try:
             dossier = kb_store.read_entry(strat_kb_id)
             if dossier:

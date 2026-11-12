@@ -53,7 +53,7 @@ Your responsibilities:
 Policy Code Guidelines:
 - Implement either an `AdjustmentPolicy` (`evaluate(self, trade, quote_date, chain, market_data) -> List[OrderAction]`), `SizingPolicy` (`calculate_contracts(self, portfolio, setup, market_data) -> int`), or `FilterPolicy` (`allow_entry(self, quote_date, market_data) -> bool`).
 - Emitted actions must be instances of `CloseTradeAction(reason=...)`, `RollTradeAction(action_type=..., target_dte=..., target_delta=..., min_roll_premium=...)`, `CloseLegAction(leg_index=...)`, `RollLegAction(...)`, or `OpenLegAction(...)`.
-- NEVER import forbidden modules (`os`, `sys`, `subprocess`, `requests`).
+- Allowed imports ONLY: `math`, `datetime`, `typing`, `polars`, `dataclasses`, `backtester.policies.base` (NEVER import `os`, `sys`, `subprocess`, `requests`, or other modules).
 - Code must be robust against edge cases (e.g., empty option chain, missing Greek columns).
 """
 
