@@ -917,15 +917,16 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
             if scout_decision and scout_decision.needed_entry_ids
             else []
         )
-        kb_context_str, session_kb_hypo_by_strategy = format_scouted_kb_context(
+        kb_context_str = format_scouted_kb_context(
             kb_indexes_str=kb_indexes_str,
             selected_entries=selected_entries,
-            base_strat_slug=base_strat_slug,
-            goal=goal,
         )
 
+        session_title_to_kb: Dict[Tuple[str, str], str] = {}
+        touched_kb_ids: List[str] = []
         run_id_to_record: Dict[int, Dict[str, Any]] = {}
         current_parent_run_id: Optional[int] = None
+        current_parent_kb_id: Optional[str] = None
 
         if include_baseline and not _is_cancelled():
             base_summary, baseline_metrics, current_parent_id = self._run_baseline_benchmark(
@@ -991,10 +992,12 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
                 effective_parent_cfg = parent_rec["config"]
                 effective_parent_hypo_id = parent_rec["hypothesis_id"]
                 effective_parent_run_id = parent_rec["run_id"]
+                effective_parent_kb_id = parent_rec.get("kb_hypothesis_id")
             else:
                 effective_parent_cfg = parent_config_dict
                 effective_parent_hypo_id = current_parent_id
                 effective_parent_run_id = current_parent_run_id
+                effective_parent_kb_id = current_parent_kb_id
 
             hypo_id = exp_store.save_hypothesis(
                 session_id=session_id,
@@ -1121,7 +1124,8 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
             active_kb_id = record_iteration_observation(
                 kb_store=kb_store,
                 exp_store=exp_store,
-                session_kb_hypo_by_strategy=session_kb_hypo_by_strategy,
+                session_title_to_kb=session_title_to_kb,
+                touched_kb_ids=touched_kb_ids,
                 hypo=hypo,
                 hypo_id=hypo_id,
                 run_id=run_id,
@@ -1135,6 +1139,7 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
                 shock_results=shock_results,
                 critique=critique,
                 delta_vs_baseline=delta_vs_baseline,
+                parent_kb_id=effective_parent_kb_id,
             )
 
             result_summary = {
@@ -1175,6 +1180,7 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
                     "config": copy.deepcopy(active_cfg_dict),
                     "hypothesis_id": hypo_id,
                     "run_id": run_id,
+                    "kb_hypothesis_id": active_kb_id,
                     "sharpe": run_sharpe,
                 }
             if "error" not in metrics and run_sharpe >= parent_sharpe:
@@ -1182,11 +1188,13 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
                 parent_sharpe = max(parent_sharpe, run_sharpe)
                 current_parent_id = hypo_id
                 current_parent_run_id = run_id
+                current_parent_kb_id = active_kb_id
                 last_metrics = metrics
                 last_hypothesis = hypo
             elif current_parent_id is None:
                 current_parent_id = hypo_id
                 current_parent_run_id = run_id
+                current_parent_kb_id = active_kb_id
                 last_metrics = metrics
                 last_hypothesis = hypo
 
@@ -1256,7 +1264,7 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
                 kb_store=kb_store,
                 session_id=session_id,
                 base_strat_slug=base_strat_slug,
-                session_kb_hypo_by_strategy=session_kb_hypo_by_strategy,
+                touched_kb_ids=touched_kb_ids,
                 session_review=session_review,
                 final_best_run_id=final_best_run_id,
                 history_results=history_results,

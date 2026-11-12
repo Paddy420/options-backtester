@@ -6,7 +6,7 @@ dossier budgeting, and scouted dossier assembly) for the Options Strategy Agent.
 import re
 import json
 import logging
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 from backtester.experiment_store import ExperimentStore
 
@@ -176,15 +176,12 @@ def format_dossier_body_for_prompt(body: str, max_chars: int = 2000) -> str:
 def format_scouted_kb_context(
     kb_indexes_str: str,
     selected_entries: List[Dict[str, Any]],
-    base_strat_slug: str,
-    goal: str,
-) -> Tuple[str, Dict[str, str]]:
+) -> str:
     """
-    Combines compact domain indexes with scouted dossier bodies and detects
-    matching OPEN hypothesis dossiers to continue seamlessly.
+    Combines compact domain indexes with scouted dossier bodies so the hypothesis generator
+    sees full `[Hxxx]` context without implicitly hijacking unrelated hypotheses.
     """
     kb_context_str = kb_indexes_str
-    session_kb_hypo_by_strategy: Dict[str, str] = {}
 
     for entry in selected_entries:
         formatted_body = format_dossier_body_for_prompt(entry.get("body", ""), max_chars=2000)
@@ -195,13 +192,5 @@ def format_scouted_kb_context(
             f"Untested Blindspots: {entry.get('untested_blindspots')}\n"
             f"{formatted_body}"
         )
-        ent_strat = entry.get("strategy", base_strat_slug)
-        if (
-            ent_strat not in session_kb_hypo_by_strategy
-            and entry.get("category") == "hypotheses"
-            and entry.get("bucket") == "OPEN"
-        ):
-            if goal and any(w in str(entry.get("title", "")).lower() for w in goal.lower().split() if len(w) > 4):
-                session_kb_hypo_by_strategy[ent_strat] = entry.get("id")
 
-    return kb_context_str, session_kb_hypo_by_strategy
+    return kb_context_str

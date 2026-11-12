@@ -4,7 +4,7 @@ cross-strategy dossiers, writing session handovers, and distilling insights.
 """
 
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from backtester.agent.models import HypothesisProposal, SessionReview, StrategyCritique
 from backtester.experiment_store import ExperimentStore
@@ -16,7 +16,8 @@ logger = logging.getLogger(__name__)
 def record_iteration_observation(
     kb_store: KnowledgeStore,
     exp_store: ExperimentStore,
-    session_kb_hypo_by_strategy: Dict[str, str],
+    session_title_to_kb: Dict[Tuple[str, str], str],
+    touched_kb_ids: List[str],
     hypo: HypothesisProposal,
     hypo_id: int,
     run_id: int,
@@ -30,10 +31,12 @@ def record_iteration_observation(
     shock_results: List[Dict[str, Any]],
     critique: StrategyCritique,
     delta_vs_baseline: Optional[Dict[str, Any]],
+    parent_kb_id: Optional[str] = None,
 ) -> Optional[str]:
     """
-    Phase 3 KB Update: Creates or appends an empirical observation to the strategy's
-    hypothesis dossier (`Hxxx`), links it in `ExperimentStore`, and maintains cross-strategy links.
+    Phase 3 KB Update: Creates or appends an empirical observation to a hypothesis dossier (`Hxxx`),
+    preserving distinct hypotheses within the same strategy as separate dossiers unless explicitly
+    continued via `kb_hypothesis_id` or an identical in-session `kb_hypothesis_title`.
     """
     verdict_str = critique.verdict if "error" not in metrics else "FAILED"
     is_supported = (
@@ -42,13 +45,16 @@ def record_iteration_observation(
         else (verdict_str == "PROMISING" or (delta_vs_baseline and delta_vs_baseline["sharpe"] > 0 and "error" not in metrics))
     )
 
+    raw_kb_id = (hypo.kb_hypothesis_id or "").strip().upper()
     target_kb_id = None
-    if hypo.kb_hypothesis_id and hypo.kb_hypothesis_id.upper().startswith("H"):
-        cand_entry = kb_store.read_entry(hypo.kb_hypothesis_id)
+    if raw_kb_id.startswith("H"):
+        cand_entry = kb_store.read_entry(raw_kb_id)
         if cand_entry and cand_entry.get("strategy") == run_strat_slug:
             target_kb_id = cand_entry["id"]
-    if not target_kb_id:
-        target_kb_id = session_kb_hypo_by_strategy.get(run_strat_slug)
+    elif raw_kb_id != "NEW":
+        title_key = (hypo.kb_hypothesis_title or "").strip().lower()
+        if title_key:
+            target_kb_id = session_title_to_kb.get((run_strat_slug, title_key))
 
     sym = active_cfg_dict.get("symbol", "SPX")
     s_dt = active_cfg_dict.get("start_date", "")
@@ -91,10 +97,11 @@ def record_iteration_observation(
                 f"{obs_section}"
             )
         )
+        canonical_title = hypo.kb_hypothesis_title or hypo.hypothesis_text[:70] or goal[:70]
         kb_entry = kb_store.upsert_hypothesis(
             entry_id=target_kb_id,
             strategy=run_strat_slug,
-            title=hypo.kb_hypothesis_title or goal[:70] or hypo.hypothesis_text[:70],
+            title=canonical_title,
             primary_domain=prim_domain,
             secondary_domains=sec_domains,
             related_strategies=rel_strats,
@@ -114,18 +121,20 @@ def record_iteration_observation(
             append_body=is_appending,
         )
         active_kb_id = kb_entry["id"]
-        session_kb_hypo_by_strategy[run_strat_slug] = active_kb_id
+        if active_kb_id not in touched_kb_ids:
+            touched_kb_ids.append(active_kb_id)
+        if hypo.kb_hypothesis_title and hypo.kb_hypothesis_title.strip():
+            session_title_to_kb[(run_strat_slug, hypo.kb_hypothesis_title.strip().lower())] = active_kb_id
         exp_store.link_kb_hypothesis(hypo_id, active_kb_id)
 
-        if run_strat_slug != base_strat_slug and base_strat_slug in session_kb_hypo_by_strategy:
-            base_kb_id = session_kb_hypo_by_strategy[base_strat_slug]
-            base_dossier = kb_store.read_entry(base_kb_id)
-            if base_dossier:
+        if run_strat_slug != base_strat_slug and parent_kb_id:
+            parent_dossier = kb_store.read_entry(parent_kb_id)
+            if parent_dossier and parent_dossier.get("strategy") != run_strat_slug:
                 kb_store.upsert_hypothesis(
-                    entry_id=base_kb_id,
-                    strategy=base_strat_slug,
-                    title=base_dossier["title"],
-                    primary_domain=base_dossier["primary_domain"],
+                    entry_id=parent_kb_id,
+                    strategy=parent_dossier["strategy"],
+                    title=parent_dossier["title"],
+                    primary_domain=parent_dossier["primary_domain"],
                     related_strategies=[run_strat_slug],
                 )
     except Exception as kb_err:
@@ -138,16 +147,17 @@ def finalize_session_knowledge(
     kb_store: KnowledgeStore,
     session_id: str,
     base_strat_slug: str,
-    session_kb_hypo_by_strategy: Dict[str, str],
+    touched_kb_ids: List[str],
     session_review: SessionReview,
     final_best_run_id: Optional[int],
     history_results: List[Dict[str, Any]],
 ) -> None:
     """
-    Phase 4 KB Finalization: Appends session handover to touched dossiers, persists
+    Phase 4 KB Finalization: Appends session handover to all touched dossiers, persists
     LLM-validated insights, and distills rules/guardrails once evidence reaches >= 2 runs.
     """
-    for strat_kb_id in session_kb_hypo_by_strategy.values():
+    unique_kb_ids = list(dict.fromkeys(kid for kid in touched_kb_ids if kid))
+    for strat_kb_id in unique_kb_ids:
         try:
             dossier = kb_store.read_entry(strat_kb_id)
             if dossier:
@@ -176,38 +186,40 @@ def finalize_session_knowledge(
         except Exception as kb_handover_err:
             logger.warning(f"Could not write handover into KB dossier {strat_kb_id}: {kb_handover_err}")
 
-    default_derived = list(session_kb_hypo_by_strategy.values())
+    default_derived = unique_kb_ids
     for ins in (session_review.validated_insights or []):
-        if not isinstance(ins, dict):
+        ins_dict = ins.model_dump() if hasattr(ins, "model_dump") else (ins if isinstance(ins, dict) else {})
+        if not ins_dict:
             continue
-        ins_title = str(ins.get("title") or ins.get("rule") or ins.get("name") or "").strip()
+        ins_title = str(ins_dict.get("title") or ins_dict.get("rule") or ins_dict.get("name") or "").strip()
         if not ins_title:
             continue
-        derived = ins.get("derived_from") or default_derived
+        derived = ins_dict.get("derived_from") or default_derived
         if not derived:
             continue
         try:
-            ins_type = str(ins.get("insight_type") or ins.get("type") or "RULE").upper()
+            ins_type = str(ins_dict.get("insight_type") or ins_dict.get("type") or "RULE").upper()
             if ins_type not in ("RULE", "GUARDRAIL", "PLAYBOOK", "REGIME_CONDITION"):
                 ins_type = "RULE"
-            ins_body = str(ins.get("body") or ins.get("description") or ins.get("rationale") or ins_title).strip()
+            ins_body = str(ins_dict.get("body") or ins_dict.get("description") or ins_dict.get("rationale") or ins_title).strip()
+            sup_count = ins_dict.get("supporting_runs_count")
             kb_store.upsert_insight(
-                strategy=str(ins.get("strategy") or base_strat_slug),
+                strategy=str(ins_dict.get("strategy") or base_strat_slug),
                 title=ins_title,
                 derived_from=list(derived),
-                primary_domain=str(ins.get("primary_domain") or "00_strategy_general"),
-                secondary_domains=ins.get("secondary_domains") or [],
-                related_strategies=ins.get("related_strategies") or [],
+                primary_domain=str(ins_dict.get("primary_domain") or "00_strategy_general"),
+                secondary_domains=ins_dict.get("secondary_domains") or [],
+                related_strategies=ins_dict.get("related_strategies") or [],
                 insight_type=ins_type,
-                supporting_runs_count=int(ins.get("supporting_runs_count") or len(history_results)),
-                tested_scope=str(ins.get("tested_scope") or ""),
-                boundary_conditions=str(ins.get("boundary_conditions") or ""),
+                supporting_runs_count=int(sup_count if sup_count is not None else len(history_results)),
+                tested_scope=str(ins_dict.get("tested_scope") or ""),
+                boundary_conditions=str(ins_dict.get("boundary_conditions") or ""),
                 body=f"# {ins_title}\n\n{ins_body}\n",
             )
         except Exception as val_ins_err:
             logger.warning(f"Could not persist validated insight '{ins_title}': {val_ins_err}")
 
-    for strat_kb_id in session_kb_hypo_by_strategy.values():
+    for strat_kb_id in unique_kb_ids:
         try:
             dossier = kb_store.read_entry(strat_kb_id)
             if dossier:
