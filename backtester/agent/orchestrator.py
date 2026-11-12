@@ -33,6 +33,7 @@ from backtester.agent.context_builder import (
     build_leaderboard_context,
     format_dossier_body_for_prompt,
     format_scouted_kb_context,
+    summarize_config_for_history,
 )
 from backtester.agent.gemini_client import (
     call_gemini_with_retries,
@@ -80,6 +81,7 @@ class StrategyAgentOrchestrator:
         self.allow_offline_mock = allow_offline_mock
         self.retry_delays = retry_delays
         self.last_api_error: Optional[str] = None
+        self.last_parse_error: Optional[str] = None
 
         if self.api_key:
             try:
@@ -426,6 +428,7 @@ Return your response in clear markdown format.
                     "parent_run_id": r.get("parent_run_id"),
                     "hypothesis": r.get("hypothesis"),
                     "mutations": r.get("mutations"),
+                    "config_summary": summarize_config_for_history(r.get("config")),
                     "sharpe_ratio": r.get("sharpe_ratio"),
                     "cagr": r.get("cagr"),
                     "max_drawdown_pct": r.get("max_drawdown_pct"),
@@ -435,6 +438,7 @@ Return your response in clear markdown format.
             ]
             prompt += f"\nAll Runs in Current Session So Far:\n{json.dumps(compact_hist, indent=2, default=str)}\n"
 
+        self.last_parse_error = None
         raw_resp = self._invoke_gemini(
             prompt,
             response_schema=HypothesisProposal,
@@ -443,7 +447,9 @@ Return your response in clear markdown format.
         try:
             data = self._parse_json_object(raw_resp)
             return HypothesisProposal(**data)
-        except Exception:
+        except Exception as parse_err:
+            self.last_parse_error = f"hypothesis: {parse_err}"
+            logger.warning(f"Failed to parse HypothesisProposal, using fallback: {parse_err}")
             return HypothesisProposal(
                 hypothesis_text=f"Adapt strategy for objective: {goal}",
                 economic_rationale="Empirical optimization of risk-reward ratio across volatility regimes.",
@@ -579,6 +585,7 @@ Suggested Changes: {json.dumps(hypothesis.suggested_changes)}
 Task:
 Translate the hypothesis into deterministic `config_overrides` and, only if declarative parameters/rules are insufficient, a valid Python `policy_code` class implementing `evaluate`, `calculate_contracts`, or `allow_entry`.
 """
+        self.last_parse_error = None
         raw_resp = self._invoke_gemini(
             prompt,
             response_schema=StrategySynthesis,
@@ -606,7 +613,9 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
                     if not repaired:
                         logger.warning("Discarding policy_code after failed repair.")
             return synthesis
-        except Exception:
+        except Exception as parse_err:
+            self.last_parse_error = f"synthesis: {parse_err}"
+            logger.warning(f"Failed to parse StrategySynthesis, using fallback: {parse_err}")
             return StrategySynthesis(
                 explanation="Applied suggested parameter updates.",
                 config_overrides=dict(hypothesis.suggested_changes or {}),
@@ -637,6 +646,7 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
             shock_summary=json.dumps(shock_results, indent=2, default=str),
             loss_trades_summary="\n".join(loss_summary) if loss_summary else "No major losses.",
         )
+        self.last_parse_error = None
         raw_resp = self._invoke_gemini(
             prompt,
             response_schema=StrategyCritique,
@@ -645,7 +655,9 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
         try:
             data = self._parse_json_object(raw_resp)
             return StrategyCritique(**data)
-        except Exception:
+        except Exception as parse_err:
+            self.last_parse_error = f"critique: {parse_err}"
+            logger.warning(f"Failed to parse StrategyCritique, using fallback: {parse_err}")
             sharpe = metrics.get("sharpe_ratio", 0.0)
             verdict = "PROMISING" if sharpe >= 1.2 else ("NEUTRAL" if sharpe >= 0.8 else "FAILED")
             supports = sharpe >= 0.8 and "error" not in metrics
@@ -925,6 +937,7 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
         session_title_to_kb: Dict[Tuple[str, str], str] = {}
         touched_kb_ids: List[str] = []
         run_id_to_record: Dict[int, Dict[str, Any]] = {}
+        seen_config_hashes: Dict[str, Dict[str, Any]] = {}
         current_parent_run_id: Optional[int] = None
         current_parent_kb_id: Optional[str] = None
 
@@ -948,6 +961,11 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
                     "run_id": current_parent_run_id,
                     "sharpe": baseline_metrics.get("sharpe_ratio", -999.0),
                 }
+                seen_config_hashes[compute_config_hash(base_config_dict)] = {
+                    "run_id": current_parent_run_id,
+                    "metrics": copy.deepcopy(baseline_metrics),
+                    "shock_results": [],
+                }
 
         parent_config_dict = copy.deepcopy(base_config_dict)
         parent_sharpe = (
@@ -964,6 +982,7 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
             if progress_callback:
                 progress_callback({"iteration": iteration + 1, "status": "HYPOTHESIZING"})
 
+            iteration_fallbacks: List[str] = []
             try:
                 hypo = self.generate_hypothesis(
                     goal=goal,
@@ -975,6 +994,8 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
                     session_history=history_results,
                     leaderboard_context=leaderboard_context_str,
                 )
+                if self.last_parse_error:
+                    iteration_fallbacks.append(self.last_parse_error)
             except Exception as api_err:
                 logger.error(f"Hypothesis generation failed in iteration {iteration + 1}: {api_err}")
                 if progress_callback:
@@ -1017,6 +1038,8 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
                     synthesis = self.synthesize_strategy(hypo, effective_parent_cfg)
             except Exception:
                 synthesis = self.synthesize_strategy(hypo, effective_parent_cfg)
+            if self.last_parse_error:
+                iteration_fallbacks.append(self.last_parse_error)
 
             if _is_cancelled():
                 logger.info(f"Sweep session {session_id} cancelled before backtest in iteration {iteration + 1}.")
@@ -1037,6 +1060,13 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
                 progress_callback({"iteration": iteration + 1, "status": "RUNNING_BACKTEST"})
 
             cfg = None
+            daily_records: List[Dict[str, Any]] = []
+            closed_trades: List[Any] = []
+            shock_results: List[Dict[str, Any]] = []
+            skipped_backtest = False
+            deduplicated_from_run_id: Optional[int] = None
+            fast_rejected_zero_trades = False
+
             try:
                 clean_active_dict = self._prepare_clean_config(active_cfg_dict, valid_keys)
                 try:
@@ -1052,7 +1082,40 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
                         )
                         clean_active_dict = self._prepare_clean_config(active_cfg_dict, valid_keys)
                     cfg = BacktestConfig(**clean_active_dict)
-                _, closed_trades, metrics = execute_backtest_with_metrics(cfg)
+
+                cfg_hash = compute_config_hash(active_cfg_dict)
+                cached_run = seen_config_hashes.get(cfg_hash)
+                if cached_run is None and hasattr(exp_store, "find_run_by_config_hash"):
+                    db_dup = exp_store.find_run_by_config_hash(cfg_hash)
+                    if db_dup:
+                        cached_run = {
+                            "run_id": db_dup.get("run_id"),
+                            "metrics": {
+                                "sharpe_ratio": db_dup.get("sharpe_ratio", 0.0),
+                                "cagr": db_dup.get("cagr", 0.0),
+                                "total_return_pct": db_dup.get("total_return_pct", 0.0),
+                                "max_drawdown_pct": db_dup.get("max_drawdown_pct", 0.0),
+                                "win_rate": db_dup.get("win_rate", 0.0),
+                                "total_trades": db_dup.get("total_trades", 0),
+                            },
+                            "shock_results": [],
+                        }
+
+                if cached_run is not None:
+                    skipped_backtest = True
+                    deduplicated_from_run_id = cached_run.get("run_id")
+                    metrics = copy.deepcopy(cached_run["metrics"])
+                    shock_results = copy.deepcopy(cached_run.get("shock_results") or [])
+                    logger.info(
+                        f"Iteration {iteration + 1}: skipped duplicate config (hash={cfg_hash}, matches Run #{deduplicated_from_run_id})."
+                    )
+                else:
+                    daily_records, closed_trades, metrics = execute_backtest_with_metrics(cfg)
+                    fast_rejected_zero_trades = (
+                        len(closed_trades) == 0
+                        and len(daily_records) >= 30
+                        and "error" not in metrics
+                    )
             except Exception as e:
                 logger.exception(f"Backtest iteration {iteration + 1} failed: {e}")
                 metrics = {
@@ -1064,11 +1127,11 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
                     "error": str(e),
                 }
                 closed_trades = []
+                cfg_hash = compute_config_hash(active_cfg_dict)
 
-            if progress_callback:
-                progress_callback({"iteration": iteration + 1, "status": "STRESS_TESTING"})
-            shock_results = []
-            if cfg is not None:
+            if not skipped_backtest and not fast_rejected_zero_trades and cfg is not None and "error" not in metrics:
+                if progress_callback:
+                    progress_callback({"iteration": iteration + 1, "status": "STRESS_TESTING"})
                 try:
                     shock_results = stress_tester.evaluate_strategy(cfg)
                 except Exception as e:
@@ -1082,34 +1145,55 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
                 metrics=metrics,
                 closed_trades=closed_trades,
                 shock_results=shock_results,
-                config_hash=compute_config_hash(active_cfg_dict),
+                config_hash=cfg_hash,
             )
+            if not skipped_backtest and "error" not in metrics:
+                seen_config_hashes[cfg_hash] = {
+                    "run_id": run_id,
+                    "metrics": copy.deepcopy(metrics),
+                    "shock_results": copy.deepcopy(shock_results),
+                }
 
-            if progress_callback:
-                progress_callback({"iteration": iteration + 1, "status": "CRITIQUING", "sharpe": metrics.get("sharpe_ratio", 0.0)})
-            loss_trades = [t for t in closed_trades if extract_trade_pnl(t) < 0]
             iteration_api_error: Optional[str] = None
-            try:
-                critique = self.critique_results(
-                    hypothesis=hypo.hypothesis_text,
-                    metrics=metrics,
-                    shock_results=shock_results,
-                    loss_trades=loss_trades,
-                )
-            except Exception as api_err:
-                iteration_api_error = str(api_err)
-                logger.error(f"Critique failed in iteration {iteration + 1}: {api_err}")
-                if progress_callback:
-                    progress_callback({"iteration": iteration + 1, "status": "API_ERROR", "error": iteration_api_error})
-                sharpe_val = metrics.get("sharpe_ratio", 0.0)
+            if fast_rejected_zero_trades:
                 critique = StrategyCritique(
-                    verdict="FAILED" if "error" in metrics else ("PROMISING" if sharpe_val >= 1.2 else "NEUTRAL"),
-                    supports_hypothesis=None,
-                    failure_reason=f"Critique API error: {iteration_api_error}",
+                    verdict="FAILED",
+                    supports_hypothesis=False,
+                    failure_reason="Zero closed trades across backtest window; entry criteria too restrictive or no matching contracts.",
                     strengths=[],
-                    weaknesses=[],
-                    loss_clusters_analysis=f"Critique skipped due to API error: {iteration_api_error}",
+                    weaknesses=["No completed trades were executed."],
+                    loss_clusters_analysis="0 trades executed; stress testing and LLM critique skipped via fast-reject.",
+                    untested_blindspots=["Relax entry filters or target_delta/DTE constraints to generate trade samples."],
+                    open_questions=["Which entry constraint prevented trade execution?"],
+                    next_hypotheses=[],
                 )
+            else:
+                if progress_callback:
+                    progress_callback({"iteration": iteration + 1, "status": "CRITIQUING", "sharpe": metrics.get("sharpe_ratio", 0.0)})
+                loss_trades = [t for t in closed_trades if extract_trade_pnl(t) < 0]
+                try:
+                    critique = self.critique_results(
+                        hypothesis=hypo.hypothesis_text,
+                        metrics=metrics,
+                        shock_results=shock_results,
+                        loss_trades=loss_trades,
+                    )
+                    if self.last_parse_error:
+                        iteration_fallbacks.append(self.last_parse_error)
+                except Exception as api_err:
+                    iteration_api_error = str(api_err)
+                    logger.error(f"Critique failed in iteration {iteration + 1}: {api_err}")
+                    if progress_callback:
+                        progress_callback({"iteration": iteration + 1, "status": "API_ERROR", "error": iteration_api_error})
+                    sharpe_val = metrics.get("sharpe_ratio", 0.0)
+                    critique = StrategyCritique(
+                        verdict="FAILED" if "error" in metrics else ("PROMISING" if sharpe_val >= 1.2 else "NEUTRAL"),
+                        supports_hypothesis=None,
+                        failure_reason=f"Critique API error: {iteration_api_error}",
+                        strengths=[],
+                        weaknesses=[],
+                        loss_clusters_analysis=f"Critique skipped due to API error: {iteration_api_error}",
+                    )
 
             delta_vs_baseline = None
             if baseline_metrics:
@@ -1163,6 +1247,11 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
                 "verdict": verdict_str,
                 "error": metrics.get("error"),
                 "api_error": iteration_api_error,
+                "fallback_used": bool(iteration_fallbacks),
+                "parse_error": "; ".join(iteration_fallbacks) if iteration_fallbacks else None,
+                "skipped_backtest": skipped_backtest,
+                "deduplicated_from_run_id": deduplicated_from_run_id,
+                "fast_rejected_zero_trades": fast_rejected_zero_trades,
                 "policy_synthesized": synthesis.policy_code is not None,
                 "config": active_cfg_dict,
                 "policy_code": effective_policy_code,

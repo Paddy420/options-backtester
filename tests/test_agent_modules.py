@@ -6,6 +6,7 @@ from backtester.agent.config_mutator import (
 from backtester.agent.context_builder import (
     format_dossier_body_for_prompt,
     format_scouted_kb_context,
+    summarize_config_for_history,
 )
 from backtester.agent.gemini_client import (
     is_transient_api_error,
@@ -253,3 +254,178 @@ def test_knowledge_curator_separates_distinct_hypotheses_and_validates_insights(
 
     insights = kb.search_entries(strategy="put_credit_spread", category="insights")
     assert any(ins["title"] == "Prefer VIX < 25 Filter on Put Credit Spreads" and ins["bucket"] == "REGIME_CONDITION" for ins in insights)
+
+
+def test_summarize_config_for_history_strips_paths_and_keeps_strategy_shape():
+    cfg = {
+        "index_file_path": "/tmp/secret/spx.csv",
+        "options_dir": "/tmp/secret/options",
+        "legs": [{"action": "SELL", "option_type": "P", "target_dte": 45, "target_delta": 0.2}],
+        "entry_filters": {"weekdays": [0, 2], "custom_entry_rules": ["vix < 25"]},
+        "exit_rules": {"profit_target_pct": 0.5, "stop_loss_pct": 2.0},
+        "sizing_mode": "RISK_PCT",
+        "risk_pct": 0.015,
+        "policy_code": "class MyPol: pass",
+    }
+    summary = summarize_config_for_history(cfg)
+    assert "index_file_path" not in summary
+    assert "options_dir" not in summary
+    assert summary["has_policy_code"] is True
+    assert summary["legs"][0]["target_dte"] == 45
+    assert summary["entry_filters"]["custom_entry_rules"] == ["vix < 25"]
+    assert summary["exit_rules"]["profit_target_pct"] == 0.5
+
+
+def test_sweep_deduplicates_config_hash_and_exposes_parse_fallback(tmp_path, monkeypatch):
+    import json
+    from datetime import date
+    import polars as pl
+    from backtester.agent.orchestrator import StrategyAgentOrchestrator
+    from backtester.agent.models import HypothesisProposal
+
+    db_file = str(tmp_path / "exp3.db")
+    kb = KnowledgeStore(base_dir=str(tmp_path / "kb3"), db_path=db_file)
+    exp = ExperimentStore(db_path=db_file)
+    orch = StrategyAgentOrchestrator(api_key="", allow_offline_mock=True, kb_store=kb, exp_store=exp)
+
+    idx_path = str(tmp_path / "idx.csv")
+    opt_dir = str(tmp_path / "opt")
+    import os
+    os.makedirs(opt_dir, exist_ok=True)
+    pl.DataFrame({"quote_date": ["2023-10-02", "2023-10-03"], "underlying_last": [4300.0, 4290.0]}).write_csv(idx_path)
+    pl.DataFrame([{
+        "quote_date": date(2023, 10, 2), "underlying_last": 4300.0, "expire_date": date(2023, 11, 3),
+        "dte": 32.0, "strike": 4200.0, "option_type": "P", "bid": 4.0, "ask": 4.2, "last": 4.1,
+        "delta": -0.25, "gamma": 0.01, "theta": -0.05, "vega": 0.10, "implied_volatility": 0.20,
+    }]).write_parquet(os.path.join(opt_dir, "spx_eod_2023.parquet"))
+
+    exec_count = {"n": 0}
+    def fake_exec(cfg):
+        exec_count["n"] += 1
+        return (
+            [{"date": "2023-10-02"}],
+            [{"pnl": 100.0}],
+            {"sharpe_ratio": 1.35, "cagr": 12.0, "max_drawdown_pct": 8.0, "win_rate": 1.0, "total_trades": 1},
+        )
+
+    monkeypatch.setattr("backtester.agent.orchestrator.execute_backtest_with_metrics", fake_exec)
+    monkeypatch.setattr("backtester.agent.orchestrator.ShockStressTester.evaluate_strategy", lambda self, cfg: [])
+
+    captured_hist_prompts = []
+    def mock_gemini(prompt, response_schema=None, **kwargs):
+        if response_schema == HypothesisProposal:
+            captured_hist_prompts.append(prompt)
+            return json.dumps({
+                "hypothesis_text": "Same 45 DTE mutation",
+                "economic_rationale": "Test dedupe",
+                "suggested_changes": {"target_dte": 45},
+            })
+        if "analyze the completed backtest run" in prompt.lower():
+            return "NOT VALID JSON AT ALL"
+        return orch._offline_fallback_response(prompt)
+
+    orch._call_gemini = mock_gemini
+
+    base_cfg = {
+        "start_date": "2023-10-02",
+        "end_date": "2023-10-03",
+        "initial_capital": 100000.0,
+        "index_file_path": idx_path,
+        "options_dir": opt_dir,
+        "legs": [{"action": "SELL", "option_type": "P", "target_delta": 0.25, "target_dte": 30}],
+    }
+    s_id = exp.create_session("Test dedupe and fallback")
+    results = orch.run_autonomous_sweep(
+        session_id=s_id,
+        goal="Optimize Sharpe",
+        base_config_dict=base_cfg,
+        max_iterations=2,
+        store=exp,
+        include_baseline=False,
+    )
+
+    assert len(results) == 2
+    assert exec_count["n"] == 1
+    assert results[0]["skipped_backtest"] is False
+    assert results[1]["skipped_backtest"] is True
+    assert results[1]["deduplicated_from_run_id"] == results[0]["run_id"]
+    assert results[0]["fallback_used"] is True
+    assert "critique:" in results[0]["parse_error"]
+    assert len(captured_hist_prompts) == 2
+    assert "config_summary" in captured_hist_prompts[1]
+
+
+def test_sweep_fast_rejects_zero_trade_runs(tmp_path, monkeypatch):
+    import os
+    import json
+    from datetime import date
+    import polars as pl
+    from backtester.agent.orchestrator import StrategyAgentOrchestrator
+    from backtester.agent.models import HypothesisProposal
+
+    db_file = str(tmp_path / "exp4.db")
+    kb = KnowledgeStore(base_dir=str(tmp_path / "kb4"), db_path=db_file)
+    exp = ExperimentStore(db_path=db_file)
+    orch = StrategyAgentOrchestrator(api_key="", allow_offline_mock=True, kb_store=kb, exp_store=exp)
+
+    idx_path = str(tmp_path / "idx.csv")
+    opt_dir = str(tmp_path / "opt")
+    os.makedirs(opt_dir, exist_ok=True)
+    pl.DataFrame({"quote_date": ["2023-10-02", "2023-10-03"], "underlying_last": [4300.0, 4290.0]}).write_csv(idx_path)
+    pl.DataFrame([{
+        "quote_date": date(2023, 10, 2), "underlying_last": 4300.0, "expire_date": date(2023, 11, 3),
+        "dte": 32.0, "strike": 4200.0, "option_type": "P", "bid": 4.0, "ask": 4.2, "last": 4.1,
+        "delta": -0.25, "gamma": 0.01, "theta": -0.05, "vega": 0.10, "implied_volatility": 0.20,
+    }]).write_parquet(os.path.join(opt_dir, "spx_eod_2023.parquet"))
+
+    def zero_trade_exec(cfg):
+        return (
+            [{"date": f"2023-01-{i:02d}"} for i in range(1, 32)],
+            [],
+            {"sharpe_ratio": 0.0, "cagr": 0.0, "max_drawdown_pct": 0.0, "win_rate": 0.0, "total_trades": 0},
+        )
+
+    stress_calls = {"n": 0}
+    def spy_stress(self, cfg):
+        stress_calls["n"] += 1
+        return []
+
+    critique_calls = {"n": 0}
+    def mock_gemini(prompt, response_schema=None, **kwargs):
+        if response_schema == HypothesisProposal:
+            return json.dumps({
+                "hypothesis_text": "Overly strict filter",
+                "economic_rationale": "Test 0-trade fast reject",
+                "suggested_changes": {"custom_entry_rules": ["vix > 999"]},
+            })
+        if "analyze the completed backtest run" in prompt.lower():
+            critique_calls["n"] += 1
+        return orch._offline_fallback_response(prompt)
+
+    monkeypatch.setattr("backtester.agent.orchestrator.execute_backtest_with_metrics", zero_trade_exec)
+    monkeypatch.setattr("backtester.agent.orchestrator.ShockStressTester.evaluate_strategy", spy_stress)
+    orch._call_gemini = mock_gemini
+
+    base_cfg = {
+        "start_date": "2023-10-02",
+        "end_date": "2023-10-03",
+        "initial_capital": 100000.0,
+        "index_file_path": idx_path,
+        "options_dir": opt_dir,
+        "legs": [{"action": "SELL", "option_type": "P", "target_delta": 0.25, "target_dte": 30}],
+    }
+    s_id = exp.create_session("Test 0-trade fast reject")
+    results = orch.run_autonomous_sweep(
+        session_id=s_id,
+        goal="Test 0 trades",
+        base_config_dict=base_cfg,
+        max_iterations=1,
+        store=exp,
+        include_baseline=False,
+    )
+
+    assert len(results) == 1
+    assert results[0]["fast_rejected_zero_trades"] is True
+    assert results[0]["verdict"] == "FAILED"
+    assert stress_calls["n"] == 0
+    assert critique_calls["n"] == 0

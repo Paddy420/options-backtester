@@ -119,6 +119,49 @@ def build_leaderboard_context(
         return ""
 
 
+def summarize_config_for_history(cfg: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """
+    Produces a compact, path-free configuration summary for `session_history`
+    so `generate_hypothesis` can reason accurately when branching via `parent_run_id`.
+    """
+    if not isinstance(cfg, dict) or not cfg:
+        return {}
+
+    legs_summary = [
+        {
+            k: leg[k]
+            for k in ("action", "option_type", "target_dte", "target_delta", "strike_offset", "contracts")
+            if isinstance(leg, dict) and leg.get(k) is not None
+        }
+        for leg in (cfg.get("legs") or [])
+    ]
+    ef = cfg.get("entry_filters") if isinstance(cfg.get("entry_filters"), dict) else {}
+    er = cfg.get("exit_rules") if isinstance(cfg.get("exit_rules"), dict) else {}
+
+    summary: Dict[str, Any] = {
+        "legs": legs_summary,
+        "sizing_mode": cfg.get("sizing_mode"),
+        "risk_pct": cfg.get("risk_pct"),
+        "margin_mode": cfg.get("margin_mode"),
+        "has_policy_code": bool(cfg.get("policy_code")),
+    }
+    clean_er = {k: v for k, v in er.items() if v not in (None, [], {})}
+    if clean_er:
+        summary["exit_rules"] = clean_er
+    clean_ef = {
+        k: v
+        for k, v in ef.items()
+        if k in ("weekdays", "custom_entry_rules", "min_entry_premium", "min_underlying_price")
+        and v not in (None, [], {})
+    }
+    if clean_ef:
+        summary["entry_filters"] = clean_ef
+    roll_rules = cfg.get("roll_rules") or []
+    if roll_rules:
+        summary["roll_rules"] = roll_rules
+    return {k: v for k, v in summary.items() if v is not None}
+
+
 def format_dossier_body_for_prompt(body: str, max_chars: int = 2000) -> str:
     """
     Formats a KB dossier body within `max_chars` without cutting off recent handovers.
