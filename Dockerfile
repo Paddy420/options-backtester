@@ -25,7 +25,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt
+COPY wheels/ ./wheels/
+RUN pip install --no-cache-dir ./wheels/*.whl \
+    && pip install --no-cache-dir -r requirements.txt
 
 # Copy backtester engine, data scripts, and server code
 COPY backtester/ ./backtester/
