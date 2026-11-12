@@ -1,0 +1,231 @@
+"""
+Pure configuration mutation, leg sanitization, chat parameter extraction,
+and 8-domain mapping helpers for the Options Strategy Agent.
+"""
+
+import os
+import json
+import copy
+from typing import Any, Dict, List, Optional, Tuple
+
+from backtester.api import resolve_relative_data_paths
+from backtester.data_service import DataService
+import logging
+
+logger = logging.getLogger(__name__)
+
+VALID_CHAT_PARAM_KEYS = {
+    "target_dte", "target_delta", "strike_offset", "initial_capital", "risk_pct",
+    "profit_target_pct", "stop_loss_pct", "dte_limit", "weekdays",
+    "legs", "roll_rules", "entry_filters", "exit_rules",
+    "sizing_mode", "margin_mode", "max_margin_usage_pct",
+    "earn_interest", "custom_entry_rules", "custom_exit_rules",
+    "min_entry_premium", "min_underlying_price", "sma_period", "atr_period",
+    "distance_to_sma_atr_min", "distance_to_sma_atr_max",
+    "start_date", "end_date", "slippage", "sharpe_frequency",
+    "close_open_trades_on_end", "symbol", "policy_code",
+}
+
+
+def infer_domains_from_changes(
+    suggested_changes: Optional[Dict[str, Any]],
+    policy_code: Optional[str] = None,
+) -> Tuple[str, List[str]]:
+    """
+    Deterministically maps parameter overrides to primary_domain and secondary_domains
+    according to the 8-domain Knowledge Base architecture (`00` through `07`).
+    """
+    touched = set()
+    changes = suggested_changes or {}
+
+    for k in changes.keys():
+        kl = k.lower()
+        if kl in ("legs", "target_dte", "target_delta", "strike_offset"):
+            touched.add("01_setup_and_legs")
+        elif kl in (
+            "entry_filters", "weekdays", "custom_entry_rules", "min_entry_premium",
+            "sma_period", "atr_period", "distance_to_sma_atr_min", "distance_to_sma_atr_max",
+        ):
+            touched.add("02_entry_and_filters")
+        elif kl in ("exit_rules", "roll_rules", "profit_target_pct", "stop_loss_pct", "dte_limit", "custom_exit_rules"):
+            touched.add("03_exit_and_rolling")
+        elif kl in ("sizing_mode", "risk_pct", "margin_mode", "max_margin_usage_pct", "slippage", "initial_capital"):
+            touched.add("04_sizing_and_risk")
+        elif kl in ("policy_code",):
+            touched.add("06_custom_policy")
+
+    if policy_code:
+        touched.add("06_custom_policy")
+
+    sorted_doms = sorted(list(touched))
+    if len(sorted_doms) == 0:
+        return "00_strategy_general", []
+    if len(sorted_doms) == 1:
+        return sorted_doms[0], []
+    return "07_multi_factor", sorted_doms
+
+
+def apply_config_overrides(
+    base_cfg_dict: Dict[str, Any],
+    overrides: Optional[Dict[str, Any]],
+    policy_code: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Merges flat or nested strategy overrides cleanly into a copy of `base_cfg_dict`.
+    """
+    active_cfg_dict = copy.deepcopy(base_cfg_dict)
+    for k, v in (overrides or {}).items():
+        if k == "entry_filters" and isinstance(v, dict):
+            merged_ef = dict(active_cfg_dict.get("entry_filters", {}))
+            merged_ef.update(v)
+            active_cfg_dict["entry_filters"] = merged_ef
+        elif k == "exit_rules" and isinstance(v, dict):
+            merged_er = dict(active_cfg_dict.get("exit_rules", {}))
+            merged_er.update(v)
+            active_cfg_dict["exit_rules"] = merged_er
+        elif k in ("profit_target_pct", "stop_loss_pct", "dte_limit", "custom_exit_rules"):
+            merged_er = dict(active_cfg_dict.get("exit_rules", {}))
+            merged_er[k] = v
+            active_cfg_dict["exit_rules"] = merged_er
+        elif k in (
+            "weekdays",
+            "custom_entry_rules",
+            "min_entry_premium",
+            "min_underlying_price",
+            "sma_period",
+            "atr_period",
+            "distance_to_sma_atr_min",
+            "distance_to_sma_atr_max",
+        ):
+            merged_ef = dict(active_cfg_dict.get("entry_filters", {}))
+            merged_ef[k] = v
+            active_cfg_dict["entry_filters"] = merged_ef
+        elif k == "legs" and isinstance(v, list):
+            active_cfg_dict["legs"] = copy.deepcopy(v)
+        elif k == "roll_rules" and isinstance(v, list):
+            active_cfg_dict["roll_rules"] = copy.deepcopy(v)
+        elif k in ("target_delta", "target_dte", "strike_offset") and "legs" in active_cfg_dict:
+            new_legs = copy.deepcopy(active_cfg_dict["legs"])
+            if new_legs and len(new_legs) > 0:
+                if k == "target_delta":
+                    new_delta = float(v)
+                    for idx, leg in enumerate(new_legs):
+                        is_offset_wing = idx > 0 and leg.get("strike_offset") is not None and leg.get("mode") != "DELTA"
+                        if idx == 0 or (leg.get("action") == "SELL" and not is_offset_wing):
+                            leg["target_delta"] = new_delta
+                            leg["strike_offset"] = None
+                        elif not is_offset_wing and leg.get("action") == "BUY" and leg.get("target_delta") is not None:
+                            if float(leg["target_delta"]) >= new_delta:
+                                leg["target_delta"] = max(0.01, round(new_delta - 0.05, 4))
+                elif k == "target_dte":
+                    for leg in new_legs:
+                        leg["target_dte"] = int(v)
+                elif k == "strike_offset" and len(new_legs) > 1:
+                    offset_mag = abs(float(v))
+                    updated_any = False
+                    for idx, leg in enumerate(new_legs):
+                        if idx > 0 and (leg.get("strike_offset") is not None or leg.get("action") == "BUY"):
+                            opt_type = str(leg.get("option_type", "P")).upper()
+                            leg["strike_offset"] = -offset_mag if opt_type == "P" else offset_mag
+                            leg["target_delta"] = None
+                            updated_any = True
+                    if not updated_any:
+                        opt_type = str(new_legs[1].get("option_type", "P")).upper()
+                        new_legs[1]["strike_offset"] = -offset_mag if opt_type == "P" else offset_mag
+                        new_legs[1]["target_delta"] = None
+            active_cfg_dict["legs"] = new_legs
+        elif k == "policy_code":
+            if v:
+                active_cfg_dict["policy_code"] = v
+            else:
+                active_cfg_dict.pop("policy_code", None)
+        else:
+            active_cfg_dict[k] = v
+
+    if policy_code:
+        active_cfg_dict["policy_code"] = policy_code
+    elif policy_code == "" or (overrides and "policy_code" in overrides and not overrides["policy_code"]):
+        active_cfg_dict.pop("policy_code", None)
+    return active_cfg_dict
+
+
+def prepare_clean_config(raw_cfg: Dict[str, Any], valid_keys: set) -> Dict[str, Any]:
+    """
+    Sanitizes and normalizes configuration dict for BacktestConfig:
+    - Resolves relative file paths (index_file_path, options_dir)
+    - Auto-downloads missing index OHLC data if necessary
+    - Sanitizes option legs (removes mode, resolves conflicting delta/offset)
+    """
+    cfg = copy.deepcopy(raw_cfg)
+
+    symbol = cfg.get("symbol") or "SPX"
+    repo_base = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    resolved_idx, resolved_opt = resolve_relative_data_paths(
+        cfg.get("index_file_path"),
+        cfg.get("options_dir"),
+        repo_root=repo_base,
+    )
+    if resolved_idx:
+        cfg["index_file_path"] = resolved_idx
+        if not os.path.exists(resolved_idx):
+            try:
+                DataService().download_index_from_yahoo(symbol, start_date="2010-01-01")
+            except Exception as sync_err:
+                logger.warning(f"Could not auto-sync index data for {symbol}: {sync_err}")
+    if resolved_opt:
+        cfg["options_dir"] = resolved_opt
+
+    raw_legs = cfg.get("legs", [])
+    clean_legs = []
+    for idx, leg in enumerate(raw_legs):
+        if isinstance(leg, dict):
+            l_copy = dict(leg)
+            mode = l_copy.pop("mode", None)
+            if idx == 0:
+                l_copy["target_delta"] = l_copy.get("target_delta") or 0.20
+                l_copy["strike_offset"] = None
+            else:
+                if mode == "OFFSET" or (l_copy.get("strike_offset") is not None and mode != "DELTA"):
+                    l_copy["target_delta"] = None
+                    if l_copy.get("strike_offset") is None:
+                        l_copy["strike_offset"] = -25.0 if l_copy.get("option_type") == "P" else 25.0
+                else:
+                    l_copy["strike_offset"] = None
+                    l_copy["target_delta"] = l_copy.get("target_delta") or 0.20
+            if not l_copy.get("contracts") or l_copy.get("contracts") < 1:
+                l_copy["contracts"] = 1
+            clean_legs.append(l_copy)
+        else:
+            clean_legs.append(leg)
+    cfg["legs"] = clean_legs
+
+    return {k: v for k, v in cfg.items() if k in valid_keys}
+
+
+def extract_chat_parameter_updates(response_text: str) -> Tuple[Optional[Dict[str, Any]], List[str]]:
+    """
+    Extracts structured parameter overrides from a conversational LLM reply
+    containing ```json:parameters or ```json blocks.
+    """
+    suggested_config = None
+    for tag in ("```json:parameters", "```json"):
+        if tag in response_text:
+            try:
+                seg = response_text.split(tag)[1].split("```")[0].strip()
+                parsed = json.loads(seg)
+                if isinstance(parsed, dict) and any(k in parsed for k in VALID_CHAT_PARAM_KEYS):
+                    normalized = dict(parsed)
+                    for nested_key in ("entry_filters", "exit_rules"):
+                        if isinstance(normalized.get(nested_key), dict):
+                            for nk, nv in normalized[nested_key].items():
+                                if nk in VALID_CHAT_PARAM_KEYS and nk not in normalized:
+                                    normalized[nk] = nv
+                    suggested_config = normalized
+                    break
+            except Exception:
+                pass
+
+    changed_fields = [k for k in (suggested_config or {}).keys() if k not in ("entry_filters", "exit_rules")] or (
+        list(suggested_config.keys()) if suggested_config else []
+    )
+    return suggested_config, changed_fields

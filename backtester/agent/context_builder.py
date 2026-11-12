@@ -1,0 +1,207 @@
+"""
+Context formatting and retrieval helpers (Leaderboard benchmarks, Knowledge Base
+dossier budgeting, and scouted dossier assembly) for the Options Strategy Agent.
+"""
+
+import re
+import json
+import logging
+from typing import Any, Dict, List, Optional, Tuple
+
+from backtester.experiment_store import ExperimentStore
+
+logger = logging.getLogger(__name__)
+
+
+def build_leaderboard_context(
+    exp_store: ExperimentStore,
+    strategy: Optional[str] = None,
+    limit: int = 5,
+) -> str:
+    """
+    Retrieves top historical backtest runs from ExperimentStore (Studio & Lab)
+    to ground conversational discussions and hypothesis generation in empirical benchmarks.
+    """
+    try:
+        strat_filter = strategy if (strategy and strategy != "all") else "all"
+        rows = exp_store.get_top_hypotheses(metric="sharpe_ratio", limit=limit, strategy=strat_filter)
+        if not rows and strat_filter != "all":
+            rows = exp_store.get_top_hypotheses(metric="sharpe_ratio", limit=limit, strategy="all")
+
+        if not rows:
+            return "No prior leaderboard runs found."
+
+        strat_title = strategy or "all strategies"
+        lines = [f"Prior Top Runs / Benchmarks (Leaderboard for '{strat_title}'):"]
+        for idx, r in enumerate(rows, 1):
+            run_id = r.get("run_id") or r.get("id") or "?"
+            source = r.get("source") or ("STUDIO" if r.get("session_id") == "studio_manual" else "LAB")
+            gen = r.get("generation")
+            gen_str = f" (Gen {gen})" if source == "LAB" and gen is not None else ""
+
+            sharpe = r.get("sharpe_ratio")
+            sharpe_str = f"{sharpe:.2f}" if isinstance(sharpe, (int, float)) else "N/A"
+            cagr = r.get("cagr")
+            cagr_str = f"{cagr:.1f}%" if isinstance(cagr, (int, float)) else "N/A"
+            max_dd = r.get("max_drawdown_pct")
+            max_dd_str = f"{max_dd:.1f}%" if isinstance(max_dd, (int, float)) else "N/A"
+            win_rate = r.get("win_rate")
+            if isinstance(win_rate, (int, float)):
+                wr_val = win_rate if win_rate > 1 else win_rate * 100
+                win_rate_str = f"{wr_val:.0f}%"
+            else:
+                win_rate_str = "N/A"
+            trades = r.get("total_trades", "-")
+
+            desc = r.get("hypothesis_text") or "Standard Setup"
+            start_d = r.get("start_date") or ""
+            end_d = r.get("end_date") or ""
+            period_str = f" | {start_d} to {end_d}" if start_d and end_d else ""
+
+            setup_parts = []
+            cfg = {}
+            if "config_json" in r and r["config_json"]:
+                try:
+                    cfg = json.loads(r["config_json"]) if isinstance(r["config_json"], str) else r["config_json"]
+                except Exception:
+                    pass
+            elif "config" in r and isinstance(r["config"], dict):
+                cfg = r["config"]
+
+            if isinstance(cfg, dict) and cfg:
+                legs = cfg.get("legs", [])
+                if isinstance(legs, list) and legs:
+                    anchor = legs[0]
+                    tdte = anchor.get("target_dte")
+                    tdelta = anchor.get("target_delta")
+                    if tdte is not None:
+                        setup_parts.append(f"{tdte} DTE")
+                    if tdelta is not None:
+                        setup_parts.append(f"Delta {tdelta}")
+                    if len(legs) > 1 and legs[1].get("strike_offset") is not None:
+                        setup_parts.append(f"Offset {legs[1]['strike_offset']} Pt")
+
+                exit_rules = cfg.get("exit_rules", {})
+                if isinstance(exit_rules, dict):
+                    pt = exit_rules.get("profit_target_pct") or cfg.get("profit_target_pct")
+                    sl = exit_rules.get("stop_loss_pct") or cfg.get("stop_loss_pct")
+                    dte_lim = exit_rules.get("dte_limit") or cfg.get("dte_limit")
+                else:
+                    pt = cfg.get("profit_target_pct")
+                    sl = cfg.get("stop_loss_pct")
+                    dte_lim = cfg.get("dte_limit")
+
+                if pt is not None:
+                    setup_parts.append(f"PT {int(pt * 100 if pt <= 1 else pt)}%")
+                if sl is not None:
+                    setup_parts.append(f"SL {int(sl * 100 if sl <= 1 else sl)}%")
+                if dte_lim is not None:
+                    setup_parts.append(f"Exit-DTE {dte_lim}")
+
+                cer = None
+                if isinstance(cfg.get("entry_filters"), dict):
+                    cer = cfg["entry_filters"].get("custom_entry_rules")
+                if not cer:
+                    cer = cfg.get("custom_entry_rules")
+                if cer and isinstance(cer, list) and len(cer) > 0:
+                    setup_parts.append(f"Filter: {', '.join(str(c) for c in cer[:2])}")
+
+            setup_summary = f" [Setup: {', '.join(setup_parts)}]" if setup_parts else ""
+
+            lines.append(
+                f"{idx}. Run #{run_id} ({source}{gen_str}{period_str}): "
+                f"Sharpe {sharpe_str}, CAGR {cagr_str}, MaxDD {max_dd_str}, WinRate {win_rate_str} ({trades} Trades)"
+                f"{setup_summary} - \"{desc}\""
+            )
+        return "\n".join(lines)
+    except Exception as e:
+        logger.debug(f"Could not build leaderboard context: {e}")
+        return ""
+
+
+def format_dossier_body_for_prompt(body: str, max_chars: int = 2000) -> str:
+    """
+    Formats a KB dossier body within `max_chars` without cutting off recent handovers.
+    Preserves the intro/Economic Rationale and latest Session Handover, filling remaining
+    budget with the most recent sections in chronological order.
+    """
+    text = (body or "").strip()
+    if len(text) <= max_chars:
+        return text
+
+    sections = re.split(r"\n(?=## )", text)
+    if len(sections) <= 1:
+        head_len = max_chars // 4
+        marker = "\n\n... [older iterations truncated] ...\n\n"
+        tail_len = max(100, max_chars - head_len - len(marker))
+        return f"{text[:head_len].rstrip()}{marker}{text[-tail_len:].lstrip()}"
+
+    must_keep = {0}
+    for idx, sec in enumerate(sections):
+        if sec.startswith("## Economic Rationale"):
+            must_keep.add(idx)
+            break
+    for idx in range(len(sections) - 1, -1, -1):
+        if sections[idx].startswith("## Session Handover"):
+            must_keep.add(idx)
+            break
+
+    marker = "\n\n... [older iterations truncated] ...\n\n"
+    selected = set(must_keep)
+    used = sum(len(sections[i]) for i in selected) + max(0, len(selected) - 1) * 2
+
+    for idx in range(len(sections) - 1, -1, -1):
+        if idx in selected:
+            continue
+        cost = len(sections[idx]) + 2
+        if used + cost + len(marker) <= max_chars:
+            selected.add(idx)
+            used += cost
+
+    ordered = sorted(selected)
+    parts: List[str] = []
+    for pos, idx in enumerate(ordered):
+        if pos > 0 and idx != ordered[pos - 1] + 1:
+            parts.append("... [older iterations truncated] ...")
+        parts.append(sections[idx].strip())
+
+    result = "\n\n".join(parts)
+    if len(result) > max_chars:
+        head_len = max_chars // 4
+        tail_len = max(100, max_chars - head_len - len(marker))
+        return f"{result[:head_len].rstrip()}{marker}{result[-tail_len:].lstrip()}"
+    return result
+
+
+def format_scouted_kb_context(
+    kb_indexes_str: str,
+    selected_entries: List[Dict[str, Any]],
+    base_strat_slug: str,
+    goal: str,
+) -> Tuple[str, Dict[str, str]]:
+    """
+    Combines compact domain indexes with scouted dossier bodies and detects
+    matching OPEN hypothesis dossiers to continue seamlessly.
+    """
+    kb_context_str = kb_indexes_str
+    session_kb_hypo_by_strategy: Dict[str, str] = {}
+
+    for entry in selected_entries:
+        formatted_body = format_dossier_body_for_prompt(entry.get("body", ""), max_chars=2000)
+        kb_context_str += (
+            f"\n\n### Detailed File [{entry.get('id')}] {entry.get('title')} ({entry.get('bucket')}):\n"
+            f"Scope: {entry.get('tested_scope')}\n"
+            f"Open Questions: {entry.get('open_questions')}\n"
+            f"Untested Blindspots: {entry.get('untested_blindspots')}\n"
+            f"{formatted_body}"
+        )
+        ent_strat = entry.get("strategy", base_strat_slug)
+        if (
+            ent_strat not in session_kb_hypo_by_strategy
+            and entry.get("category") == "hypotheses"
+            and entry.get("bucket") == "OPEN"
+        ):
+            if goal and any(w in str(entry.get("title", "")).lower() for w in goal.lower().split() if len(w) > 4):
+                session_kb_hypo_by_strategy[ent_strat] = entry.get("id")
+
+    return kb_context_str, session_kb_hypo_by_strategy
