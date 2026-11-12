@@ -1014,6 +1014,7 @@ class KnowledgeStore:
         strategy: str,
         focus_areas: Optional[List[str]] = None,
         max_detailed_files: int = 4,
+        max_index_chars: int = 6000,
     ) -> Dict[str, Any]:
         """
         Phase 1 Retrieval for Agent Sweep:
@@ -1048,9 +1049,15 @@ class KnowledgeStore:
         # Sort neutrally by entry ID so SUPPORTED, OPEN, and CONTRADICTED are treated equally
         filtered_entries.sort(key=lambda x: str(x.get("id", "")))
         selected_details = filtered_entries[:max_detailed_files] if max_detailed_files > 0 else []
+        deep_indexes_md = "\n\n---\n\n".join(index_snippets) if index_snippets else "No prior knowledge entries recorded for these domains yet."
+        if max_index_chars > 0 and len(deep_indexes_md) > max_index_chars:
+            cut = deep_indexes_md.rfind("\n", 0, max_index_chars)
+            if cut <= 0:
+                cut = max_index_chars
+            deep_indexes_md = deep_indexes_md[:cut].rstrip() + "\n\n... [KB index truncated to fit context budget]"
         return {
             "strategy": strategy,
             "domains": domains,
-            "deep_indexes_markdown": "\n\n---\n\n".join(index_snippets) if index_snippets else "No prior knowledge entries recorded for these domains yet.",
+            "deep_indexes_markdown": deep_indexes_md,
             "selected_entries": selected_details,
         }

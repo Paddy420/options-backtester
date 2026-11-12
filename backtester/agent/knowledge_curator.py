@@ -187,7 +187,21 @@ def finalize_session_knowledge(
             logger.warning(f"Could not write handover into KB dossier {strat_kb_id}: {kb_handover_err}")
 
     default_derived = unique_kb_ids
-    for ins in (session_review.validated_insights or []):
+    has_valid_traded_run = (
+        not history_results
+        or any(
+            not r.get("error")
+            and not r.get("fast_rejected_zero_trades")
+            and (int(r.get("total_trades") or 0) > 0 or r.get("verdict") != "FAILED")
+            for r in history_results
+        )
+    )
+    if not has_valid_traded_run and session_review.validated_insights:
+        logger.info(
+            f"Session {session_id}: skipping {len(session_review.validated_insights)} validated_insights "
+            "because no non-error run executed trades."
+        )
+    for ins in (session_review.validated_insights or [] if has_valid_traded_run else []):
         ins_dict = ins.model_dump() if hasattr(ins, "model_dump") else (ins if isinstance(ins, dict) else {})
         if not ins_dict:
             continue

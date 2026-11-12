@@ -492,6 +492,7 @@ Hypothesis: {hypothesis.hypothesis_text}
 Base Config: {json.dumps(base_config, default=str)}
 
 Fix ONLY the policy code so it passes PreFlightValidator (allowed modules: math, datetime, typing, polars, dataclasses; must implement evaluate, calculate_contracts, or allow_entry; must handle empty option chains). Return a StrategySynthesis JSON with the fixed `policy_code`."""
+        self.last_parse_error = None
         try:
             raw_resp = self._invoke_gemini(
                 repair_prompt,
@@ -529,6 +530,7 @@ Hypothesis: {hypothesis.hypothesis_text}
 Suggested Changes: {json.dumps(hypothesis.suggested_changes, default=str)}
 
 Return a StrategySynthesis JSON whose `config_overrides` fixes the validation error (e.g., valid RollRule fields or LegConfig target_delta/strike_offset mutual exclusion)."""
+        self.last_parse_error = None
         try:
             raw_resp = self._invoke_gemini(
                 repair_prompt,
@@ -773,6 +775,7 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
             max_iterations=max_iterations,
         )
 
+        self.last_parse_error = None
         try:
             raw_resp = self._invoke_gemini(
                 prompt,
@@ -789,6 +792,7 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
                 review.heuristic_overridden = review.verified_best_run_id != cand_id
             return review
         except Exception as e:
+            self.last_parse_error = f"SessionReview fallback: {e}"
             logger.warning(f"Failed to complete LLM SessionReview, falling back to deterministic candidate: {e}")
             return SessionReview(
                 verified_best_run_id=cand_id,
@@ -1302,6 +1306,7 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
                 last_hypothesis = hypo
 
         session_review: Optional[SessionReview] = None
+        review_fallback_used = False
         if history_results and not _is_cancelled():
             valid_runs = [r for r in history_results if r.get("run_id") and not r.get("error")]
             if not valid_runs:
@@ -1327,7 +1332,9 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
                     iterations_executed=len(history_results) - (1 if include_baseline else 0),
                     max_iterations=max_iterations,
                 )
+                review_fallback_used = bool(self.last_parse_error)
             except Exception as rev_err:
+                review_fallback_used = True
                 logger.warning(f"Session review failed: {rev_err}")
                 session_review = SessionReview(
                     verified_best_run_id=candidate_best_id,
@@ -1380,6 +1387,7 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
                 "status": "CANCELLED" if _is_cancelled() else "FINISHED",
                 "total_runs": len(history_results),
                 "review": session_review.model_dump() if session_review else None,
+                "review_fallback_used": review_fallback_used,
             })
 
         return history_results

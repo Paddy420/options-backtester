@@ -478,3 +478,99 @@ def test_discuss_strategy_warns_or_repairs_invalid_policy_and_prompts_have_roll_
     res_repaired = orch.discuss_strategy("Write a filter policy", {"initial_capital": 100000.0})
     assert res_repaired["policy_code"] == valid_code
     assert "Sandbox-Validierung nicht bestanden" not in res_repaired["reply"]
+
+
+def test_validated_insights_gated_by_traded_non_error_runs(tmp_path):
+    db_file = str(tmp_path / "exp_gate.db")
+    kb = KnowledgeStore(base_dir=str(tmp_path / "kb_gate"), db_path=db_file)
+    exp = ExperimentStore(db_path=db_file)
+    s_id = exp.create_session("Gate Test")
+
+    kb.upsert_hypothesis(
+        entry_id="H001",
+        strategy="put_credit_spread",
+        title="Test Gate Hypothesis",
+        primary_domain="01_setup_and_legs",
+        body="Initial body",
+    )
+
+    review = SessionReview(
+        verified_best_run_id=1,
+        best_run_rationale="Only run",
+        iteration_budget_exhaustion_analysis="Done",
+        validated_insights=[
+            ValidatedInsight(
+                title="Do Not Persist Without Trades",
+                insight_type="RULE",
+                primary_domain="01_setup_and_legs",
+                body="Should be skipped when no run has trades.",
+            )
+        ],
+    )
+
+    # All runs either 0-trade or errored -> insight must NOT be persisted
+    finalize_session_knowledge(
+        kb_store=kb,
+        session_id=s_id,
+        base_strat_slug="put_credit_spread",
+        touched_kb_ids=["H001"],
+        session_review=review,
+        final_best_run_id=1,
+        history_results=[
+            {"run_id": 1, "total_trades": 0, "error": None, "fast_rejected_zero_trades": True, "verdict": "FAILED"},
+            {"run_id": 2, "total_trades": 10, "error": "Backtest crashed"},
+        ],
+    )
+    assert kb.search_entries(strategy="put_credit_spread", category="insights") == []
+
+    # One valid non-error run with trades -> insight IS persisted
+    finalize_session_knowledge(
+        kb_store=kb,
+        session_id=s_id,
+        base_strat_slug="put_credit_spread",
+        touched_kb_ids=["H001"],
+        session_review=review,
+        final_best_run_id=3,
+        history_results=[{"run_id": 3, "total_trades": 12, "error": None}],
+    )
+    insights = kb.search_entries(strategy="put_credit_spread", category="insights")
+    assert len(insights) == 1
+    assert insights[0]["title"] == "Do Not Persist Without Trades"
+
+
+def test_sweep_kb_index_budget_and_review_fallback_flag(tmp_path):
+    from backtester.agent.orchestrator import StrategyAgentOrchestrator
+
+    db_file = str(tmp_path / "exp_budget.db")
+    kb = KnowledgeStore(base_dir=str(tmp_path / "kb_budget"), db_path=db_file)
+    for i in range(1, 15):
+        kb.upsert_hypothesis(
+            entry_id=f"H{i:03d}",
+            strategy="put_credit_spread",
+            title=f"Long Hypothesis Title Number {i} With Extra Words For Size",
+            primary_domain="01_setup_and_legs",
+            body="Detailed body",
+        )
+
+    res = kb.get_relevant_context_for_sweep(
+        strategy="put_credit_spread",
+        focus_areas=["01_setup_and_legs"],
+        max_index_chars=300,
+    )
+    assert len(res["deep_indexes_markdown"]) <= 360
+    assert "[KB index truncated to fit context budget]" in res["deep_indexes_markdown"]
+
+    orch = StrategyAgentOrchestrator(api_key=None)
+    orch._invoke_gemini = lambda *a, **kw: "{not valid json"
+    review = orch.review_and_finalize_session(
+        goal="Test fallback",
+        base_config={},
+        baseline_metrics=None,
+        history_results=[{"run_id": 1, "sharpe_ratio": 1.0, "total_trades": 5}],
+        candidate_best_run={"run_id": 1, "sharpe_ratio": 1.0, "total_trades": 5},
+        iterations_executed=1,
+        max_iterations=1,
+    )
+    assert review.verified_best_run_id == 1
+    assert orch.last_parse_error is not None
+    assert "SessionReview fallback" in orch.last_parse_error
