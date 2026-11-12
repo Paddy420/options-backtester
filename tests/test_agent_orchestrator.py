@@ -870,6 +870,195 @@ class TestAgentOrchestrator(unittest.TestCase):
             self.assertIn("response_json_schema", cfg)
             self.assertNotIn("response_schema", cfg)
 
+    def test_discuss_strategy_passes_live_knowledge_tools(self):
+        from google.genai import types
+        from backtester.knowledge_store import KnowledgeStore
+
+        captured = {}
+
+        class CapturingModels:
+            def generate_content(self, model, contents, config):
+                captured["contents"] = contents
+                captured["config"] = config
+                return type("Resp", (), {"text": "Analysiert über KB-Tools."})()
+
+        class CapturingClient:
+            def __init__(self):
+                self.models = CapturingModels()
+
+        orch = StrategyAgentOrchestrator(api_key="", allow_offline_mock=False, retry_delays=())
+        orch.client = CapturingClient()
+
+        kb_dir = os.path.join(self.temp_dir, "kb_tools")
+        kb_store = KnowledgeStore(base_dir=kb_dir, db_path=self.db_path)
+        entry = kb_store.upsert_hypothesis(
+            strategy="put_credit_spread",
+            title="Put Spread DTE 30",
+            primary_domain="01_entry_and_dte",
+            key_finding="30 DTE captured balanced theta decay.",
+            body="Detailed dossier notes for H001.",
+        )
+        entry_id = entry["id"]
+
+        # Attach a temporary experiment run to the store for leaderboard tool execution
+        s_id = self.store.create_session("Tool test session")
+        h_id = self.store.save_hypothesis(
+            session_id=s_id,
+            hypothesis_text="Tool test put spread",
+            rationale="Verify live tool query",
+            parent_id=None,
+            generation=0,
+        )
+        cfg_sample = {
+            "initial_capital": 100000.0,
+            "legs": [
+                {"action": "SELL", "option_type": "P", "target_delta": 0.20, "target_dte": 30},
+                {"action": "BUY", "option_type": "P", "strike_offset": -25.0, "target_dte": 30},
+            ],
+        }
+        self.store.save_run_result(
+            hypothesis_id=h_id,
+            config_dict=cfg_sample,
+            policy_code=None,
+            metrics={"sharpe_ratio": 1.45, "cagr": 14.0, "max_drawdown_pct": 5.0, "win_rate": 0.8, "total_trades": 20},
+            closed_trades=[],
+            shock_results=[],
+        )
+
+        # Ensure _get_kb_store returns our isolated test KB store
+        orch.kb_store = kb_store
+
+        res = orch.discuss_strategy(
+            user_message="Welche Erkenntnisse haben wir zu put_credit_spread?",
+            current_config=cfg_sample,
+            exp_store=self.store,
+        )
+        self.assertEqual(res["reply"], "Analysiert über KB-Tools.")
+
+        cfg = captured["config"]
+        self.assertIn("tools", cfg)
+        tool_names = [fn.__name__ for fn in cfg["tools"]]
+        self.assertEqual(
+            tool_names,
+            ["search_knowledge_base", "read_knowledge_dossier", "query_leaderboard_benchmarks"],
+        )
+        self.assertIsInstance(cfg.get("automatic_function_calling"), types.AutomaticFunctionCallingConfig)
+        self.assertEqual(cfg["automatic_function_calling"].maximum_remote_calls, 4)
+
+        # Verify tool callables actually execute cleanly against KnowledgeStore & ExperimentStore
+        search_fn, read_fn, lb_fn = cfg["tools"]
+        hits = search_fn(query="30 DTE", strategy="put_credit_spread")
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["id"], entry_id)
+
+        dossier = read_fn(entry_id=entry_id, strategy="put_credit_spread")
+        self.assertIn("Detailed dossier notes for H001.", dossier["body"])
+
+        lb_text = lb_fn(strategy="put_credit_spread", limit=3)
+        self.assertIn("1.45", lb_text)
+
+    def test_autonomous_sweep_explicit_branching_via_parent_run_id(self):
+        index_file = os.path.join(self.temp_dir, "spx_branch.csv")
+        options_dir = os.path.join(self.temp_dir, "options_parquet_branch")
+        os.makedirs(options_dir, exist_ok=True)
+
+        pl.DataFrame({
+            "quote_date": ["2023-10-02", "2023-10-03"],
+            "underlying_last": [4300.0, 4280.0],
+        }).write_csv(index_file)
+
+        pl.DataFrame([{
+            "quote_date": date(2023, 10, 2),
+            "underlying_last": 4300.0,
+            "expire_date": date(2023, 11, 3),
+            "dte": 32.0,
+            "strike": 4200.0,
+            "option_type": "P",
+            "bid": 4.0,
+            "ask": 4.2,
+            "last": 4.1,
+            "delta": -0.25,
+            "gamma": 0.01,
+            "theta": -0.05,
+            "vega": 0.10,
+            "implied_volatility": 0.20,
+        }]).write_parquet(os.path.join(options_dir, "spx_eod_2023.parquet"))
+
+        base_cfg = {
+            "start_date": "2023-10-02",
+            "end_date": "2023-10-03",
+            "initial_capital": 100000.0,
+            "risk_pct": 0.01,
+            "index_file_path": index_file,
+            "options_dir": options_dir,
+            "legs": [{"action": "SELL", "option_type": "P", "target_delta": 0.25, "target_dte": 30}],
+            "entry_filters": {"weekdays": [0]},
+            "exit_rules": {"profit_target_pct": 0.50},
+        }
+
+        seen_histories = []
+        orig_hypo = self.orchestrator.generate_hypothesis
+        orig_synth = self.orchestrator.synthesize_strategy
+
+        def mock_hypo(**kwargs):
+            hist = kwargs.get("session_history") or []
+            seen_histories.append(list(hist))
+            if len(hist) <= 1:
+                return HypothesisProposal(
+                    hypothesis_text="Test 5% risk sizing",
+                    economic_rationale="Explore higher risk_pct",
+                    expected_impact="Higher exposure",
+                    target_domain="position_sizing",
+                )
+            # Iteration 2 explicitly branches back to baseline run_id (results[0])
+            baseline_run_id = hist[0]["run_id"]
+            return HypothesisProposal(
+                hypothesis_text="Branch back to baseline and set PT 65%",
+                economic_rationale="Isolate profit target from baseline",
+                expected_impact="Better risk-adjusted return",
+                target_domain="exit_take_profit",
+                parent_run_id=baseline_run_id,
+            )
+
+        syntheses = [
+            StrategySynthesis(explanation="Set risk_pct to 0.05", config_overrides={"risk_pct": 0.05}),
+            StrategySynthesis(explanation="Set profit_target_pct to 0.65", config_overrides={"profit_target_pct": 0.65}),
+        ]
+        synth_idx = {"i": 0}
+
+        def mock_synth(hypo, cfg, **kwargs):
+            idx = synth_idx["i"]
+            synth_idx["i"] += 1
+            return syntheses[min(idx, len(syntheses) - 1)]
+
+        self.orchestrator.generate_hypothesis = mock_hypo
+        self.orchestrator.synthesize_strategy = mock_synth
+        try:
+            s_id = self.store.create_session("Test explicit branching")
+            results = self.orchestrator.run_autonomous_sweep(
+                session_id=s_id,
+                goal="Test explicit parent_run_id branching",
+                base_config_dict=base_cfg,
+                max_iterations=2,
+                store=self.store,
+                include_baseline=True,
+            )
+            self.assertEqual(len(results), 3)
+            baseline_run_id = results[0]["run_id"]
+            self.assertIsNotNone(baseline_run_id)
+            # Iteration 1 modifies risk_pct to 0.05 and becomes default parent (sharpe 0.0 >= 0.0)
+            self.assertEqual(results[1]["config"]["risk_pct"], 0.05)
+            self.assertEqual(results[1]["parent_run_id"], baseline_run_id)
+            # Iteration 2 branched back to baseline via parent_run_id, so risk_pct MUST revert to 0.01
+            self.assertEqual(results[2]["parent_run_id"], baseline_run_id)
+            self.assertEqual(results[2]["config"]["risk_pct"], 0.01)
+            self.assertEqual(results[2]["config"]["exit_rules"]["profit_target_pct"], 0.65)
+            # Verify session_history seen by Iteration 2 included run_id & parent_run_id
+            self.assertEqual(seen_histories[1][1]["parent_run_id"], baseline_run_id)
+        finally:
+            self.orchestrator.generate_hypothesis = orig_hypo
+            self.orchestrator.synthesize_strategy = orig_synth
+
 
 if __name__ == "__main__":
     unittest.main()

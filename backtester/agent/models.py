@@ -15,6 +15,7 @@ class HypothesisProposal(BaseModel):
     kb_hypothesis_title: Optional[str] = Field(None, description="Short canonical title for the KB hypothesis dossier")
     primary_domain: str = Field("00_strategy_general", description="Primary domain folder (00_strategy_general to 07_multi_factor)")
     secondary_domains: List[str] = Field(default_factory=list, description="Additional domains touched by this test")
+    parent_run_id: Optional[int] = Field(None, description="Optional run_id from session_history to branch from (defaults to current best parent)")
 
 class StrategySynthesis(BaseModel):
     explanation: str = Field(..., description="Explanation of how the logic addresses the goal or instruction")

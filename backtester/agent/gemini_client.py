@@ -7,7 +7,7 @@ import re
 import json
 import time
 import logging
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -64,10 +64,13 @@ def call_gemini_with_retries(
     system_instruction: str,
     response_schema: Any = None,
     retry_delays: Tuple[float, ...] = (1.0, 2.0),
+    tools: Optional[List[Any]] = None,
+    max_tool_calls: int = 4,
 ) -> str:
     """
     Executes `client.models.generate_content` with `response_json_schema` for Pydantic models
-    (preventing Developer API `additionalProperties` rejections) and exponential retry on transient errors.
+    (preventing Developer API `additionalProperties` rejections), optional automatic function calling
+    tools for chat, and exponential retry on transient errors.
     """
     gen_config: Dict[str, Any] = {
         "system_instruction": system_instruction,
@@ -81,6 +84,12 @@ def call_gemini_with_retries(
             gen_config["response_json_schema"] = response_schema
         else:
             gen_config["response_schema"] = response_schema
+    elif tools:
+        from google.genai import types
+        gen_config["tools"] = tools
+        gen_config["automatic_function_calling"] = types.AutomaticFunctionCallingConfig(
+            maximum_remote_calls=max_tool_calls
+        )
 
     attempts = 1 + len(retry_delays)
     last_exc: Exception | None = None

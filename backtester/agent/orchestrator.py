@@ -183,6 +183,7 @@ class StrategyAgentOrchestrator:
         prompt: str,
         system_instruction: str = SYSTEM_ORCHESTRATOR_PROMPT,
         response_schema: Any = None,
+        tools: Optional[List[Any]] = None,
     ) -> str:
         """Invokes Gemini model with retry/backoff, or uses offline mock only when explicitly enabled."""
         if not self.is_live():
@@ -199,6 +200,7 @@ class StrategyAgentOrchestrator:
                 system_instruction=system_instruction,
                 response_schema=response_schema,
                 retry_delays=self.retry_delays,
+                tools=tools,
             )
             self.last_api_error = None
             return text
@@ -211,9 +213,10 @@ class StrategyAgentOrchestrator:
         prompt: str,
         response_schema: Any = None,
         system_instruction: str = SYSTEM_ORCHESTRATOR_PROMPT,
+        tools: Optional[List[Any]] = None,
     ) -> str:
         """
-        Calls `self._call_gemini`, passing `response_schema` and `system_instruction` when supported
+        Calls `self._call_gemini`, passing `response_schema`, `system_instruction`, and `tools` when supported
         while remaining backward-compatible with 1-arg test mocks (`orchestrator._call_gemini = lambda p: ...`).
         """
         kwargs: Dict[str, Any] = {}
@@ -225,11 +228,59 @@ class StrategyAgentOrchestrator:
                 kwargs["response_schema"] = response_schema
             if has_varkw or "system_instruction" in params:
                 kwargs["system_instruction"] = system_instruction
+            if tools is not None and (has_varkw or "tools" in params):
+                kwargs["tools"] = tools
         except Exception:
             kwargs = {}
         if kwargs:
             return self._call_gemini(prompt, **kwargs)
         return self._call_gemini(prompt)
+
+    def _build_chat_tools(self, exp_store: Optional[ExperimentStore] = None) -> List[Callable[..., Any]]:
+        """Builds read-only Knowledge Base & Leaderboard lookup tools for live chat function calling."""
+        kb = self._get_kb_store(exp_store)
+        es = self._get_exp_store(exp_store)
+
+        def search_knowledge_base(query: str = "", domain: str = "", strategy: str = "") -> List[Dict[str, Any]]:
+            """Search the 8-domain options Knowledge Base for prior hypotheses and insights."""
+            entries = kb.search_entries(
+                strategy=strategy or None,
+                domain=domain or None,
+                query=query or None,
+                include_global=True,
+            )
+            return [
+                {
+                    "id": e.get("id"),
+                    "title": e.get("title"),
+                    "strategy": e.get("strategy"),
+                    "primary_domain": e.get("primary_domain"),
+                    "bucket": e.get("bucket"),
+                    "key_finding": e.get("key_finding"),
+                }
+                for e in entries[:8]
+            ]
+
+        def read_knowledge_dossier(entry_id: str, strategy: str = "") -> Dict[str, Any]:
+            """Read full details and empirical observations for a Knowledge Base entry ID (e.g. H001 or I002)."""
+            entry = kb.read_entry(entry_id=entry_id, strategy=strategy or None)
+            if not entry:
+                return {"error": f"Entry '{entry_id}' not found."}
+            return {
+                "id": entry.get("id"),
+                "title": entry.get("title"),
+                "bucket": entry.get("bucket"),
+                "tested_scope": entry.get("tested_scope"),
+                "failure_reason": entry.get("failure_reason"),
+                "open_questions": entry.get("open_questions"),
+                "body": format_dossier_body_for_prompt(entry.get("body", ""), max_chars=2000),
+            }
+
+        def query_leaderboard_benchmarks(strategy: str = "", limit: int = 5) -> str:
+            """Query top historical backtest runs from Studio & Lab for a strategy (or all strategies)."""
+            return build_leaderboard_context(es, strategy=strategy or None, limit=max(1, min(int(limit), 10)))
+
+        return [search_knowledge_base, read_knowledge_dossier, query_leaderboard_benchmarks]
 
     def _offline_fallback_response(self, prompt: str) -> str:
         return offline_fallback_response(prompt)
@@ -262,15 +313,22 @@ class StrategyAgentOrchestrator:
         except Exception as lb_err:
             logger.debug(f"Could not attach Leaderboard context to discuss_strategy: {lb_err}")
 
+        chat_tools = self._build_chat_tools(exp_store) if self.is_live() else None
         kb_section = ""
-        try:
-            kb = self._get_kb_store(exp_store)
-            kb_ctx = kb.get_relevant_context_for_sweep(strategy=strat_slug, max_detailed_files=2)
-            deep_idx = kb_ctx.get("deep_indexes_markdown", "")
-            if deep_idx and "No prior knowledge entries" not in deep_idx:
-                kb_section = f"\nPrior Research Knowledge Base ({strat_slug} & _global — Dead-Ends & Guardrails First):\n{deep_idx[:2500]}\n"
-        except Exception as kb_err:
-            logger.debug(f"Could not attach KB context to discuss_strategy: {kb_err}")
+        if chat_tools:
+            kb_section = (
+                "\nOn-Demand Research Tools: You can call `search_knowledge_base`, `read_knowledge_dossier`, "
+                "and `query_leaderboard_benchmarks` whenever you need historical findings, dead-ends, or cross-strategy runs.\n"
+            )
+        else:
+            try:
+                kb = self._get_kb_store(exp_store)
+                kb_ctx = kb.get_relevant_context_for_sweep(strategy=strat_slug, max_detailed_files=2)
+                deep_idx = kb_ctx.get("deep_indexes_markdown", "")
+                if deep_idx and "No prior knowledge entries" not in deep_idx:
+                    kb_section = f"\nPrior Research Knowledge Base ({strat_slug} & _global — Dead-Ends & Guardrails First):\n{deep_idx[:2500]}\n"
+            except Exception as kb_err:
+                logger.debug(f"Could not attach KB context to discuss_strategy: {kb_err}")
 
         prompt = f"""
 Current Strategy Configuration:
@@ -297,7 +355,12 @@ Only include fields that are newly set or altered.
 Return your response in clear markdown format.
 """
         try:
-            response_text = self._call_gemini(prompt)
+            response_text = self._invoke_gemini(
+                prompt,
+                response_schema=None,
+                system_instruction=SYSTEM_ORCHESTRATOR_PROMPT,
+                tools=chat_tools,
+            )
         except Exception as api_err:
             err_msg = str(api_err)
             logger.error(f"discuss_strategy failed: {err_msg}")
@@ -359,6 +422,8 @@ Return your response in clear markdown format.
             compact_hist = [
                 {
                     "iteration": r.get("iteration"),
+                    "run_id": r.get("run_id"),
+                    "parent_run_id": r.get("parent_run_id"),
                     "hypothesis": r.get("hypothesis"),
                     "mutations": r.get("mutations"),
                     "sharpe_ratio": r.get("sharpe_ratio"),
@@ -859,6 +924,9 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
             goal=goal,
         )
 
+        run_id_to_record: Dict[int, Dict[str, Any]] = {}
+        current_parent_run_id: Optional[int] = None
+
         if include_baseline and not _is_cancelled():
             base_summary, baseline_metrics, current_parent_id = self._run_baseline_benchmark(
                 session_id=session_id,
@@ -871,6 +939,14 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
             )
             history_results.append(base_summary)
             last_metrics = baseline_metrics
+            if baseline_metrics and "error" not in baseline_metrics and base_summary.get("run_id"):
+                current_parent_run_id = base_summary["run_id"]
+                run_id_to_record[current_parent_run_id] = {
+                    "config": copy.deepcopy(base_config_dict),
+                    "hypothesis_id": current_parent_id,
+                    "run_id": current_parent_run_id,
+                    "sharpe": baseline_metrics.get("sharpe_ratio", -999.0),
+                }
 
         parent_config_dict = copy.deepcopy(base_config_dict)
         parent_sharpe = (
@@ -908,11 +984,23 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
                 logger.info(f"Sweep session {session_id} cancelled after hypothesis generation in iteration {iteration + 1}.")
                 break
 
+            # Explicit branching: allow the hypothesis to target any prior valid run_id
+            requested_parent_run_id = getattr(hypo, "parent_run_id", None)
+            if requested_parent_run_id is not None and requested_parent_run_id in run_id_to_record:
+                parent_rec = run_id_to_record[requested_parent_run_id]
+                effective_parent_cfg = parent_rec["config"]
+                effective_parent_hypo_id = parent_rec["hypothesis_id"]
+                effective_parent_run_id = parent_rec["run_id"]
+            else:
+                effective_parent_cfg = parent_config_dict
+                effective_parent_hypo_id = current_parent_id
+                effective_parent_run_id = current_parent_run_id
+
             hypo_id = exp_store.save_hypothesis(
                 session_id=session_id,
                 hypothesis_text=hypo.hypothesis_text,
                 rationale=hypo.economic_rationale,
-                parent_id=current_parent_id,
+                parent_id=effective_parent_hypo_id,
                 generation=iteration + 1,
             )
 
@@ -921,18 +1009,18 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
             try:
                 synth_sig = inspect.signature(self.synthesize_strategy)
                 if "fast_path" in synth_sig.parameters:
-                    synthesis = self.synthesize_strategy(hypo, parent_config_dict, fast_path=True, focus_areas=focus_areas)
+                    synthesis = self.synthesize_strategy(hypo, effective_parent_cfg, fast_path=True, focus_areas=focus_areas)
                 else:
-                    synthesis = self.synthesize_strategy(hypo, parent_config_dict)
+                    synthesis = self.synthesize_strategy(hypo, effective_parent_cfg)
             except Exception:
-                synthesis = self.synthesize_strategy(hypo, parent_config_dict)
+                synthesis = self.synthesize_strategy(hypo, effective_parent_cfg)
 
             if _is_cancelled():
                 logger.info(f"Sweep session {session_id} cancelled before backtest in iteration {iteration + 1}.")
                 break
 
             active_cfg_dict = self._apply_config_overrides(
-                parent_config_dict,
+                effective_parent_cfg,
                 synthesis.config_overrides,
                 synthesis.policy_code,
             )
@@ -1054,6 +1142,7 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
                 "hypothesis_id": hypo_id,
                 "kb_hypothesis_id": active_kb_id,
                 "run_id": run_id,
+                "parent_run_id": effective_parent_run_id,
                 "strategy_type": run_strat_slug,
                 "strategy_label": run_strat_label,
                 "primary_domain": prim_domain,
@@ -1081,14 +1170,23 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
             history_results.append(result_summary)
 
             run_sharpe = metrics.get("sharpe_ratio", 0.0)
-            if "error" not in metrics and (run_sharpe >= parent_sharpe or verdict_str == "PROMISING"):
+            if "error" not in metrics and run_id:
+                run_id_to_record[run_id] = {
+                    "config": copy.deepcopy(active_cfg_dict),
+                    "hypothesis_id": hypo_id,
+                    "run_id": run_id,
+                    "sharpe": run_sharpe,
+                }
+            if "error" not in metrics and run_sharpe >= parent_sharpe:
                 parent_config_dict = copy.deepcopy(active_cfg_dict)
                 parent_sharpe = max(parent_sharpe, run_sharpe)
                 current_parent_id = hypo_id
+                current_parent_run_id = run_id
                 last_metrics = metrics
                 last_hypothesis = hypo
             elif current_parent_id is None:
                 current_parent_id = hypo_id
+                current_parent_run_id = run_id
                 last_metrics = metrics
                 last_hypothesis = hypo
 

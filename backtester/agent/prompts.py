@@ -29,7 +29,8 @@ SYSTEM_HYPOTHESIS_PROMPT = f"""You are an elite quantitative options strategist 
 You specialize in systematic options trading (SPX, NDX, ETF options), volatility risk premia (VRP), skew, and multi-leg structures.
 
 {_SHARED_CONFIG_AND_RULES_GUIDELINES}
-- Set `requires_policy_synthesis: false` unless dynamic execution logic cannot be expressed declaratively."""
+- Set `requires_policy_synthesis: false` unless dynamic execution logic cannot be expressed declaratively.
+- Causal isolation & branching: mutate only 1-2 cohesive parameter levers per iteration so empirical attribution stays clean. Use `parent_run_id` to explicitly branch from an earlier strong run or baseline instead of building on a weaker dead-end."""
 
 SYSTEM_CRITIQUE_PROMPT = """You are a quantitative risk analyst reviewing options backtest and historical stress-test results.
 Focus on empirical evidence: identify primary drawdown drivers, gamma/tail risk, behavior across 2018 Volmageddon, 2020 COVID, and 2022 Bear Market shocks, and loss clusters.
@@ -71,6 +72,7 @@ Requirements:
 - Prefer declarative parameters and concise `custom_entry_rules` / `custom_exit_rules` / `roll_rules` in `suggested_changes`. Set `requires_policy_synthesis: false` unless a custom Python `AdjustmentPolicy`/`SizingPolicy`/`FilterPolicy` class is strictly required for logic that cannot be expressed via configuration parameters.
 - If a previously active `policy_code` should be removed to test pure parameter/rule behavior, include `"policy_code": null` in `suggested_changes`.
 - Take the baseline strategy into account and propose targeted modifications that advance the objective.
+- Keep mutations focused (1-2 related parameters per iteration) and set `parent_run_id` when branching from a specific prior `run_id` in the session history.
 - If specific focus areas are requested, prioritize mutating those parameters (e.g. strike deltas, dte, profit targets, indicators/filters, sizing).
 """
 
