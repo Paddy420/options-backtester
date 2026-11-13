@@ -481,6 +481,8 @@ class KnowledgeStore:
         target_strategy = (strategy or "_global").strip().lower()
         target_derived = sorted(list({str(x).upper() for x in derived_from if x}))
 
+        target_type = (insight_type or "RULE").upper()
+        target_title_slug = _slugify(title or "")
         existing = None
         if entry_id and entry_id.upper() != "NEW":
             for e in all_entries:
@@ -488,13 +490,15 @@ class KnowledgeStore:
                     existing = e
                     break
         else:
-            # Deduplicate: if an insight already exists for the exact same strategy, domain, and derived_from set, refine it in place
+            # Fallback dedup without explicit entry_id: match same strategy, domain, type, derived_from, and normalized title
             for e in all_entries:
                 if (
                     e.get("category") == "insights"
                     and e.get("strategy") == target_strategy
                     and e.get("primary_domain") == norm_domain
+                    and str(e.get("insight_type") or e.get("bucket") or "RULE").upper() == target_type
                     and sorted(list({str(x).upper() for x in (e.get("derived_from") or []) if x})) == target_derived
+                    and _slugify(str(e.get("title") or "")) == target_title_slug
                 ):
                     existing = e
                     break
@@ -870,16 +874,37 @@ class KnowledgeStore:
         except Exception as e:
             logger.warning(f"Failed to sync knowledge_entries to SQLite: {e}")
 
-    def read_entry(self, entry_id: str, strategy: Optional[str] = None) -> Optional[Dict[str, Any]]:
-        """Reads a specific hypothesis (`Hxxx`) or insight (`Ixxx`) by ID."""
+    def read_entry(
+        self,
+        entry_id: str,
+        strategy: Optional[str] = None,
+        include_global: bool = True,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Reads a specific hypothesis (`Hxxx`) or insight (`Ixxx`) by ID.
+        When `strategy` is specified, matches entries belonging to that strategy,
+        `_global` (if `include_global=True`), or cross-referenced `related_strategies`.
+        """
         target = entry_id.strip().upper()
+        norm_strat = strategy.strip().lower() if strategy else None
         for e in self._scan_all_files():
             if str(e.get("id", "")).upper() == target:
-                if strategy is None or e.get("strategy") == strategy:
+                if norm_strat is None or norm_strat == "all":
+                    return e
+                if (
+                    e.get("strategy") == norm_strat
+                    or (include_global and e.get("strategy") == "_global")
+                    or (norm_strat in (e.get("related_strategies") or []))
+                ):
                     return e
         return None
 
-    def read_entry_bodies(self, entry_ids: List[str], strategy: Optional[str] = None) -> List[Dict[str, Any]]:
+    def read_entry_bodies(
+        self,
+        entry_ids: List[str],
+        strategy: Optional[str] = None,
+        include_global: bool = True,
+    ) -> List[Dict[str, Any]]:
         """Reads full entry dicts (including body, scope, failure reasons) for a list of entry IDs."""
         results: List[Dict[str, Any]] = []
         seen = set()
@@ -890,7 +915,7 @@ class KnowledgeStore:
             if cleaned in seen:
                 continue
             seen.add(cleaned)
-            entry = self.read_entry(cleaned, strategy=strategy)
+            entry = self.read_entry(cleaned, strategy=strategy, include_global=include_global)
             if entry:
                 results.append(entry)
         return results

@@ -209,7 +209,15 @@ def finalize_session_knowledge(
         ins_title = str(ins_dict.get("title") or ins_dict.get("rule") or ins_dict.get("name") or "").strip()
         if not ins_title:
             continue
-        derived = ins_dict.get("derived_from") or default_derived
+        raw_insight_id = str(ins_dict.get("insight_id") or "").strip().upper()
+        target_insight_id = None
+        cand_ins = None
+        if raw_insight_id.startswith("I"):
+            cand_ins = kb_store.read_entry(raw_insight_id)
+            if cand_ins and cand_ins.get("category") == "insights":
+                target_insight_id = cand_ins["id"]
+
+        derived = ins_dict.get("derived_from") or default_derived or (cand_ins.get("derived_from") if cand_ins else [])
         if not derived:
             continue
         try:
@@ -219,6 +227,7 @@ def finalize_session_knowledge(
             ins_body = str(ins_dict.get("body") or ins_dict.get("description") or ins_dict.get("rationale") or ins_title).strip()
             sup_count = ins_dict.get("supporting_runs_count")
             kb_store.upsert_insight(
+                entry_id=target_insight_id,
                 strategy=str(ins_dict.get("strategy") or base_strat_slug),
                 title=ins_title,
                 derived_from=list(derived),

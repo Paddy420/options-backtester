@@ -69,6 +69,7 @@ Requirements:
 - Ground the hypothesis in economic mechanisms (VRP, IV skew, gamma/tail risk) and learn from top leaderboard benchmarks without duplicating inferior setups.
 - Put ONLY the targeted parameter, rule, leg, or roll mutations in `suggested_changes` (and include `"policy_code": null` if an active `policy_code` should be removed).
 - Prioritize the requested `focus_areas` when choosing which parameters to mutate.
+- If continuing an OPEN or CONTRADICTED hypothesis from the Knowledge Base context, set `kb_hypothesis_id` to its ID (e.g. "H002"); otherwise set `kb_hypothesis_id` to "NEW" with a concise `kb_hypothesis_title`.
 """
 
 CRITIQUE_PROMPT = """Analyze the completed backtest run and historical shock results:
@@ -110,10 +111,13 @@ Run #{candidate_id} (Sharpe: {candidate_sharpe}, CAGR: {candidate_cagr}%, MaxDD:
 
 Iterations Budget: {iterations_executed} of {max_iterations} executed.
 
+Existing KB Insights (PATCH via `insight_id` or create `NEW`):
+{existing_insights}
+
 Task:
 1. Best-Run Audit: Verify or VETO (`heuristic_overridden: true`) the Sharpe candidate based on drawdown, trade count, and 2020/2022 shock resilience; set `verified_best_run_id` and `best_run_rationale`.
 2. Budget Boundary Analysis: Summarize what the {iterations_executed} iterations covered and what remains untested.
-3. Distilled Insights: Populate `validated_insights` (`RULE`, `GUARDRAIL`, `PLAYBOOK`, or `REGIME_CONDITION`) backed by the session runs.
+3. Distilled Insights: Populate `validated_insights` (`RULE`, `GUARDRAIL`, `PLAYBOOK`, or `REGIME_CONDITION`) backed by the session runs. Set `insight_id` to an existing ID (e.g. "I001") to patch/narrow its boundary conditions, or "NEW" for a genuinely distinct insight.
 4. Handover: List concrete `untested_blindspots`, `open_questions`, and 2-3 `next_recommended_hypotheses`.
 """
 

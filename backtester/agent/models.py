@@ -34,6 +34,10 @@ class StrategyCritique(BaseModel):
     open_questions: List[str] = Field(default_factory=list, description="Concrete open questions for subsequent runs/sessions")
 
 class ValidatedInsight(BaseModel):
+    insight_id: Optional[str] = Field(
+        None,
+        description="Existing KB insight ID (e.g. 'I001') to refine/patch in-place, or 'NEW' to create a new insight",
+    )
     title: str = Field(..., description="Short canonical title of the verified rule or guardrail")
     insight_type: Literal["RULE", "GUARDRAIL", "PLAYBOOK", "REGIME_CONDITION"] = Field(
         "RULE",

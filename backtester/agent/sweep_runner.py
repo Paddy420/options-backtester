@@ -10,7 +10,10 @@ import json
 import logging
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from backtester.agent.context_builder import format_scouted_kb_context
+from backtester.agent.context_builder import (
+    format_existing_insights_for_review,
+    format_scouted_kb_context,
+)
 from backtester.agent.knowledge_curator import (
     finalize_session_knowledge,
     record_iteration_observation,
@@ -273,16 +276,21 @@ def _finalize_sweep_review(
         })
 
     review_fallback_used = False
+    existing_insights_str = format_existing_insights_for_review(kb_store, strategy=base_strat_slug)
     try:
-        session_review = agent.review_and_finalize_session(
-            goal=goal,
-            base_config=base_config_dict,
-            baseline_metrics=baseline_metrics,
-            history_results=history_results,
-            candidate_best_run=candidate_best,
-            iterations_executed=len(history_results) - (1 if include_baseline else 0),
-            max_iterations=max_iterations,
-        )
+        review_sig = inspect.signature(agent.review_and_finalize_session)
+        review_kwargs: Dict[str, Any] = {
+            "goal": goal,
+            "base_config": base_config_dict,
+            "baseline_metrics": baseline_metrics,
+            "history_results": history_results,
+            "candidate_best_run": candidate_best,
+            "iterations_executed": len(history_results) - (1 if include_baseline else 0),
+            "max_iterations": max_iterations,
+        }
+        if "existing_insights" in review_sig.parameters:
+            review_kwargs["existing_insights"] = existing_insights_str
+        session_review = agent.review_and_finalize_session(**review_kwargs)
         review_fallback_used = bool(getattr(agent, "last_parse_error", None))
     except Exception as rev_err:
         review_fallback_used = True

@@ -716,3 +716,177 @@ def test_knowledge_curator_skips_duplicate_distillation_when_validated_insight_c
     assert len(insights) == 1
     assert insights[0]["title"] == "Prefer 45 DTE Entry on Put Credit Spreads"
 
+
+def test_read_entry_and_bodies_include_global_and_cross_references(tmp_path):
+    kb = KnowledgeStore(base_dir=str(tmp_path / "kb_xref"), db_path=str(tmp_path / "xref.db"))
+    kb.upsert_hypothesis(
+        entry_id="H001",
+        strategy="_global",
+        title="High VIX Contango Improves Short Premium",
+        primary_domain="05_regime_and_stress",
+        body="Global regime study.",
+    )
+    kb.upsert_hypothesis(
+        entry_id="H002",
+        strategy="naked_put",
+        related_strategies=["put_credit_spread"],
+        title="45 DTE Theta Sweet Spot",
+        primary_domain="03_exit_and_rolling",
+        body="Naked put finding relevant for put credit spreads.",
+    )
+    kb.upsert_hypothesis(
+        entry_id="H003",
+        strategy="iron_condor",
+        title="Unrelated Call Wing Skew",
+        primary_domain="01_setup_and_legs",
+        body="Iron condor specific.",
+    )
+
+    bodies = kb.read_entry_bodies(["H001", "H002", "H003"], strategy="put_credit_spread")
+    ids = [b["id"] for b in bodies]
+    assert ids == ["H001", "H002"]
+
+
+def test_insight_put_vs_patch_and_fallback_dedup(tmp_path):
+    db_file = str(tmp_path / "exp_put_patch.db")
+    kb = KnowledgeStore(base_dir=str(tmp_path / "kb_put_patch"), db_path=db_file)
+    exp = ExperimentStore(db_path=db_file)
+    s_id = exp.create_session("Put vs Patch")
+
+    kb.upsert_hypothesis(
+        entry_id="H001",
+        strategy="put_credit_spread",
+        title="Exit Timing Study",
+        primary_domain="03_exit_and_rolling",
+        body="Exit study.",
+    )
+
+    # Distinct insight_type and distinct titles under same (strategy, domain, derived_from) must NOT overwrite each other
+    ins1 = kb.upsert_insight(
+        strategy="put_credit_spread",
+        title="Take Profit at 50% Credit",
+        derived_from=["H001"],
+        primary_domain="03_exit_and_rolling",
+        insight_type="RULE",
+        supporting_runs_count=2,
+        boundary_conditions="Normal VIX",
+    )
+    ins2 = kb.upsert_insight(
+        strategy="put_credit_spread",
+        title="Avoid 100% Stop Loss",
+        derived_from=["H001"],
+        primary_domain="03_exit_and_rolling",
+        insight_type="GUARDRAIL",
+        supporting_runs_count=2,
+        boundary_conditions="All regimes",
+    )
+    ins3 = kb.upsert_insight(
+        strategy="put_credit_spread",
+        title="Close by 21 DTE",
+        derived_from=["H001"],
+        primary_domain="03_exit_and_rolling",
+        insight_type="RULE",
+        supporting_runs_count=2,
+        boundary_conditions="45 DTE entries",
+    )
+    assert {ins1["id"], ins2["id"], ins3["id"]} == {"I001", "I002", "I003"}
+
+    # Explicit PATCH via insight_id="I001" updates I001 in-place even when title is refined, while "NEW" creates I004
+    review = SessionReview(
+        verified_best_run_id=1,
+        best_run_rationale="Solid",
+        iteration_budget_exhaustion_analysis="Done",
+        validated_insights=[
+            ValidatedInsight(
+                insight_id="I001",
+                title="Take Profit at 50% Credit (Sharpened)",
+                insight_type="RULE",
+                primary_domain="03_exit_and_rolling",
+                derived_from=["H001"],
+                supporting_runs_count=5,
+                boundary_conditions="VIX < 30 only",
+                body="Refined with bear market runs.",
+            ),
+            ValidatedInsight(
+                insight_id="NEW",
+                title="Avoid Earnings Week Entries",
+                insight_type="GUARDRAIL",
+                primary_domain="03_exit_and_rolling",
+                derived_from=["H001"],
+                supporting_runs_count=3,
+                boundary_conditions="Macro event weeks",
+                body="New guardrail.",
+            ),
+        ],
+    )
+    finalize_session_knowledge(
+        kb_store=kb,
+        session_id=s_id,
+        base_strat_slug="put_credit_spread",
+        touched_kb_ids=["H001"],
+        session_review=review,
+        final_best_run_id=1,
+        history_results=[{"run_id": 1, "total_trades": 20, "error": None}],
+    )
+    patched = kb.read_entry("I001")
+    created = kb.read_entry("I004")
+    assert patched is not None
+    assert patched["title"] == "Take Profit at 50% Credit (Sharpened)"
+    assert patched["boundary_conditions"] == "VIX < 30 only"
+    assert patched["supporting_runs_count"] == 5
+    assert created is not None
+    assert created["title"] == "Avoid Earnings Week Entries"
+
+
+def test_review_prompt_includes_existing_insights_and_hypothesis_prompt_mentions_kb_id(tmp_path):
+    from backtester.agent.orchestrator import StrategyAgentOrchestrator
+    from backtester.agent.prompts import HYPOTHESIS_GENERATION_PROMPT
+
+    assert "kb_hypothesis_id" in HYPOTHESIS_GENERATION_PROMPT
+
+    db_file = str(tmp_path / "exp_rev_ins.db")
+    kb = KnowledgeStore(base_dir=str(tmp_path / "kb_rev_ins"), db_path=db_file)
+    kb.upsert_hypothesis(
+        entry_id="H001",
+        strategy="put_credit_spread",
+        title="Base Hypothesis",
+        primary_domain="03_exit_and_rolling",
+        body="Body",
+    )
+    kb.upsert_insight(
+        entry_id="I001",
+        strategy="put_credit_spread",
+        title="Existing Guardrail Title",
+        derived_from=["H001"],
+        primary_domain="03_exit_and_rolling",
+        insight_type="GUARDRAIL",
+        boundary_conditions="VIX > 25",
+    )
+
+    orch = StrategyAgentOrchestrator(api_key=None, kb_store=kb)
+    captured_prompts = []
+
+    def spy_gemini(prompt, **kwargs):
+        captured_prompts.append(prompt)
+        return json.dumps({
+            "verified_best_run_id": 1,
+            "best_run_rationale": "ok",
+            "iteration_budget_exhaustion_analysis": "ok",
+            "validated_insights": [],
+        })
+
+    orch._call_gemini = spy_gemini
+    orch.review_and_finalize_session(
+        goal="Test review",
+        base_config={"legs": [{"action": "SELL", "option_type": "P"}, {"action": "BUY", "option_type": "P"}]},
+        baseline_metrics=None,
+        history_results=[{"run_id": 1, "sharpe_ratio": 1.0, "total_trades": 10}],
+        candidate_best_run={"run_id": 1, "sharpe_ratio": 1.0, "total_trades": 10},
+        iterations_executed=1,
+        max_iterations=1,
+    )
+    assert len(captured_prompts) == 1
+    assert "[I001]" in captured_prompts[0]
+    assert "Existing Guardrail Title" in captured_prompts[0]
+
+

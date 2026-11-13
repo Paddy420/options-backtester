@@ -31,6 +31,7 @@ from backtester.agent.config_mutator import (
 from backtester.agent.context_builder import (
     build_leaderboard_context,
     format_dossier_body_for_prompt,
+    format_existing_insights_for_review,
     summarize_config_for_history,
 )
 from backtester.agent.gemini_client import (
@@ -719,6 +720,7 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
         candidate_best_run: Optional[Dict[str, Any]],
         iterations_executed: int,
         max_iterations: int,
+        existing_insights: Optional[str] = None,
     ) -> SessionReview:
         """
         Conducts Phase 4 Session Review & Handover with VETO authority over the Sharpe heuristic.
@@ -758,6 +760,15 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
                 "critique": compact_critique,
             })
 
+        if existing_insights is None:
+            if self.kb_store is not None:
+                strat_slug = classify_strategy(base_config)[0] if base_config else None
+                existing_insights_str = format_existing_insights_for_review(self.kb_store, strategy=strat_slug)
+            else:
+                existing_insights_str = "None recorded yet."
+        else:
+            existing_insights_str = existing_insights
+
         prompt = SESSION_REVIEW_PROMPT.format(
             goal=goal,
             base_config=json.dumps(base_config or {}, default=str),
@@ -770,6 +781,7 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
             candidate_trades=cand_trades if cand_id is not None else 0,
             iterations_executed=iterations_executed,
             max_iterations=max_iterations,
+            existing_insights=existing_insights_str,
         )
 
         self.last_parse_error = None

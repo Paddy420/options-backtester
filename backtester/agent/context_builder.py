@@ -237,3 +237,48 @@ def format_scouted_kb_context(
         )
 
     return kb_context_str
+
+
+def format_existing_insights_for_review(
+    kb_store: Any,
+    strategy: Optional[str] = None,
+    max_chars: int = 2500,
+) -> str:
+    """
+    Formats a compact list of existing KB insights (`Ixxx`) so the SessionReview agent
+    can choose between PATCH (`insight_id='I001'`) and PUT (`insight_id='NEW'`).
+    """
+    if kb_store is None:
+        return "None recorded yet."
+    try:
+        entries = kb_store.search_entries(
+            strategy=strategy or None,
+            category="insights",
+            include_global=True,
+        )
+    except Exception:
+        return "None recorded yet."
+    if not entries:
+        return "None recorded yet."
+
+    lines: List[str] = []
+    used = 0
+    for e in entries:
+        derived = ", ".join(e.get("derived_from") or []) or "-"
+        bounds = (e.get("boundary_conditions") or "").strip()
+        scope = (e.get("tested_scope") or "").strip()
+        line = (
+            f"- [{e.get('id')}] ({e.get('insight_type') or e.get('bucket') or 'RULE'} | "
+            f"{e.get('strategy')}/{e.get('primary_domain')} | derived_from: {derived}) "
+            f"{e.get('title')}"
+        )
+        if scope:
+            line += f" | Scope: {scope}"
+        if bounds:
+            line += f" | Boundaries: {bounds[:160]}"
+        if used + len(line) + 1 > max_chars:
+            lines.append("... [additional insights truncated]")
+            break
+        lines.append(line)
+        used += len(line) + 1
+    return "\n".join(lines) if lines else "None recorded yet."
