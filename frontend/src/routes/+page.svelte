@@ -1363,6 +1363,186 @@
 	let kbSelectedEntry = $state<any | null>(null);
 	let kbDomainIndexMd = $state('');
 	let kbShowRawIndex = $state(false);
+	let kbIsEditing = $state(false);
+	let kbEditSaving = $state(false);
+	let kbEditDeleting = $state(false);
+	let kbActionError = $state('');
+	let kbEditForm = $state({
+		title: '',
+		strategy: 'naked_put',
+		primary_domain: '00_strategy_general',
+		secondary_domains: '',
+		related_strategies: '',
+		tested_scope: '',
+		key_finding: '',
+		failure_reason: '',
+		supporting_runs: '',
+		contradicting_runs: '',
+		untested_blindspots: '',
+		open_questions: '',
+		derived_from: '',
+		insight_type: 'RULE',
+		supporting_runs_count: 0,
+		boundary_conditions: '',
+		body: ''
+	});
+
+	function parseCsvList(val: string): string[] {
+		return val
+			.split(',')
+			.map((s) => s.trim())
+			.filter(Boolean);
+	}
+
+	function parseLineList(val: string): string[] {
+		return val
+			.split('\n')
+			.map((s) => s.trim())
+			.filter(Boolean);
+	}
+
+	function parseIntList(val: string): number[] {
+		return val
+			.split(',')
+			.map((s) => parseInt(s.trim(), 10))
+			.filter((n) => !Number.isNaN(n));
+	}
+
+	function selectKnowledgeEntry(entry: any) {
+		kbSelectedEntry = entry;
+		kbIsEditing = false;
+		kbActionError = '';
+	}
+
+	function startEditKnowledgeEntry() {
+		if (!kbSelectedEntry) return;
+		kbShowRawIndex = false;
+		kbActionError = '';
+		kbEditForm = {
+			title: kbSelectedEntry.title || '',
+			strategy: kbSelectedEntry.strategy || 'naked_put',
+			primary_domain: kbSelectedEntry.primary_domain || '00_strategy_general',
+			secondary_domains: (kbSelectedEntry.secondary_domains || []).join(', '),
+			related_strategies: (kbSelectedEntry.related_strategies || []).join(', '),
+			tested_scope: kbSelectedEntry.tested_scope || '',
+			key_finding: kbSelectedEntry.key_finding || '',
+			failure_reason: kbSelectedEntry.failure_reason || '',
+			supporting_runs: (kbSelectedEntry.supporting_runs || []).join(', '),
+			contradicting_runs: (kbSelectedEntry.contradicting_runs || []).join(', '),
+			untested_blindspots: (kbSelectedEntry.untested_blindspots || []).join('\n'),
+			open_questions: (kbSelectedEntry.open_questions || []).join('\n'),
+			derived_from: (kbSelectedEntry.derived_from || []).join(', '),
+			insight_type: kbSelectedEntry.insight_type || 'RULE',
+			supporting_runs_count: Number(kbSelectedEntry.supporting_runs_count || 0),
+			boundary_conditions: kbSelectedEntry.boundary_conditions || '',
+			body: kbSelectedEntry.body || ''
+		};
+		kbIsEditing = true;
+	}
+
+	function cancelEditKnowledgeEntry() {
+		kbIsEditing = false;
+		kbActionError = '';
+	}
+
+	async function saveKnowledgeEntry() {
+		if (!kbSelectedEntry || kbEditSaving) return;
+		if (!kbEditForm.title.trim()) {
+			kbActionError = 'Titel darf nicht leer sein.';
+			return;
+		}
+		kbEditSaving = true;
+		kbActionError = '';
+		try {
+			const isHypothesis = kbSelectedEntry.category === 'hypotheses';
+			const url = isHypothesis ? '/api/knowledge/hypothesis' : '/api/knowledge/insight';
+			const payload = isHypothesis
+				? {
+						entry_id: kbSelectedEntry.id,
+						strategy: kbEditForm.strategy,
+						title: kbEditForm.title.trim(),
+						primary_domain: kbEditForm.primary_domain,
+						secondary_domains: parseCsvList(kbEditForm.secondary_domains),
+						related_strategies: parseCsvList(kbEditForm.related_strategies),
+						supporting_runs: parseIntList(kbEditForm.supporting_runs),
+						contradicting_runs: parseIntList(kbEditForm.contradicting_runs),
+						tested_scope: kbEditForm.tested_scope.trim(),
+						key_finding: kbEditForm.key_finding.trim(),
+						failure_reason: kbEditForm.failure_reason.trim() || null,
+						untested_blindspots: parseLineList(kbEditForm.untested_blindspots),
+						open_questions: parseLineList(kbEditForm.open_questions),
+						body: kbEditForm.body,
+						replace_fields: true
+					}
+				: {
+						entry_id: kbSelectedEntry.id,
+						strategy: kbEditForm.strategy,
+						title: kbEditForm.title.trim(),
+						derived_from: parseCsvList(kbEditForm.derived_from),
+						primary_domain: kbEditForm.primary_domain,
+						secondary_domains: parseCsvList(kbEditForm.secondary_domains),
+						related_strategies: parseCsvList(kbEditForm.related_strategies),
+						insight_type: kbEditForm.insight_type.trim() || 'RULE',
+						supporting_runs_count: Math.max(0, Number(kbEditForm.supporting_runs_count) || 0),
+						tested_scope: kbEditForm.tested_scope.trim(),
+						boundary_conditions: kbEditForm.boundary_conditions.trim(),
+						body: kbEditForm.body,
+						replace_fields: true
+					};
+
+			const res = await fetch(url, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify(payload)
+			});
+			const data = await res.json().catch(() => ({}));
+			if (!res.ok) {
+				throw new Error(data.detail || `HTTP ${res.status}`);
+			}
+			if (data.entry) {
+				kbSelectedEntry = data.entry;
+				if (data.entry.domain_index_markdown) {
+					kbDomainIndexMd = data.entry.domain_index_markdown;
+				}
+			}
+			kbIsEditing = false;
+			await loadKnowledgeBase();
+		} catch (e: any) {
+			kbActionError = e?.message || 'Speichern fehlgeschlagen.';
+		} finally {
+			kbEditSaving = false;
+		}
+	}
+
+	async function deleteKnowledgeEntry() {
+		if (!kbSelectedEntry || kbEditDeleting) return;
+		const entryId = kbSelectedEntry.id;
+		const title = kbSelectedEntry.title || entryId;
+		if (
+			typeof window !== 'undefined' &&
+			!window.confirm(`Eintrag ${entryId} ("${title}") wirklich endgültig löschen?`)
+		) {
+			return;
+		}
+		kbEditDeleting = true;
+		kbActionError = '';
+		try {
+			const res = await fetch(`/api/knowledge/entry/${encodeURIComponent(entryId)}`, {
+				method: 'DELETE'
+			});
+			const data = await res.json().catch(() => ({}));
+			if (!res.ok) {
+				throw new Error(data.detail || `HTTP ${res.status}`);
+			}
+			kbIsEditing = false;
+			kbSelectedEntry = null;
+			await loadKnowledgeBase();
+		} catch (e: any) {
+			kbActionError = e?.message || 'Löschen fehlgeschlagen.';
+		} finally {
+			kbEditDeleting = false;
+		}
+	}
 
 	async function loadKnowledgeBase() {
 		try {
@@ -1396,6 +1576,8 @@
 
 	async function openKnowledgeEntry(entryId: string) {
 		if (!entryId) return;
+		kbIsEditing = false;
+		kbActionError = '';
 		kbSelectedStrategy = 'all';
 		kbSelectedDomain = 'all';
 		kbSelectedCategory = 'all';
@@ -4974,7 +5156,7 @@
 						{#each kbEntries as item}
 							<button
 								type="button"
-								onclick={() => (kbSelectedEntry = item)}
+								onclick={() => selectKnowledgeEntry(item)}
 								class="w-full text-left rounded-xl border p-3.5 transition {kbSelectedEntry?.id === item.id ? 'border-sky-500 bg-slate-900 shadow-lg' : 'border-slate-800 bg-slate-900/60 hover:border-slate-700 hover:bg-slate-900/90'}"
 							>
 								<div class="flex flex-wrap items-center justify-between gap-2 mb-1.5">
@@ -5074,14 +5256,52 @@
 									<h3 class="text-base font-bold text-white">{kbSelectedEntry.title}</h3>
 								</div>
 
-								<button
-									type="button"
-									onclick={() => (kbShowRawIndex = !kbShowRawIndex)}
-									class="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-sky-300 hover:bg-slate-700 transition"
-								>
-									{kbShowRawIndex ? 'Dossier-Ansicht zeigen' : 'Generierte _index.md prüfen'}
-								</button>
+								<div class="flex flex-wrap items-center gap-2">
+									{#if !kbIsEditing}
+										<button
+											type="button"
+											onclick={startEditKnowledgeEntry}
+											class="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 hover:text-white transition"
+										>
+											<Sliders class="w-3.5 h-3.5 text-amber-400" />
+											Bearbeiten
+										</button>
+									{:else}
+										<button
+											type="button"
+											onclick={cancelEditKnowledgeEntry}
+											disabled={kbEditSaving}
+											class="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-700 transition disabled:opacity-50"
+										>
+											<X class="w-3.5 h-3.5" />
+											Abbrechen
+										</button>
+									{/if}
+									<button
+										type="button"
+										onclick={deleteKnowledgeEntry}
+										disabled={kbEditDeleting || kbEditSaving}
+										class="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-950/50 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-900/60 transition disabled:opacity-50"
+									>
+										<Trash2 class="w-3.5 h-3.5" />
+										{kbEditDeleting ? 'Löscht...' : 'Löschen'}
+									</button>
+									<button
+										type="button"
+										onclick={() => (kbShowRawIndex = !kbShowRawIndex)}
+										class="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-sky-300 hover:bg-slate-700 transition"
+									>
+										{kbShowRawIndex ? 'Dossier-Ansicht zeigen' : 'Generierte _index.md prüfen'}
+									</button>
+								</div>
 							</div>
+
+							{#if kbActionError}
+								<div class="mb-4 flex items-center gap-2 rounded-lg border border-rose-500/40 bg-rose-950/50 px-3.5 py-2.5 text-xs text-rose-200">
+									<CircleAlert class="w-4 h-4 shrink-0 text-rose-400" />
+									<span>{kbActionError}</span>
+								</div>
+							{/if}
 
 							{#if kbShowRawIndex}
 								<div class="space-y-2">
@@ -5089,6 +5309,205 @@
 										Deterministisch aus dem YAML-Frontmatter generierte <code class="text-sky-300">_index.md</code> (Single Source of Truth):
 									</div>
 									<pre class="rounded-lg border border-slate-800 bg-slate-950 p-4 font-mono text-xs text-slate-200 overflow-x-auto whitespace-pre-wrap">{kbSelectedEntry.domain_index_markdown || kbDomainIndexMd || 'Wähle einen Eintrag oder eine Domäne.'}</pre>
+								</div>
+							{:else if kbIsEditing}
+								<div class="space-y-4">
+									<div class="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-lg border border-slate-800 bg-slate-950/80 p-4 text-xs">
+										<div class="sm:col-span-2">
+											<label class="block text-[10px] uppercase font-bold text-slate-400 mb-1" for="kb-edit-title">Titel</label>
+											<input
+												id="kb-edit-title"
+												type="text"
+												bind:value={kbEditForm.title}
+												class="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white focus:border-sky-500 focus:outline-none"
+											/>
+										</div>
+										<div>
+											<label class="block text-[10px] uppercase font-bold text-slate-400 mb-1" for="kb-edit-strategy">Strategie</label>
+											<select
+												id="kb-edit-strategy"
+												bind:value={kbEditForm.strategy}
+												class="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white focus:border-sky-500 focus:outline-none"
+											>
+												{#each kbStrategies as strat}
+													<option value={strat.slug}>{strat.label}</option>
+												{/each}
+											</select>
+										</div>
+										<div>
+											<label class="block text-[10px] uppercase font-bold text-slate-400 mb-1" for="kb-edit-domain">Primär-Domäne</label>
+											<select
+												id="kb-edit-domain"
+												bind:value={kbEditForm.primary_domain}
+												class="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white focus:border-sky-500 focus:outline-none"
+											>
+												{#each kbDomains as dom}
+													<option value={dom.slug}>{dom.label}</option>
+												{/each}
+											</select>
+										</div>
+										<div>
+											<label class="block text-[10px] uppercase font-bold text-slate-400 mb-1" for="kb-edit-scope">Getesteter Scope</label>
+											<input
+												id="kb-edit-scope"
+												type="text"
+												bind:value={kbEditForm.tested_scope}
+												placeholder="z.B. SPX 2022-2025, 45 DTE"
+												class="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white focus:border-sky-500 focus:outline-none"
+											/>
+										</div>
+										<div>
+											<label class="block text-[10px] uppercase font-bold text-slate-400 mb-1" for="kb-edit-sec-domains">Sekundär-Domänen (Komma-getrennt)</label>
+											<input
+												id="kb-edit-sec-domains"
+												type="text"
+												bind:value={kbEditForm.secondary_domains}
+												placeholder="02_entry_and_filters, 04_sizing_and_risk"
+												class="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-xs text-white focus:border-sky-500 focus:outline-none"
+											/>
+										</div>
+										<div class="sm:col-span-2">
+											<label class="block text-[10px] uppercase font-bold text-slate-400 mb-1" for="kb-edit-rel-strats">Verwandte Strategien (Komma-getrennt)</label>
+											<input
+												id="kb-edit-rel-strats"
+												type="text"
+												bind:value={kbEditForm.related_strategies}
+												placeholder="put_credit_spread, short_strangle"
+												class="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-xs text-white focus:border-sky-500 focus:outline-none"
+											/>
+										</div>
+
+										{#if kbSelectedEntry.category === 'hypotheses'}
+											<div class="sm:col-span-2">
+												<label class="block text-[10px] uppercase font-bold text-slate-400 mb-1" for="kb-edit-finding">Kernaussage (Key Finding)</label>
+												<input
+													id="kb-edit-finding"
+													type="text"
+													bind:value={kbEditForm.key_finding}
+													class="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white focus:border-sky-500 focus:outline-none"
+												/>
+											</div>
+											<div class="sm:col-span-2">
+												<label class="block text-[10px] uppercase font-bold text-rose-300 mb-1" for="kb-edit-failure">Dead-End / Falsifikations-Grund (leer lassen = nicht widerlegt)</label>
+												<input
+													id="kb-edit-failure"
+													type="text"
+													bind:value={kbEditForm.failure_reason}
+													class="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white focus:border-sky-500 focus:outline-none"
+												/>
+											</div>
+											<div>
+												<label class="block text-[10px] uppercase font-bold text-emerald-400 mb-1" for="kb-edit-sup-runs">Stützende Run-IDs (Komma-getrennt)</label>
+												<input
+													id="kb-edit-sup-runs"
+													type="text"
+													bind:value={kbEditForm.supporting_runs}
+													placeholder="101, 102"
+													class="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-xs text-white focus:border-sky-500 focus:outline-none"
+												/>
+											</div>
+											<div>
+												<label class="block text-[10px] uppercase font-bold text-rose-400 mb-1" for="kb-edit-con-runs">Widerlegende Run-IDs (Komma-getrennt)</label>
+												<input
+													id="kb-edit-con-runs"
+													type="text"
+													bind:value={kbEditForm.contradicting_runs}
+													placeholder="103"
+													class="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-xs text-white focus:border-sky-500 focus:outline-none"
+												/>
+											</div>
+											<div>
+												<label class="block text-[10px] uppercase font-bold text-amber-300 mb-1" for="kb-edit-blindspots">Ungetestete Blindspots (1 pro Zeile)</label>
+												<textarea
+													id="kb-edit-blindspots"
+													rows="3"
+													bind:value={kbEditForm.untested_blindspots}
+													class="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white focus:border-sky-500 focus:outline-none"
+												></textarea>
+											</div>
+											<div>
+												<label class="block text-[10px] uppercase font-bold text-sky-300 mb-1" for="kb-edit-questions">Offene Forschungsfragen (1 pro Zeile)</label>
+												<textarea
+													id="kb-edit-questions"
+													rows="3"
+													bind:value={kbEditForm.open_questions}
+													class="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white focus:border-sky-500 focus:outline-none"
+												></textarea>
+											</div>
+										{:else}
+											<div>
+												<label class="block text-[10px] uppercase font-bold text-slate-400 mb-1" for="kb-edit-insight-type">Insight-Typ</label>
+												<select
+													id="kb-edit-insight-type"
+													bind:value={kbEditForm.insight_type}
+													class="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white focus:border-sky-500 focus:outline-none"
+												>
+													<option value="RULE">RULE</option>
+													<option value="ANTI_RULE">ANTI_RULE</option>
+													<option value="PLAYBOOK">PLAYBOOK</option>
+												</select>
+											</div>
+											<div>
+												<label class="block text-[10px] uppercase font-bold text-slate-400 mb-1" for="kb-edit-sup-count">Stützende Runs (Anzahl)</label>
+												<input
+													id="kb-edit-sup-count"
+													type="number"
+													min="0"
+													bind:value={kbEditForm.supporting_runs_count}
+													class="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-xs text-white focus:border-sky-500 focus:outline-none"
+												/>
+											</div>
+											<div class="sm:col-span-2">
+												<label class="block text-[10px] uppercase font-bold text-slate-400 mb-1" for="kb-edit-derived">Abgeleitet aus Hypothesen (Komma-getrennt)</label>
+												<input
+													id="kb-edit-derived"
+													type="text"
+													bind:value={kbEditForm.derived_from}
+													placeholder="H001, H002"
+													class="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-xs text-white focus:border-sky-500 focus:outline-none"
+												/>
+											</div>
+											<div class="sm:col-span-2">
+												<label class="block text-[10px] uppercase font-bold text-amber-300 mb-1" for="kb-edit-boundary">Gültigkeitsgrenzen (Boundary Conditions)</label>
+												<input
+													id="kb-edit-boundary"
+													type="text"
+													bind:value={kbEditForm.boundary_conditions}
+													class="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white focus:border-sky-500 focus:outline-none"
+												/>
+											</div>
+										{/if}
+									</div>
+
+									<div class="rounded-lg border border-slate-800 bg-slate-950 p-4">
+										<label class="block text-[10px] uppercase font-bold text-slate-400 mb-2" for="kb-edit-body">Markdown Dossier-Inhalt</label>
+										<textarea
+											id="kb-edit-body"
+											rows="12"
+											bind:value={kbEditForm.body}
+											class="w-full rounded-lg border border-slate-700 bg-slate-900 p-3 font-mono text-xs text-slate-100 leading-relaxed focus:border-sky-500 focus:outline-none"
+										></textarea>
+									</div>
+
+									<div class="flex items-center justify-end gap-2">
+										<button
+											type="button"
+											onclick={cancelEditKnowledgeEntry}
+											disabled={kbEditSaving}
+											class="rounded-lg border border-slate-700 bg-slate-800 px-4 py-2 text-xs font-medium text-slate-300 hover:bg-slate-700 transition disabled:opacity-50"
+										>
+											Abbrechen
+										</button>
+										<button
+											type="button"
+											onclick={saveKnowledgeEntry}
+											disabled={kbEditSaving}
+											class="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-500 transition disabled:opacity-50"
+										>
+											<Save class="w-3.5 h-3.5" />
+											{kbEditSaving ? 'Speichert...' : 'Änderungen speichern'}
+										</button>
+									</div>
 								</div>
 							{:else}
 								<!-- YAML Frontmatter Facts Grid -->

@@ -324,6 +324,7 @@ class KnowledgeStore:
         body: str = "",
         entry_id: Optional[str] = None,
         append_body: bool = False,
+        replace_fields: bool = False,
     ) -> Dict[str, Any]:
         """
         Creates or updates a session-spanning hypothesis (`Hxxx`) in
@@ -347,30 +348,43 @@ class KnowledgeStore:
         if existing:
             hid = str(existing["id"]).upper()
             created_at = existing.get("created_at", now_str)
-            # Merge supporting and contradicting runs without duplicates
             prev_supp = [int(x) for x in (existing.get("supporting_runs") or []) if str(x).isdigit()]
             prev_contra = [int(x) for x in (existing.get("contradicting_runs") or []) if str(x).isdigit()]
             new_supp = [int(x) for x in (supporting_runs or []) if str(x).isdigit()]
             new_contra = [int(x) for x in (contradicting_runs or []) if str(x).isdigit()]
-            merged_supp = sorted(list(set(prev_supp + new_supp)))
-            merged_contra = sorted(list(set(prev_contra + new_contra)))
 
-            prev_sec = existing.get("secondary_domains") or []
-            sec_doms = list(set(prev_sec + (secondary_domains or []))) if secondary_domains is not None else prev_sec
-            prev_rel = existing.get("related_strategies") or []
-            rel_strats = list(set(prev_rel + (related_strategies or []))) if related_strategies is not None else prev_rel
-            blindspots = untested_blindspots if untested_blindspots is not None else (existing.get("untested_blindspots") or [])
-            questions = open_questions if open_questions is not None else (existing.get("open_questions") or [])
-            final_title = title or existing.get("title", hid)
-
-            prev_scope = existing.get("tested_scope", "")
-            if tested_scope and prev_scope and append_body and tested_scope not in prev_scope:
-                final_scope = f"{prev_scope}; {tested_scope}"
+            if replace_fields:
+                merged_supp = sorted(list(set(new_supp)))
+                merged_contra = sorted(list(set(new_contra)))
+                sec_doms = secondary_domains if secondary_domains is not None else []
+                rel_strats = related_strategies if related_strategies is not None else []
+                blindspots = untested_blindspots if untested_blindspots is not None else []
+                questions = open_questions if open_questions is not None else []
+                final_title = title or existing.get("title", hid)
+                final_scope = tested_scope
+                final_finding = key_finding
+                final_failure = failure_reason if (failure_reason is not None and str(failure_reason).strip() != "") else None
             else:
-                final_scope = tested_scope or prev_scope
+                # Merge supporting and contradicting runs without duplicates
+                merged_supp = sorted(list(set(prev_supp + new_supp)))
+                merged_contra = sorted(list(set(prev_contra + new_contra)))
 
-            final_finding = key_finding or existing.get("key_finding", "")
-            final_failure = failure_reason if failure_reason is not None else existing.get("failure_reason")
+                prev_sec = existing.get("secondary_domains") or []
+                sec_doms = list(set(prev_sec + (secondary_domains or []))) if secondary_domains is not None else prev_sec
+                prev_rel = existing.get("related_strategies") or []
+                rel_strats = list(set(prev_rel + (related_strategies or []))) if related_strategies is not None else prev_rel
+                blindspots = untested_blindspots if untested_blindspots is not None else (existing.get("untested_blindspots") or [])
+                questions = open_questions if open_questions is not None else (existing.get("open_questions") or [])
+                final_title = title or existing.get("title", hid)
+
+                prev_scope = existing.get("tested_scope", "")
+                if tested_scope and prev_scope and append_body and tested_scope not in prev_scope:
+                    final_scope = f"{prev_scope}; {tested_scope}"
+                else:
+                    final_scope = tested_scope or prev_scope
+
+                final_finding = key_finding or existing.get("key_finding", "")
+                final_failure = failure_reason if failure_reason is not None else existing.get("failure_reason")
 
             prev_body = (existing.get("body") or "").strip()
             new_body = body.strip()
@@ -465,6 +479,7 @@ class KnowledgeStore:
         boundary_conditions: str = "",
         body: str = "",
         entry_id: Optional[str] = None,
+        replace_fields: bool = False,
     ) -> Dict[str, Any]:
         """
         Creates or refines an insight (`Ixxx`) derived from one or more hypotheses (`derived_from`).
@@ -510,16 +525,27 @@ class KnowledgeStore:
         if existing:
             iid = str(existing["id"]).upper()
             created_at = existing.get("created_at", now_str)
-            prev_derived = existing.get("derived_from") or []
-            merged_derived = sorted(list({str(x).upper() for x in (prev_derived + list(derived_from)) if x}))
-            sec_doms = secondary_domains if secondary_domains is not None else (existing.get("secondary_domains") or [])
-            rel_strats = related_strategies if related_strategies is not None else (existing.get("related_strategies") or [])
-            final_title = title or existing.get("title", iid)
-            final_type = (insight_type or existing.get("insight_type") or "RULE").upper()
-            final_count = max(int(supporting_runs_count or 0), int(existing.get("supporting_runs_count") or 0))
-            final_scope = tested_scope or existing.get("tested_scope", "")
-            final_bounds = boundary_conditions or existing.get("boundary_conditions", "")
-            final_body = body.strip() if body.strip() else existing.get("body", "")
+            if replace_fields:
+                merged_derived = sorted(list({str(x).upper() for x in derived_from if x}))
+                sec_doms = secondary_domains if secondary_domains is not None else []
+                rel_strats = related_strategies if related_strategies is not None else []
+                final_title = title or existing.get("title", iid)
+                final_type = (insight_type or existing.get("insight_type") or "RULE").upper()
+                final_count = int(supporting_runs_count or 0)
+                final_scope = tested_scope
+                final_bounds = boundary_conditions
+                final_body = body.strip() or f"# {final_title}\n"
+            else:
+                prev_derived = existing.get("derived_from") or []
+                merged_derived = sorted(list({str(x).upper() for x in (prev_derived + list(derived_from)) if x}))
+                sec_doms = secondary_domains if secondary_domains is not None else (existing.get("secondary_domains") or [])
+                rel_strats = related_strategies if related_strategies is not None else (existing.get("related_strategies") or [])
+                final_title = title or existing.get("title", iid)
+                final_type = (insight_type or existing.get("insight_type") or "RULE").upper()
+                final_count = max(int(supporting_runs_count or 0), int(existing.get("supporting_runs_count") or 0))
+                final_scope = tested_scope or existing.get("tested_scope", "")
+                final_bounds = boundary_conditions or existing.get("boundary_conditions", "")
+                final_body = body.strip() if body.strip() else existing.get("body", "")
         else:
             iid = entry_id.upper() if (entry_id and entry_id.upper() != "NEW") else self._next_id("I")
             created_at = now_str
@@ -1086,3 +1112,27 @@ class KnowledgeStore:
             "deep_indexes_markdown": deep_indexes_md,
             "selected_entries": selected_details,
         }
+
+    def delete_entry(self, entry_id: str) -> bool:
+        """
+        Deletes a hypothesis (`Hxxx`) or insight (`Ixxx`) markdown file by ID
+        and regenerates all indexes and the SQLite knowledge cache.
+        Returns True if an entry was deleted, False if not found.
+        """
+        target = (entry_id or "").strip().upper()
+        if not target:
+            return False
+
+        self._entries_cache = None
+        all_entries = self._scan_all_files(use_cache=False)
+        matched = next((e for e in all_entries if str(e.get("id", "")).upper() == target), None)
+        if not matched:
+            return False
+
+        abs_path = matched.get("abs_path")
+        if abs_path and os.path.exists(abs_path):
+            os.remove(abs_path)
+
+        self._entries_cache = None
+        self.sync_all_indexes()
+        return True

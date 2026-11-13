@@ -359,6 +359,7 @@ class UpsertHypothesisRequest(BaseModel):
     untested_blindspots: List[str] = Field(default_factory=list)
     open_questions: List[str] = Field(default_factory=list)
     body: str = ""
+    replace_fields: bool = False
 
 
 class UpsertInsightRequest(BaseModel):
@@ -374,6 +375,7 @@ class UpsertInsightRequest(BaseModel):
     tested_scope: str = ""
     boundary_conditions: str = ""
     body: str = ""
+    replace_fields: bool = False
 
 
 @app.get("/api/knowledge")
@@ -432,6 +434,10 @@ def get_knowledge_entry_detail(entry_id: str, strategy: Optional[str] = None):
 def create_or_update_kb_hypothesis(req: UpsertHypothesisRequest):
     try:
         res = kb_store.upsert_hypothesis(**req.model_dump())
+        res["strategy_label"] = get_strategy_label(res.get("strategy", "custom"))
+        res["domain_index_markdown"] = kb_store.get_domain_index_markdown(
+            res["strategy"], res["primary_domain"], "hypotheses"
+        )
         return {"status": "SUCCESS", "entry": res}
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -441,9 +447,21 @@ def create_or_update_kb_hypothesis(req: UpsertHypothesisRequest):
 def create_or_update_kb_insight(req: UpsertInsightRequest):
     try:
         res = kb_store.upsert_insight(**req.model_dump())
+        res["strategy_label"] = get_strategy_label(res.get("strategy", "custom"))
+        res["domain_index_markdown"] = kb_store.get_domain_index_markdown(
+            res["strategy"], res["primary_domain"], "insights"
+        )
         return {"status": "SUCCESS", "entry": res}
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.delete("/api/knowledge/entry/{entry_id}")
+def delete_kb_entry(entry_id: str):
+    deleted = kb_store.delete_entry(entry_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"Knowledge entry '{entry_id}' not found.")
+    return {"status": "DELETED", "id": entry_id.strip().upper()}
 
 @app.post("/api/experiments/mark-best/{run_id}")
 def mark_experiment_best(run_id: int):
