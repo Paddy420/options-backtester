@@ -486,7 +486,7 @@ class KnowledgeStore:
         If contradicting evidence arises later, updating an existing insight narrows its
         `boundary_conditions` and `tested_scope` rather than creating conflicting duplicates.
         """
-        if not derived_from:
+        if not derived_from and not replace_fields:
             raise ValueError("Insights must reference at least one hypothesis ID in `derived_from` (e.g. ['H001']).")
 
         self._entries_cache = None
@@ -1115,7 +1115,8 @@ class KnowledgeStore:
 
     def delete_entry(self, entry_id: str) -> bool:
         """
-        Deletes a hypothesis (`Hxxx`) or insight (`Ixxx`) markdown file by ID
+        Deletes a hypothesis (`Hxxx`) or insight (`Ixxx`) markdown file by ID,
+        cleans up structured `derived_from` references in remaining entry files,
         and regenerates all indexes and the SQLite knowledge cache.
         Returns True if an entry was deleted, False if not found.
         """
@@ -1132,6 +1133,31 @@ class KnowledgeStore:
         abs_path = matched.get("abs_path")
         if abs_path and os.path.exists(abs_path):
             os.remove(abs_path)
+
+        # Clean up structured `derived_from` references in remaining markdown dossiers
+        now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        for other in all_entries:
+            if str(other.get("id", "")).upper() == target:
+                continue
+            other_path = other.get("abs_path")
+            if not other_path or not os.path.exists(other_path):
+                continue
+            derived = other.get("derived_from") or []
+            if not any(str(x).upper() == target for x in derived):
+                continue
+            try:
+                with open(other_path, "r", encoding="utf-8") as f:
+                    raw = f.read()
+                meta, body = parse_markdown_with_frontmatter(raw)
+                meta["derived_from"] = [
+                    x for x in (meta.get("derived_from") or [])
+                    if str(x).upper() != target
+                ]
+                meta["updated_at"] = now_str
+                with open(other_path, "w", encoding="utf-8") as f:
+                    f.write(f"{serialize_frontmatter(meta)}\n\n{body.strip()}\n")
+            except Exception as e:
+                logger.warning(f"Failed to clean reference {target} in {other_path}: {e}")
 
         self._entries_cache = None
         self.sync_all_indexes()

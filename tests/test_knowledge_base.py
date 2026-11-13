@@ -276,13 +276,56 @@ def test_knowledge_replace_fields_and_delete(tmp_path):
     assert ins_updated["boundary_conditions"] == ""
     assert "Updated insight body" in ins_updated["body"]
 
-    # Delete removes markdown file, updates index, and returns False if missing
+    # Create a second hypothesis & insight referencing both to verify partial reference cleanup
+    h2 = kb.upsert_hypothesis(
+        strategy="naked_put",
+        title="Surviving Hypothesis",
+        primary_domain="03_exit_and_rolling",
+        key_finding="Survives",
+        body="# Surviving\n\nSurvives",
+    )
+    h2id = h2["id"]
+    ins_multi = kb.upsert_insight(
+        strategy="naked_put",
+        title="Multi Source Insight",
+        derived_from=[hid, h2id],
+        primary_domain="03_exit_and_rolling",
+        insight_type="RULE",
+        supporting_runs_count=2,
+        body="# Multi Source\n\nUses both",
+    )
+
+    # Delete removes markdown file, cleans derived_from in other files, updates index, and returns False if missing
     assert kb.delete_entry(hid) is True
     assert not os.path.exists(h_path)
     assert kb.read_entry(hid) is None
     assert kb.delete_entry(hid) is False
     idx_md = kb.get_domain_index_markdown("naked_put", "03_exit_and_rolling", "hypotheses")
     assert hid not in idx_md
+
+    # Structured derived_from references cleaned cleanly
+    reloaded_ins = kb.read_entry(iid)
+    assert reloaded_ins is not None
+    assert reloaded_ins["derived_from"] == []
+    reloaded_multi = kb.read_entry(ins_multi["id"])
+    assert reloaded_multi is not None
+    assert reloaded_multi["derived_from"] == [h2id]
+    ins_idx_md = kb.get_domain_index_markdown("naked_put", "03_exit_and_rolling", "insights")
+    assert hid not in ins_idx_md
+
+    # Re-saving an orphaned insight with replace_fields=True succeeds even with derived_from=[]
+    resaved_ins = kb.upsert_insight(
+        entry_id=iid,
+        strategy="naked_put",
+        title="Orphaned Insight Re-saved",
+        derived_from=[],
+        primary_domain="03_exit_and_rolling",
+        insight_type="PLAYBOOK",
+        body="# Orphaned Insight Re-saved\n\nStill editable",
+        replace_fields=True,
+    )
+    assert resaved_ins["derived_from"] == []
+    assert resaved_ins["title"] == "Orphaned Insight Re-saved"
 
 
 def test_knowledge_crud_api_endpoints(tmp_path, monkeypatch):

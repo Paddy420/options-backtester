@@ -1518,9 +1518,21 @@
 		if (!kbSelectedEntry || kbEditDeleting) return;
 		const entryId = kbSelectedEntry.id;
 		const title = kbSelectedEntry.title || entryId;
+		const referencingIds = kbEntries
+			.filter(
+				(e: any) =>
+					e.id !== entryId &&
+					Array.isArray(e.derived_from) &&
+					e.derived_from.some((refId: string) => String(refId).toUpperCase() === String(entryId).toUpperCase())
+			)
+			.map((e: any) => e.id);
+		const refWarning =
+			referencingIds.length > 0
+				? `\n\nHinweis: Folgende Insights verweisen aktuell auf ${entryId} und werden im Frontmatter bereinigt: ${referencingIds.join(', ')}`
+				: '';
 		if (
 			typeof window !== 'undefined' &&
-			!window.confirm(`Eintrag ${entryId} ("${title}") wirklich endgültig löschen?`)
+			!window.confirm(`Eintrag ${entryId} ("${title}") wirklich endgültig löschen?${refWarning}`)
 		) {
 			return;
 		}
@@ -1592,9 +1604,14 @@
 				if (detail.domain_index_markdown) {
 					kbDomainIndexMd = detail.domain_index_markdown;
 				}
+			} else if (res.status === 404) {
+				kbActionError = `Eintrag ${entryId} wurde nicht gefunden (evtl. gelöscht).`;
+			} else {
+				kbActionError = `Eintrag ${entryId} konnte nicht geladen werden (HTTP ${res.status}).`;
 			}
 		} catch (e) {
 			console.warn('Could not open knowledge entry:', e);
+			kbActionError = `Eintrag ${entryId} konnte nicht geladen werden.`;
 		}
 	}
 
