@@ -325,8 +325,8 @@ def test_autonomous_sweep_persists_validated_insights_and_caps_scout(tmp_path):
     store = ExperimentStore(db_path=db_file)
     orchestrator = StrategyAgentOrchestrator(api_key="", allow_offline_mock=True, kb_store=kb, exp_store=store)
 
-    # Seed 4 dossiers so we can verify scout caps retrieval at 3
-    for i in range(1, 5):
+    # Seed 9 dossiers so we can verify scout caps retrieval at 8
+    for i in range(1, 10):
         kb.upsert_hypothesis(
             entry_id=f"H00{i}",
             strategy="naked_put",
@@ -351,8 +351,8 @@ def test_autonomous_sweep_persists_validated_insights_and_caps_scout(tmp_path):
     def mock_gemini(prompt, response_schema=None):
         if response_schema == KnowledgeScoutDecision:
             return json.dumps({
-                "needed_entry_ids": ["H001", "H002", "H003", "H004"],
-                "scout_rationale": "Requesting 4 entries to test cap at 3.",
+                "needed_entry_ids": [f"H00{i}" for i in range(1, 10)],
+                "scout_rationale": "Requesting 9 entries to test cap at 8.",
             })
         if response_schema == SessionReview:
             return json.dumps({
@@ -403,8 +403,8 @@ def test_autonomous_sweep_persists_validated_insights_and_caps_scout(tmp_path):
 
     assert len(captured_hypo_prompts) == 1
     assert "Full body for H001" in captured_hypo_prompts[0]
-    assert "Full body for H003" in captured_hypo_prompts[0]
-    assert "Full body for H004" not in captured_hypo_prompts[0]
+    assert "Full body for H008" in captured_hypo_prompts[0]
+    assert "Full body for H009" not in captured_hypo_prompts[0]
 
     insights = kb.search_entries(strategy="naked_put", category="insights")
     assert any(ins["title"] == "50% Profit Target Guardrail" for ins in insights)
@@ -489,6 +489,106 @@ def test_role_specific_system_prompts_and_no_duplicate_json_schema():
 
     for c in calls:
         assert "Output JSON matching" not in c["prompt"]
+
+
+def test_cross_strategy_related_entries_in_sweep_context(tmp_path):
+    kb_dir = str(tmp_path / "kb_cross")
+    db_file = str(tmp_path / "test_cross.db")
+    kb = KnowledgeStore(base_dir=kb_dir, db_path=db_file)
+
+    kb.upsert_insight(
+        entry_id="I010",
+        strategy="put_credit_spread",
+        title="Avoid 100% SL on Short Put Legs in High VIX",
+        primary_domain="03_exit_and_rolling",
+        insight_type="GUARDRAIL",
+        derived_from=["H001"],
+        related_strategies=["naked_put"],
+        boundary_conditions="Applies to all short put structures including naked puts.",
+        body="Empirical guardrail from credit spreads that also applies to naked puts.",
+    )
+
+    ctx = kb.get_relevant_context_for_sweep(strategy="naked_put", focus_areas=["exit_rules"])
+    assert "I010" in ctx["deep_indexes_markdown"]
+    assert "Cross-Strategy Related Knowledge" in ctx["deep_indexes_markdown"]
+
+
+def test_continue_sweep_and_lab_session_chat(tmp_path, monkeypatch):
+    kb_dir = str(tmp_path / "kb_cont")
+    db_file = str(tmp_path / "test_cont.db")
+    kb = KnowledgeStore(base_dir=kb_dir, db_path=db_file)
+    store = ExperimentStore(db_path=db_file)
+    orchestrator = StrategyAgentOrchestrator(api_key="", allow_offline_mock=True, kb_store=kb, exp_store=store)
+
+    monkeypatch.setattr(
+        "backtester.agent.orchestrator.execute_backtest_with_metrics",
+        lambda cfg: (
+            [{"date": "2023-01-02"}],
+            [{"pnl": 120.0}],
+            {"sharpe_ratio": 1.4, "cagr": 12.0, "max_drawdown_pct": 6.0, "win_rate": 0.8, "total_trades": 12},
+        ),
+    )
+    monkeypatch.setattr("backtester.agent.orchestrator.ShockStressTester.evaluate_strategy", lambda self, cfg: [])
+
+    s_id = store.create_session("Optimize Naked Puts")
+    base_cfg = {
+        "symbol": "SPX",
+        "start_date": "2023-01-01",
+        "end_date": "2023-06-01",
+        "legs": [{"action": "SELL", "option_type": "PUT", "target_dte": 45, "target_delta": -0.20, "contracts": 1}],
+    }
+
+    # Initial sweep: 1 iteration + baseline (Gen 0, Gen 1)
+    res1 = orchestrator.run_autonomous_sweep(
+        session_id=s_id,
+        goal="Optimize Naked Puts",
+        base_config_dict=base_cfg,
+        max_iterations=1,
+        store=store,
+        include_baseline=True,
+    )
+    assert len(res1) == 2
+    assert [r["iteration"] for r in res1] == [0, 1]
+
+    # Continue sweep on the same session: +2 iterations (Gen 2, Gen 3) without re-running baseline
+    snap = store.get_lab_session_snapshot(s_id)
+    assert snap is not None
+    res2 = orchestrator.run_autonomous_sweep(
+        session_id=s_id,
+        goal="Optimize Naked Puts\n[Weiterforschen-Fokus]: Test tighter profit targets",
+        base_config_dict=base_cfg,
+        max_iterations=2,
+        store=store,
+        include_baseline=False,
+        existing_results=snap["results"],
+    )
+    assert len(res2) == 4
+    assert [r["iteration"] for r in res2] == [0, 1, 2, 3]
+
+    # Discuss Lab Session & persist chat messages
+    store.append_lab_chat_message(s_id, "user", "Warum war Gen 1 solide und was testen wir als Nächstes?")
+    snap_after = store.get_lab_session_snapshot(s_id)
+    chat_res = orchestrator.discuss_lab_session(
+        session_id=s_id,
+        user_message="Warum war Gen 1 solide und was testen wir als Nächstes?",
+        session_snapshot=snap_after,
+        exp_store=store,
+    )
+    assert "reply" in chat_res
+    assert chat_res.get("suggested_follow_up")
+    store.append_lab_chat_message(
+        s_id,
+        "assistant",
+        chat_res["reply"],
+        suggested_follow_up=chat_res.get("suggested_follow_up"),
+    )
+
+    msgs = store.get_lab_chat_messages(s_id)
+    assert len(msgs) == 2
+    assert msgs[0]["role"] == "user"
+    assert msgs[1]["role"] == "assistant"
+    assert msgs[1]["suggested_follow_up"] == chat_res["suggested_follow_up"]
+
 
 
 

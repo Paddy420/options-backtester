@@ -734,6 +734,17 @@ class ResearchSweepRequest(BaseModel):
     focus_areas: List[str] = Field(default_factory=lambda: ["deltas", "dte", "exit_rules"])
 
 
+class ContinueSweepRequest(BaseModel):
+    session_id: Optional[str] = None
+    additional_iterations: int = 3
+    follow_up_goal: Optional[str] = None
+    focus_areas: Optional[List[str]] = None
+
+
+class LabChatRequest(BaseModel):
+    message: str
+
+
 class LabRunManager:
     """Manages background autonomous research sweeps decoupled from client connections."""
 
@@ -796,6 +807,7 @@ class LabRunManager:
                 "finished_at": None,
                 "logs": [],
                 "results": [],
+                "chat_messages": [],
                 "error": None,
             }
             snapshot = copy.deepcopy(self._current_job)
@@ -810,6 +822,101 @@ class LabRunManager:
                 "include_baseline": include_baseline,
                 "focus_areas": focus_areas,
                 "cancel_event": cancel_event,
+                "existing_results": None,
+            },
+            daemon=True,
+        )
+        self._thread = thread
+        thread.start()
+        return snapshot
+
+    def continue_sweep(self, req: Dict[str, Any], loop: asyncio.AbstractEventLoop) -> Dict[str, Any]:
+        target_session_id = req.get("session_id")
+        additional_iters = min(max(int(req.get("additional_iterations", 3)), 1), 20)
+        follow_up = (req.get("follow_up_goal") or "").strip()
+        req_focus = req.get("focus_areas")
+
+        with self._lock:
+            if self._current_job and self._current_job.get("status") == "RUNNING":
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Ein Forschungs-Run ({self._current_job['session_id']}) läuft bereits im Hintergrund."
+                )
+
+        existing_snap = self.get_session_snapshot(target_session_id)
+        if not existing_snap or not existing_snap.get("session_id"):
+            raise HTTPException(status_code=404, detail="Keine bestehende Labor-Session zum Fortsetzen gefunden.")
+
+        s_id = existing_snap["session_id"]
+        existing_results = copy.deepcopy(existing_snap.get("results") or [])
+        base_goal = existing_snap.get("goal_prompt") or "Maximize Sharpe Ratio"
+        if follow_up:
+            goal = f"{base_goal}\n[Weiterforschen-Fokus]: {follow_up}"
+            try:
+                store.update_session_goal(s_id, goal)
+            except Exception:
+                pass
+        else:
+            goal = base_goal
+
+        focus_areas = list(req_focus) if req_focus else list(existing_snap.get("focus_areas") or ["deltas", "dte", "exit_rules"])
+
+        # Pick best existing config (or last run's config) as anchor
+        base_cfg: Dict[str, Any] = {}
+        best_r = None
+        for r in existing_results:
+            if r.get("is_best_in_session") and isinstance(r.get("config"), dict) and r["config"]:
+                best_r = r
+                break
+            if isinstance(r.get("config"), dict) and r["config"]:
+                if best_r is None or float(r.get("sharpe_ratio") or -999.0) > float(best_r.get("sharpe_ratio") or -999.0):
+                    best_r = r
+        if best_r and isinstance(best_r.get("config"), dict):
+            base_cfg = copy.deepcopy(best_r["config"])
+
+        try:
+            store.update_session_status(s_id, "RUNNING")
+        except Exception:
+            pass
+
+        with self._lock:
+            self._loop = loop
+            cancel_event = threading.Event()
+            self._cancel_event = cancel_event
+            existing_logs = list(existing_snap.get("logs") or [])
+            existing_logs.append({
+                "iteration": max((int(r.get("iteration") or 0) for r in existing_results), default=0),
+                "status": "CONTINUE_SWEEP",
+                "hypothesis": f"Setze Forschung fort (+{additional_iters} Generationen){': ' + follow_up if follow_up else ''}",
+            })
+            self._current_job = {
+                "session_id": s_id,
+                "status": "RUNNING",
+                "status_text": f"Forschung wird fortgesetzt (+{additional_iters} Generationen)...",
+                "goal_prompt": goal,
+                "max_iterations": additional_iters,
+                "include_baseline": False,
+                "focus_areas": focus_areas,
+                "started_at": existing_snap.get("started_at") or datetime.now(timezone.utc).isoformat(),
+                "finished_at": None,
+                "logs": existing_logs,
+                "results": existing_results,
+                "chat_messages": store.get_lab_chat_messages(s_id),
+                "error": None,
+            }
+            snapshot = copy.deepcopy(self._current_job)
+
+        thread = threading.Thread(
+            target=self._execute_sweep_sync,
+            kwargs={
+                "session_id": s_id,
+                "goal": goal,
+                "base_cfg": base_cfg,
+                "max_iters": additional_iters,
+                "include_baseline": False,
+                "focus_areas": focus_areas,
+                "cancel_event": cancel_event,
+                "existing_results": existing_results,
             },
             daemon=True,
         )
@@ -826,6 +933,7 @@ class LabRunManager:
         include_baseline: bool,
         focus_areas: List[str],
         cancel_event: threading.Event,
+        existing_results: Optional[List[Dict[str, Any]]] = None,
     ):
         def on_progress(event: Dict[str, Any]):
             res_item = None
@@ -861,17 +969,20 @@ class LabRunManager:
                 self._broadcast({"type": "PROGRESS", "data": event})
 
         try:
-            results = orchestrator.run_autonomous_sweep(
-                session_id=session_id,
-                goal=goal,
-                base_config_dict=base_cfg,
-                max_iterations=max_iters,
-                store=store,
-                progress_callback=on_progress,
-                include_baseline=include_baseline,
-                focus_areas=focus_areas,
-                cancel_event=cancel_event,
-            )
+            sweep_kwargs: Dict[str, Any] = {
+                "session_id": session_id,
+                "goal": goal,
+                "base_config_dict": base_cfg,
+                "max_iterations": max_iters,
+                "store": store,
+                "progress_callback": on_progress,
+                "include_baseline": include_baseline,
+                "focus_areas": focus_areas,
+                "cancel_event": cancel_event,
+            }
+            if existing_results:
+                sweep_kwargs["existing_results"] = existing_results
+            results = orchestrator.run_autonomous_sweep(**sweep_kwargs)
             finished_at = datetime.now(timezone.utc).isoformat()
             was_cancelled = cancel_event.is_set()
             with self._lock:
@@ -910,12 +1021,18 @@ class LabRunManager:
                 return {"stopped": True, "session_id": self._current_job["session_id"]}
         return {"stopped": False, "detail": "Keine aktive Forschung."}
 
-    def get_latest_snapshot(self) -> Optional[Dict[str, Any]]:
+    def get_session_snapshot(self, session_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         with self._lock:
-            if self._current_job is not None:
-                return copy.deepcopy(self._current_job)
+            if self._current_job is not None and (
+                session_id is None or self._current_job.get("session_id") == session_id
+            ):
+                snap = copy.deepcopy(self._current_job)
+                s_id = snap.get("session_id")
+                if s_id:
+                    snap["chat_messages"] = store.get_lab_chat_messages(s_id)
+                return snap
 
-        db_snap = store.get_latest_lab_session_snapshot()
+        db_snap = store.get_lab_session_snapshot(session_id)
         if not db_snap:
             return None
 
@@ -938,6 +1055,9 @@ class LabRunManager:
             db_snap["status_text"] = f"Status: {st}"
         return db_snap
 
+    def get_latest_snapshot(self) -> Optional[Dict[str, Any]]:
+        return self.get_session_snapshot(None)
+
 
 lab_manager = LabRunManager()
 
@@ -946,6 +1066,12 @@ lab_manager = LabRunManager()
 async def start_research_sweep(req: ResearchSweepRequest):
     loop = asyncio.get_running_loop()
     return lab_manager.start_sweep(req.model_dump(), loop)
+
+
+@app.post("/api/research/sweep/continue")
+async def continue_research_sweep(req: ContinueSweepRequest):
+    loop = asyncio.get_running_loop()
+    return lab_manager.continue_sweep(req.model_dump(), loop)
 
 
 @app.get("/api/research/sweep/latest")
@@ -959,9 +1085,54 @@ async def get_latest_research_sweep():
             "goal_prompt": None,
             "logs": [],
             "results": [],
+            "chat_messages": [],
             "error": None,
         }
     return snap
+
+
+@app.get("/api/research/sweep/{session_id}/chat")
+async def get_lab_session_chat(session_id: str):
+    return {
+        "session_id": session_id,
+        "messages": store.get_lab_chat_messages(session_id),
+    }
+
+
+@app.post("/api/research/sweep/{session_id}/chat")
+async def post_lab_session_chat(session_id: str, req: LabChatRequest):
+    user_msg = (req.message or "").strip()
+    if not user_msg:
+        raise HTTPException(status_code=400, detail="Nachricht darf nicht leer sein.")
+    snap = lab_manager.get_session_snapshot(session_id)
+    if not snap or not snap.get("session_id"):
+        raise HTTPException(status_code=404, detail=f"Session '{session_id}' nicht gefunden.")
+
+    store.append_lab_chat_message(session_id=session_id, role="user", content=user_msg)
+    snap["chat_messages"] = store.get_lab_chat_messages(session_id)
+
+    res = await asyncio.to_thread(
+        orchestrator.discuss_lab_session,
+        session_id=session_id,
+        user_message=user_msg,
+        session_snapshot=snap,
+        exp_store=store,
+    )
+    reply_text = res.get("reply") or "Keine Antwort erhalten."
+    suggested_follow_up = res.get("suggested_follow_up")
+    store.append_lab_chat_message(
+        session_id=session_id,
+        role="assistant",
+        content=reply_text,
+        suggested_follow_up=suggested_follow_up,
+    )
+    return {
+        "session_id": session_id,
+        "reply": reply_text,
+        "suggested_follow_up": suggested_follow_up,
+        "api_error": res.get("api_error"),
+        "messages": store.get_lab_chat_messages(session_id),
+    }
 
 
 @app.post("/api/research/sweep/stop")
@@ -979,7 +1150,14 @@ async def websocket_sweep(websocket: WebSocket):
         req = json.loads(init_data_raw)
         loop = asyncio.get_running_loop()
 
-        if req.get("type") != "ATTACH":
+        if req.get("type") == "CONTINUE":
+            try:
+                job = lab_manager.continue_sweep(req, loop)
+                await websocket.send_json({"type": "SESSION_CONTINUED", "session_id": job["session_id"]})
+            except HTTPException as he:
+                await websocket.send_json({"type": "ERROR", "error": he.detail})
+                return
+        elif req.get("type") != "ATTACH":
             try:
                 job = lab_manager.start_sweep(req, loop)
                 await websocket.send_json({"type": "SESSION_CREATED", "session_id": job["session_id"]})

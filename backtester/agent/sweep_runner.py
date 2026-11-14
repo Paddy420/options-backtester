@@ -190,13 +190,14 @@ def _execute_and_stress_candidate(
                     "run_id": db_dup.get("run_id"),
                     "metrics": {
                         "sharpe_ratio": db_dup.get("sharpe_ratio", 0.0),
+                        "sortino_ratio": db_dup.get("sortino_ratio", 0.0),
                         "cagr": db_dup.get("cagr", 0.0),
                         "total_return_pct": db_dup.get("total_return_pct", 0.0),
                         "max_drawdown_pct": db_dup.get("max_drawdown_pct", 0.0),
                         "win_rate": db_dup.get("win_rate", 0.0),
                         "total_trades": db_dup.get("total_trades", 0),
                     },
-                    "shock_results": [],
+                    "shock_results": db_dup.get("shock_results") or [],
                 }
 
         if cached_run is not None:
@@ -357,15 +358,17 @@ def run_autonomous_sweep(
     cancel_event: Optional[Any] = None,
     execute_backtest_fn: Callable[[BacktestConfig], Any] = execute_backtest_with_metrics,
     stress_tester_cls: Any = ShockStressTester,
+    existing_results: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Executes a closed-loop research cycle:
     Baseline Run (optional) -> Scout KB -> Hypothesize -> Synthesize/Validate -> Backtest & Stress Test -> Critique -> Persist -> Review
+    Supports continuing an existing session via `existing_results`.
     """
     exp_store = store or ExperimentStore()
     kb_store = agent._get_kb_store(exp_store)
     stress_tester = stress_tester_cls()
-    history_results: List[Dict[str, Any]] = []
+    history_results: List[Dict[str, Any]] = copy.deepcopy(existing_results) if existing_results else []
 
     def _is_cancelled() -> bool:
         return bool(cancel_event is not None and getattr(cancel_event, "is_set", lambda: False)())
@@ -380,7 +383,7 @@ def run_autonomous_sweep(
 
     leaderboard_context_str = ""
     try:
-        lb_text = agent.get_leaderboard_context(strategy=base_strat_slug, exp_store=exp_store, limit=5)
+        lb_text = agent.get_leaderboard_context(strategy=base_strat_slug, exp_store=exp_store, limit=8)
         if lb_text and "No prior leaderboard runs" not in lb_text:
             leaderboard_context_str = lb_text
     except Exception as lb_err:
@@ -389,11 +392,12 @@ def run_autonomous_sweep(
     kb_retrieval = kb_store.get_relevant_context_for_sweep(
         strategy=base_strat_slug,
         focus_areas=focus_areas,
-        max_detailed_files=0,
+        max_detailed_files=6,
     )
     kb_indexes_str = kb_retrieval.get("deep_indexes_markdown", "")
+    start_generation = max((int(r.get("iteration") or 0) for r in history_results), default=0)
     if progress_callback:
-        progress_callback({"iteration": 0, "status": "SCOUTING", "hypothesis": "Durchsuche Knowledge Base..."})
+        progress_callback({"iteration": start_generation, "status": "SCOUTING", "hypothesis": "Durchsuche Knowledge Base..."})
     try:
         scout_decision = agent.scout_knowledge(goal=goal, domain_indexes=kb_indexes_str)
     except Exception as scout_err:
@@ -404,7 +408,7 @@ def run_autonomous_sweep(
         )
 
     selected_entries = (
-        kb_store.read_entry_bodies(scout_decision.needed_entry_ids[:3], strategy=base_strat_slug)
+        kb_store.read_entry_bodies(scout_decision.needed_entry_ids[:8], strategy=base_strat_slug)
         if scout_decision and scout_decision.needed_entry_ids
         else []
     )
@@ -419,6 +423,100 @@ def run_autonomous_sweep(
     seen_config_hashes: Dict[str, Dict[str, Any]] = {}
     current_parent_run_id: Optional[int] = None
     current_parent_kb_id: Optional[str] = None
+
+    # Pre-populate cross-session config hashes & parent branching records for the same strategy & window
+    if hasattr(exp_store, "get_prior_strategy_runs_for_sweep"):
+        try:
+            prior_runs = exp_store.get_prior_strategy_runs_for_sweep(
+                strategy=base_strat_slug,
+                start_date=str(base_config_dict.get("start_date", "")) or None,
+                end_date=str(base_config_dict.get("end_date", "")) or None,
+                limit=50,
+            )
+            for pr in prior_runs:
+                pr_id = pr.get("run_id")
+                pr_cfg = pr.get("config")
+                pr_hash = pr.get("config_hash")
+                if pr_id and isinstance(pr_cfg, dict) and pr_cfg:
+                    run_id_to_record[int(pr_id)] = {
+                        "config": copy.deepcopy(pr_cfg),
+                        "hypothesis_id": pr.get("hypothesis_id"),
+                        "run_id": int(pr_id),
+                        "kb_hypothesis_id": pr.get("kb_hypothesis_id"),
+                        "sharpe": float(pr.get("sharpe_ratio") or 0.0),
+                    }
+                if pr_hash and pr_id:
+                    seen_config_hashes[str(pr_hash)] = {
+                        "run_id": int(pr_id),
+                        "metrics": {
+                            "sharpe_ratio": float(pr.get("sharpe_ratio") or 0.0),
+                            "sortino_ratio": float(pr.get("sortino_ratio") or 0.0),
+                            "cagr": float(pr.get("cagr") or 0.0),
+                            "total_return_pct": float(pr.get("total_return_pct") or 0.0),
+                            "max_drawdown_pct": float(pr.get("max_drawdown_pct") or 0.0),
+                            "win_rate": float(pr.get("win_rate") or 0.0),
+                            "total_trades": int(pr.get("total_trades") or 0),
+                        },
+                        "shock_results": copy.deepcopy(pr.get("shock_results") or []),
+                    }
+        except Exception as pr_err:
+            logger.debug(f"Could not pre-populate prior strategy runs: {pr_err}")
+
+    # Restore state when continuing an existing session
+    if history_results:
+        include_baseline = False
+        best_existing: Optional[Dict[str, Any]] = None
+        for r in history_results:
+            r_metrics = {
+                "sharpe_ratio": float(r.get("sharpe_ratio") or 0.0),
+                "sortino_ratio": float(r.get("sortino_ratio") or 0.0),
+                "cagr": float(r.get("cagr") or 0.0),
+                "max_drawdown_pct": float(r.get("max_drawdown_pct") or 0.0),
+                "win_rate": float(r.get("win_rate") or 0.0),
+                "total_trades": int(r.get("total_trades") or 0),
+            }
+            if r.get("is_baseline") or int(r.get("iteration") or 0) == 0:
+                baseline_metrics = r_metrics
+            kb_hid = r.get("kb_hypothesis_id")
+            if kb_hid and kb_hid not in touched_kb_ids:
+                touched_kb_ids.append(kb_hid)
+            rid = r.get("run_id")
+            rcfg = r.get("config")
+            if rid and isinstance(rcfg, dict) and rcfg:
+                rid_int = int(rid)
+                run_id_to_record[rid_int] = {
+                    "config": copy.deepcopy(rcfg),
+                    "hypothesis_id": r.get("hypothesis_id"),
+                    "run_id": rid_int,
+                    "kb_hypothesis_id": kb_hid,
+                    "sharpe": r_metrics["sharpe_ratio"],
+                }
+                ch = r.get("config_hash") or compute_config_hash(rcfg)
+                seen_config_hashes[ch] = {
+                    "run_id": rid_int,
+                    "metrics": copy.deepcopy(r_metrics),
+                    "shock_results": copy.deepcopy(r.get("shock_results") or []),
+                }
+                if r.get("is_best_in_session") or best_existing is None or (
+                    r_metrics["total_trades"] > 0
+                    and r_metrics["sharpe_ratio"] > float(best_existing.get("sharpe_ratio") or -999.0)
+                    and not best_existing.get("is_best_in_session")
+                ):
+                    best_existing = r
+
+        if best_existing and isinstance(best_existing.get("config"), dict) and best_existing["config"]:
+            base_config_dict = copy.deepcopy(best_existing["config"])
+            current_parent_id = best_existing.get("hypothesis_id")
+            current_parent_run_id = int(best_existing["run_id"]) if best_existing.get("run_id") else None
+            current_parent_kb_id = best_existing.get("kb_hypothesis_id")
+            last_metrics = {
+                "sharpe_ratio": float(best_existing.get("sharpe_ratio") or 0.0),
+                "sortino_ratio": float(best_existing.get("sortino_ratio") or 0.0),
+                "cagr": float(best_existing.get("cagr") or 0.0),
+                "max_drawdown_pct": float(best_existing.get("max_drawdown_pct") or 0.0),
+                "win_rate": float(best_existing.get("win_rate") or 0.0),
+                "total_trades": int(best_existing.get("total_trades") or 0),
+            }
 
     if include_baseline and not _is_cancelled():
         base_summary, baseline_metrics, current_parent_id = run_baseline_benchmark(
@@ -449,24 +547,27 @@ def run_autonomous_sweep(
             }
 
     parent_config_dict = copy.deepcopy(base_config_dict)
+    active_ref_metrics = last_metrics or baseline_metrics
     parent_sharpe = (
-        baseline_metrics.get("sharpe_ratio", -999.0)
-        if (baseline_metrics and "error" not in baseline_metrics)
+        active_ref_metrics.get("sharpe_ratio", -999.0)
+        if (active_ref_metrics and "error" not in active_ref_metrics)
         else -999.0
     )
     parent_trades = (
-        int(baseline_metrics.get("total_trades", 0) or 0)
-        if (baseline_metrics and "error" not in baseline_metrics)
+        int(active_ref_metrics.get("total_trades", 0) or 0)
+        if (active_ref_metrics and "error" not in active_ref_metrics)
         else 0
     )
 
-    for iteration in range(max_iterations):
+    for step_idx in range(max_iterations):
+        gen_num = start_generation + step_idx + 1
+        iteration = gen_num - 1
         if _is_cancelled():
-            logger.info(f"Sweep session {session_id} cancelled before iteration {iteration + 1}.")
+            logger.info(f"Sweep session {session_id} cancelled before iteration {gen_num}.")
             break
 
         if progress_callback:
-            progress_callback({"iteration": iteration + 1, "status": "HYPOTHESIZING"})
+            progress_callback({"iteration": gen_num, "status": "HYPOTHESIZING"})
 
         iteration_fallbacks: List[str] = []
         try:
@@ -756,6 +857,7 @@ def run_autonomous_sweep(
     session_review: Optional[SessionReview] = None
     review_fallback_used = False
     if history_results and not _is_cancelled():
+        has_baseline = bool(include_baseline or any(r.get("is_baseline") or int(r.get("iteration") or 0) == 0 for r in history_results))
         session_review, review_fallback_used = _finalize_sweep_review(
             agent=agent,
             session_id=session_id,
@@ -763,8 +865,8 @@ def run_autonomous_sweep(
             base_config_dict=base_config_dict,
             baseline_metrics=baseline_metrics,
             history_results=history_results,
-            include_baseline=include_baseline,
-            max_iterations=max_iterations,
+            include_baseline=has_baseline,
+            max_iterations=start_generation + max_iterations,
             base_strat_slug=base_strat_slug,
             touched_kb_ids=touched_kb_ids,
             exp_store=exp_store,

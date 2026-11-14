@@ -406,6 +406,165 @@ Return your response in clear markdown format.
             "changed_fields": changed_fields,
         }
 
+    def discuss_lab_session(
+        self,
+        session_id: str,
+        user_message: str,
+        session_snapshot: Dict[str, Any],
+        exp_store: Optional[ExperimentStore] = None,
+    ) -> Dict[str, Any]:
+        """
+        Conversational entry point for discussing an autonomous Lab session's results,
+        gauntlet stress tests, critiques, and next research directions.
+        """
+        es = self._get_exp_store(exp_store)
+        goal_prompt = session_snapshot.get("goal_prompt") or "Autonome Strategie-Forschung"
+        results = session_snapshot.get("results") or []
+        chat_history = session_snapshot.get("chat_messages") or []
+
+        strat_slug = "custom"
+        for r in results:
+            if r.get("strategy_type") and r.get("strategy_type") != "custom":
+                strat_slug = r["strategy_type"]
+                break
+            if isinstance(r.get("config"), dict) and r["config"]:
+                strat_slug, _ = classify_strategy(r["config"])
+                if strat_slug != "custom":
+                    break
+
+        compact_runs = []
+        session_review_obj = None
+        for r in results:
+            if r.get("session_review") and not session_review_obj:
+                session_review_obj = r["session_review"]
+            compact_runs.append({
+                "generation": r.get("iteration"),
+                "is_baseline": bool(r.get("is_baseline")),
+                "is_best_in_session": bool(r.get("is_best_in_session")),
+                "run_id": r.get("run_id"),
+                "parent_run_id": r.get("parent_run_id"),
+                "kb_hypothesis_id": r.get("kb_hypothesis_id"),
+                "hypothesis": r.get("hypothesis"),
+                "rationale": r.get("rationale"),
+                "sharpe_ratio": r.get("sharpe_ratio"),
+                "sortino_ratio": r.get("sortino_ratio"),
+                "cagr": r.get("cagr"),
+                "max_drawdown_pct": r.get("max_drawdown_pct"),
+                "win_rate": r.get("win_rate"),
+                "total_trades": r.get("total_trades"),
+                "verdict": r.get("verdict"),
+                "config_summary": summarize_config_for_history(r.get("config")),
+                "mutations": r.get("mutations"),
+                "shock_results": r.get("shock_results") or [],
+                "critique": r.get("critique"),
+            })
+
+        history_str = ""
+        for msg in chat_history[-8:]:
+            role = msg.get("role", "user")
+            text = msg.get("content") or msg.get("text") or ""
+            history_str += f"{role.upper()}: {text}\n"
+
+        leaderboard_section = ""
+        try:
+            lb_text = self.get_leaderboard_context(strategy=strat_slug, exp_store=es, limit=5)
+            if lb_text and "No prior leaderboard runs" not in lb_text:
+                leaderboard_section = f"\nPrior Leaderboard Benchmarks ({strat_slug}):\n{lb_text}\n"
+        except Exception as lb_err:
+            logger.debug(f"Could not attach Leaderboard context to discuss_lab_session: {lb_err}")
+
+        chat_tools = self._build_chat_tools(es) if self.is_live() else None
+        kb_section = ""
+        if chat_tools:
+            kb_section = (
+                "\nOn-Demand Research Tools: You can call `search_knowledge_base`, `read_knowledge_dossier`, "
+                "and `query_leaderboard_benchmarks` whenever you need historical findings, dead-ends, or cross-strategy runs.\n"
+            )
+        else:
+            try:
+                kb = self._get_kb_store(es)
+                kb_ctx = kb.get_relevant_context_for_sweep(strategy=strat_slug, max_detailed_files=3)
+                deep_idx = kb_ctx.get("deep_indexes_markdown", "")
+                if deep_idx and "No prior knowledge entries" not in deep_idx:
+                    kb_section = f"\nPrior Research Knowledge Base ({strat_slug} & _global):\n{deep_idx[:3500]}\n"
+            except Exception as kb_err:
+                logger.debug(f"Could not attach KB context to discuss_lab_session: {kb_err}")
+
+        review_section = ""
+        if session_review_obj:
+            review_section = f"\nSession Review Summary:\n{json.dumps(session_review_obj, indent=2, default=str)}\n"
+
+        prompt = f"""
+Lab Research Session ID: {session_id}
+Strategy Archetype: {strat_slug}
+Original Research Goal: {goal_prompt}
+
+Executed Generations / Runs in this Lab Session:
+{json.dumps(compact_runs, indent=2, default=str)}
+{review_section}
+{leaderboard_section}
+{kb_section}
+Recent Lab Conversation:
+{history_str}
+
+User Question / Instruction about this Lab Run:
+{user_message}
+
+Task:
+1. Answer the user's question in German with sharp quantitative precision, directly referencing the executed generations (Gen 0, Gen 1, ...), their KPIs (Sharpe, CAGR, MaxDD, Trades), Gauntlet stress test performance, and relevant Knowledge Base entries (`[Hxxx]` / `[Ixxx]`).
+2. If a concrete next research step or follow-up direction makes sense for continuing this Lab session (`Weiter forschen`), append a concise 1-sentence research directive at the very end inside a fenced block:
+```text:follow_up
+<konkrete Anweisung für die nächsten Forschungs-Iterationen>
+```
+Return your response in clear markdown format.
+"""
+        if not self.is_live():
+            best_run = max(compact_runs, key=lambda x: float(x.get("sharpe_ratio") or -999.0)) if compact_runs else None
+            best_gen = best_run.get("generation") if best_run else 0
+            best_sharpe = float(best_run.get("sharpe_ratio") or 0.0) if best_run else 0.0
+            suggested_follow_up = f"Fokussiere auf Exit-Regeln und Drawdown-Reduktion aufbauend auf Gen {best_gen}."
+            reply_text = (
+                f"**Analyse zu Session `{session_id}` ({len(compact_runs)} Läufe):**\n\n"
+                f"- **Bester Lauf bisher:** Gen {best_gen} (Sharpe {best_sharpe:.2f})\n"
+                f"- **Deine Frage:** *{user_message}*\n\n"
+                f"Empfehlung für die nächsten Iterationen: {suggested_follow_up}"
+            )
+            return {
+                "reply": reply_text,
+                "suggested_follow_up": suggested_follow_up,
+            }
+
+        try:
+            response_text = self._invoke_gemini(
+                prompt,
+                response_schema=None,
+                system_instruction=SYSTEM_ORCHESTRATOR_PROMPT,
+                tools=chat_tools,
+            )
+        except Exception as api_err:
+            err_msg = str(api_err)
+            logger.error(f"discuss_lab_session failed: {err_msg}")
+            return {
+                "reply": f"⚠️ KI-Anfrage fehlgeschlagen: {err_msg}",
+                "suggested_follow_up": None,
+                "api_error": err_msg,
+            }
+
+        suggested_follow_up: Optional[str] = None
+        clean_reply = response_text
+        if "```text:follow_up" in response_text:
+            parts = response_text.split("```text:follow_up")
+            clean_reply = parts[0].rstrip()
+            if len(parts) > 1:
+                follow_up_block = parts[1].split("```")[0].strip()
+                if follow_up_block:
+                    suggested_follow_up = follow_up_block
+
+        return {
+            "reply": clean_reply,
+            "suggested_follow_up": suggested_follow_up,
+        }
+
     def generate_hypothesis(
         self,
         goal: str,
@@ -852,6 +1011,7 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
         include_baseline: bool = False,
         focus_areas: Optional[List[str]] = None,
         cancel_event: Optional[Any] = None,
+        existing_results: Optional[List[Dict[str, Any]]] = None,
     ) -> List[Dict[str, Any]]:
         """
         Delegates the closed-loop autonomous research sweep to `backtester.agent.sweep_runner`
@@ -870,4 +1030,5 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
             cancel_event=cancel_event,
             execute_backtest_fn=execute_backtest_with_metrics,
             stress_tester_cls=ShockStressTester,
+            existing_results=existing_results,
         )

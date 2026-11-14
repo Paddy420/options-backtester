@@ -320,6 +320,23 @@ class ExperimentStore:
             except Exception:
                 pass
 
+            # 8. Lab Session Chat Messages table for post-run / mid-run agent discussions
+            cursor.execute("""
+            CREATE TABLE IF NOT EXISTS lab_chat_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                suggested_follow_up TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (session_id) REFERENCES sessions(id)
+            )
+            """)
+            try:
+                cursor.execute("CREATE INDEX IF NOT EXISTS idx_lab_chat_session ON lab_chat_messages(session_id)")
+            except Exception:
+                pass
+
             conn.commit()
 
     def create_session(self, goal_prompt: str, model: str = "gemini-3.8-flash", session_id: Optional[str] = None) -> str:
@@ -336,6 +353,76 @@ class ExperimentStore:
         with self._get_connection() as conn:
             conn.execute("UPDATE sessions SET status = ? WHERE id = ?", (status, session_id))
             conn.commit()
+
+    def update_session_goal(self, session_id: str, goal_prompt: str):
+        with self._get_connection() as conn:
+            conn.execute("UPDATE sessions SET goal_prompt = ? WHERE id = ?", (goal_prompt, session_id))
+            conn.commit()
+
+    def get_lab_chat_messages(self, session_id: str) -> List[Dict[str, Any]]:
+        """Retrieves persisted chat messages for a given Lab session."""
+        if not session_id:
+            return []
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                """SELECT id, session_id, role, content, suggested_follow_up, created_at
+                   FROM lab_chat_messages
+                   WHERE session_id = ?
+                   ORDER BY id ASC""",
+                (session_id,),
+            ).fetchall()
+            return [
+                {
+                    "id": int(r["id"]),
+                    "session_id": r["session_id"],
+                    "role": r["role"],
+                    "text": r["content"],
+                    "content": r["content"],
+                    "suggested_follow_up": r["suggested_follow_up"],
+                    "created_at": r["created_at"],
+                }
+                for r in rows
+            ]
+
+    def append_lab_chat_message(
+        self,
+        session_id: str,
+        role: str,
+        content: str,
+        suggested_follow_up: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Persists a chat message for a Lab session and returns the created record."""
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """INSERT INTO lab_chat_messages (session_id, role, content, suggested_follow_up)
+                   VALUES (?, ?, ?, ?)""",
+                (session_id, role, content, suggested_follow_up),
+            )
+            msg_id = cursor.lastrowid
+            row = cursor.execute(
+                "SELECT id, session_id, role, content, suggested_follow_up, created_at FROM lab_chat_messages WHERE id = ?",
+                (msg_id,),
+            ).fetchone()
+            conn.commit()
+            if row:
+                return {
+                    "id": int(row["id"]),
+                    "session_id": row["session_id"],
+                    "role": row["role"],
+                    "text": row["content"],
+                    "content": row["content"],
+                    "suggested_follow_up": row["suggested_follow_up"],
+                    "created_at": row["created_at"],
+                }
+            return {
+                "id": int(msg_id or 0),
+                "session_id": session_id,
+                "role": role,
+                "text": content,
+                "content": content,
+                "suggested_follow_up": suggested_follow_up,
+            }
 
     def update_session_review(
         self,
@@ -494,16 +581,16 @@ class ExperimentStore:
     def find_run_by_config_hash(self, config_hash: str) -> Optional[Dict[str, Any]]:
         """
         Looks up an existing run by its deterministic config_hash.
-        Returns the hypothesis and run metrics dict if found, else None.
+        Returns the hypothesis, run metrics, and shock_results dict if found, else None.
         """
         if not config_hash:
             return None
         with self._get_connection() as conn:
             row = conn.execute("""
-                SELECT h.id as hypothesis_id, h.session_id, h.hypothesis_text,
-                       r.id as run_id, r.start_date, r.end_date, r.sharpe_ratio, r.cagr,
+                SELECT h.id as hypothesis_id, h.session_id, h.hypothesis_text, h.kb_hypothesis_id,
+                       r.id as run_id, r.start_date, r.end_date, r.sharpe_ratio, r.sortino_ratio, r.cagr,
                        r.total_return_pct, r.max_drawdown_pct, r.win_rate, r.total_trades,
-                       sc.strategy_type, sc.config_hash
+                       sc.strategy_type, sc.config_hash, sc.config_json
                 FROM strategy_configs sc
                 JOIN hypotheses h ON sc.hypothesis_id = h.id
                 JOIN run_metrics r ON h.id = r.hypothesis_id
@@ -511,7 +598,87 @@ class ExperimentStore:
                 ORDER BY r.id DESC
                 LIMIT 1
             """, (config_hash,)).fetchone()
-            return dict(row) if row else None
+            if not row:
+                return None
+            res = dict(row)
+            s_rows = conn.execute(
+                """SELECT shock_name, start_date, end_date, max_drawdown_pct, return_pct, trades_count
+                   FROM shock_stress_results
+                   WHERE run_id = ?
+                   ORDER BY id ASC""",
+                (res["run_id"],),
+            ).fetchall()
+            res["shock_results"] = [dict(s) for s in s_rows]
+            return res
+
+    def get_prior_strategy_runs_for_sweep(
+        self,
+        strategy: Optional[str] = None,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        """
+        Loads prior runs for a strategy (optionally matching the exact backtest window)
+        to pre-populate cross-session config deduplication (`seen_config_hashes`) and
+        cross-session parent branching (`run_id_to_record`).
+        """
+        where_clauses = ["r.id IS NOT NULL"]
+        params: List[Any] = []
+        if strategy and strategy != "all":
+            where_clauses.append("COALESCE(sc.strategy_type, 'custom') = ?")
+            params.append(strategy)
+        if start_date:
+            where_clauses.append("r.start_date = ?")
+            params.append(str(start_date))
+        if end_date:
+            where_clauses.append("r.end_date = ?")
+            params.append(str(end_date))
+        params.append(limit)
+
+        query = f"""
+            SELECT h.id AS hypothesis_id, h.session_id, h.hypothesis_text, h.kb_hypothesis_id,
+                   r.id AS run_id, r.start_date, r.end_date, r.sharpe_ratio, COALESCE(r.sortino_ratio, 0.0) AS sortino_ratio,
+                   r.cagr, r.total_return_pct, r.max_drawdown_pct, r.win_rate, r.total_trades,
+                   sc.config_json, sc.config_hash, sc.strategy_type
+            FROM hypotheses h
+            JOIN run_metrics r ON r.hypothesis_id = h.id
+            JOIN strategy_configs sc ON sc.hypothesis_id = h.id
+            WHERE {' AND '.join(where_clauses)}
+            ORDER BY r.id DESC
+            LIMIT ?
+        """
+        with self._get_connection() as conn:
+            rows = conn.execute(query, tuple(params)).fetchall()
+            run_ids = [int(r["run_id"]) for r in rows if r["run_id"] is not None]
+            shock_by_run: Dict[int, List[Dict[str, Any]]] = {}
+            if run_ids:
+                placeholders = ",".join("?" for _ in run_ids)
+                s_rows = conn.execute(
+                    f"""SELECT run_id, shock_name, start_date, end_date, max_drawdown_pct, return_pct, trades_count
+                        FROM shock_stress_results
+                        WHERE run_id IN ({placeholders})
+                        ORDER BY id ASC""",
+                    tuple(run_ids),
+                ).fetchall()
+                for sr in s_rows:
+                    sr_d = dict(sr)
+                    rid = int(sr_d.pop("run_id"))
+                    shock_by_run.setdefault(rid, []).append(sr_d)
+
+            results: List[Dict[str, Any]] = []
+            for row in rows:
+                d = dict(row)
+                cfg_dict: Dict[str, Any] = {}
+                if d.get("config_json"):
+                    try:
+                        cfg_dict = json.loads(d["config_json"])
+                    except Exception:
+                        cfg_dict = {}
+                d["config"] = cfg_dict
+                d["shock_results"] = shock_by_run.get(int(d["run_id"]), [])
+                results.append(d)
+            return results
 
     def update_run_result(
         self,
@@ -820,24 +987,36 @@ class ExperimentStore:
                 "deleted_run_ids": deleted_ids,
             }
 
-    def get_latest_lab_session_snapshot(self) -> Optional[Dict[str, Any]]:
-        """Reconstruct the latest Lab session and its runs from SQLite."""
+    def get_lab_session_snapshot(self, session_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """Reconstruct a specific (or the latest) Lab session, its runs, and chat messages from SQLite."""
         with self._get_connection() as conn:
             cursor = conn.cursor()
-            sess_row = cursor.execute(
-                """
-                SELECT id, created_at, goal_prompt, model, status,
-                       verified_best_run_id, review_summary, heuristic_overridden
-                FROM sessions
-                WHERE id != 'studio_manual'
-                ORDER BY created_at DESC, rowid DESC
-                LIMIT 1
-                """
-            ).fetchone()
+            if session_id:
+                sess_row = cursor.execute(
+                    """
+                    SELECT id, created_at, goal_prompt, model, status,
+                           verified_best_run_id, review_summary, heuristic_overridden
+                    FROM sessions
+                    WHERE id = ?
+                    LIMIT 1
+                    """,
+                    (session_id,),
+                ).fetchone()
+            else:
+                sess_row = cursor.execute(
+                    """
+                    SELECT id, created_at, goal_prompt, model, status,
+                           verified_best_run_id, review_summary, heuristic_overridden
+                    FROM sessions
+                    WHERE id != 'studio_manual'
+                    ORDER BY created_at DESC, rowid DESC
+                    LIMIT 1
+                    """
+                ).fetchone()
             if not sess_row:
                 return None
 
-            session_id = sess_row["id"]
+            s_id = sess_row["id"]
             session_review = None
             if sess_row["review_summary"]:
                 try:
@@ -849,7 +1028,7 @@ class ExperimentStore:
                 """
                 SELECT h.id AS hypothesis_id, h.parent_id, h.hypothesis_text, h.economic_rationale,
                        h.generation, h.kb_hypothesis_id,
-                       sc.config_json, sc.policy_code, sc.strategy_type,
+                       sc.config_json, sc.policy_code, sc.strategy_type, sc.config_hash,
                        r.id AS run_id, r.cagr, r.max_drawdown_pct, r.sharpe_ratio, r.sortino_ratio,
                        r.win_rate, r.total_trades, r.is_best_in_session
                 FROM hypotheses h
@@ -858,8 +1037,14 @@ class ExperimentStore:
                 WHERE h.session_id = ?
                 ORDER BY h.generation ASC, r.id ASC
                 """,
-                (session_id,),
+                (s_id,),
             ).fetchall()
+
+            hypo_to_run_id: Dict[str, int] = {
+                row["hypothesis_id"]: int(row["run_id"])
+                for row in run_rows
+                if row["hypothesis_id"] and row["run_id"] is not None
+            }
 
             results: List[Dict[str, Any]] = []
             for row in run_rows:
@@ -895,6 +1080,16 @@ class ExperimentStore:
                     for s in shock_rows
                 ]
 
+                parent_hypo_id = row["parent_id"]
+                parent_run_id = hypo_to_run_id.get(parent_hypo_id) if parent_hypo_id else None
+                if parent_run_id is None and parent_hypo_id:
+                    p_row = cursor.execute(
+                        "SELECT id FROM run_metrics WHERE hypothesis_id = ? ORDER BY id DESC LIMIT 1",
+                        (parent_hypo_id,),
+                    ).fetchone()
+                    if p_row:
+                        parent_run_id = int(p_row["id"])
+
                 is_baseline = int(row["generation"] or 0) == 0
                 is_best = bool(row["is_best_in_session"]) or (
                     sess_row["verified_best_run_id"] is not None
@@ -905,6 +1100,7 @@ class ExperimentStore:
                     "hypothesis_id": row["hypothesis_id"],
                     "kb_hypothesis_id": row["kb_hypothesis_id"],
                     "run_id": int(row["run_id"]),
+                    "parent_run_id": parent_run_id,
                     "strategy_type": strat_slug,
                     "strategy_label": strat_label,
                     "hypothesis": row["hypothesis_text"],
@@ -916,6 +1112,7 @@ class ExperimentStore:
                     "win_rate": row["win_rate"] or 0.0,
                     "total_trades": int(row["total_trades"] or 0),
                     "config": cfg_dict,
+                    "config_hash": row["config_hash"],
                     "policy_code": row["policy_code"],
                     "policy_synthesized": row["policy_code"] is not None,
                     "shock_results": shock_results,
@@ -926,13 +1123,19 @@ class ExperimentStore:
                     item["session_review"] = session_review
                 results.append(item)
 
-            return {
-                "session_id": session_id,
-                "status": sess_row["status"] or "COMPLETED",
-                "goal_prompt": sess_row["goal_prompt"],
-                "started_at": sess_row["created_at"],
-                "finished_at": sess_row["created_at"] if (sess_row["status"] or "") != "RUNNING" else None,
-                "results": results,
-                "logs": [],
-                "error": None,
-            }
+        chat_messages = self.get_lab_chat_messages(s_id)
+        return {
+            "session_id": s_id,
+            "status": sess_row["status"] or "COMPLETED",
+            "goal_prompt": sess_row["goal_prompt"],
+            "started_at": sess_row["created_at"],
+            "finished_at": sess_row["created_at"] if (sess_row["status"] or "") != "RUNNING" else None,
+            "results": results,
+            "chat_messages": chat_messages,
+            "logs": [],
+            "error": None,
+        }
+
+    def get_latest_lab_session_snapshot(self) -> Optional[Dict[str, Any]]:
+        """Reconstruct the latest Lab session and its runs from SQLite."""
+        return self.get_lab_session_snapshot(None)
