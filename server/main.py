@@ -1,9 +1,11 @@
 import os
+import copy
 import json
 import asyncio
 import logging
 import tempfile
 import threading
+from datetime import datetime, timezone
 from contextlib import asynccontextmanager
 from typing import Optional, List, Dict, Any
 import polars as pl
@@ -704,74 +706,163 @@ async def websocket_chat(websocket: WebSocket):
     except Exception as e:
         await websocket.send_json({"error": str(e)})
 
-@app.websocket("/ws/research/sweep")
-async def websocket_sweep(websocket: WebSocket):
-    await websocket.accept()
-    cancel_event = threading.Event()
-    watch_task = None
-    heartbeat_task = None
-    try:
-        init_data_raw = await websocket.receive_text()
-        req = json.loads(init_data_raw)
+def _format_sweep_status_text(event: Dict[str, Any]) -> str:
+    st = event.get("status", "")
+    if st == "BASELINE_RUN":
+        return "Führe Benchmark der Ausgangs-Strategie aus..."
+    if st == "BASELINE_COMPLETED":
+        sharpe = event.get("sharpe")
+        sharpe_str = f"{sharpe:.2f}" if isinstance(sharpe, (int, float)) else "0.00"
+        return f"Ausgangs-Benchmark abgeschlossen (Sharpe: {sharpe_str})! Starte Mutation..."
+    if st == "REVIEWING":
+        return "Phase 4: Agent führt Session-Review & Heuristik-Gegenprüfung durch..."
+    if st == "FINISHED":
+        return "Forschungszyklus erfolgreich abgeschlossen!"
+    if st == "CANCELLED":
+        return "Forschung vom Benutzer gestoppt."
+    iteration = event.get("iteration", "")
+    hypothesis = event.get("hypothesis")
+    hypo_part = f" - {hypothesis}" if hypothesis else ""
+    return f"Gen {iteration}: {st}{hypo_part}".strip()
+
+
+class ResearchSweepRequest(BaseModel):
+    goal_prompt: str = "Maximize Sharpe Ratio"
+    base_config: Dict[str, Any] = Field(default_factory=dict)
+    max_iterations: int = 3
+    include_baseline: bool = True
+    focus_areas: List[str] = Field(default_factory=lambda: ["deltas", "dte", "exit_rules"])
+
+
+class LabRunManager:
+    """Manages background autonomous research sweeps decoupled from client connections."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._current_job: Optional[Dict[str, Any]] = None
+        self._cancel_event: Optional[threading.Event] = None
+        self._thread: Optional[threading.Thread] = None
+        self._subscribers: set[asyncio.Queue] = set()
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def _broadcast(self, msg: Dict[str, Any]):
+        loop = self._loop
+        if not loop or loop.is_closed():
+            return
+        with self._lock:
+            subs = list(self._subscribers)
+        for q in subs:
+            try:
+                loop.call_soon_threadsafe(q.put_nowait, msg)
+            except Exception:
+                pass
+
+    def subscribe(self) -> asyncio.Queue:
+        q: asyncio.Queue = asyncio.Queue()
+        with self._lock:
+            self._subscribers.add(q)
+        return q
+
+    def unsubscribe(self, q: asyncio.Queue):
+        with self._lock:
+            self._subscribers.discard(q)
+
+    def start_sweep(self, req: Dict[str, Any], loop: asyncio.AbstractEventLoop) -> Dict[str, Any]:
         goal = req.get("goal_prompt", "Maximize Sharpe Ratio")
         base_cfg = req.get("base_config", {})
-        max_iters = min(int(req.get("max_iterations", 3)), 20)
+        max_iters = min(max(int(req.get("max_iterations", 3)), 1), 20)
         include_baseline = bool(req.get("include_baseline", True))
         focus_areas = req.get("focus_areas", ["deltas", "dte", "exit_rules"])
 
-        s_id = store.create_session(goal, model=orchestrator.model)
-        await websocket.send_json({"type": "SESSION_CREATED", "session_id": s_id})
+        with self._lock:
+            if self._current_job and self._current_job.get("status") == "RUNNING":
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Ein Forschungs-Run ({self._current_job['session_id']}) läuft bereits im Hintergrund."
+                )
+            self._loop = loop
+            s_id = store.create_session(goal, model=orchestrator.model)
+            cancel_event = threading.Event()
+            self._cancel_event = cancel_event
+            self._current_job = {
+                "session_id": s_id,
+                "status": "RUNNING",
+                "status_text": "Hintergrund-Forschung gestartet...",
+                "goal_prompt": goal,
+                "max_iterations": max_iters,
+                "include_baseline": include_baseline,
+                "focus_areas": list(focus_areas),
+                "started_at": datetime.now(timezone.utc).isoformat(),
+                "finished_at": None,
+                "logs": [],
+                "results": [],
+                "error": None,
+            }
+            snapshot = copy.deepcopy(self._current_job)
 
-        loop = asyncio.get_event_loop()
+        thread = threading.Thread(
+            target=self._execute_sweep_sync,
+            kwargs={
+                "session_id": s_id,
+                "goal": goal,
+                "base_cfg": base_cfg,
+                "max_iters": max_iters,
+                "include_baseline": include_baseline,
+                "focus_areas": focus_areas,
+                "cancel_event": cancel_event,
+            },
+            daemon=True,
+        )
+        self._thread = thread
+        thread.start()
+        return snapshot
 
-        def on_progress(event):
-            if cancel_event.is_set():
-                return
-            fut = asyncio.run_coroutine_threadsafe(
-                websocket.send_json({"type": "PROGRESS", "data": event}),
-                loop
-            )
-            def _check_send_err(f):
-                try:
-                    f.result()
-                except Exception:
-                    cancel_event.set()
-            fut.add_done_callback(_check_send_err)
+    def _execute_sweep_sync(
+        self,
+        session_id: str,
+        goal: str,
+        base_cfg: Dict[str, Any],
+        max_iters: int,
+        include_baseline: bool,
+        focus_areas: List[str],
+        cancel_event: threading.Event,
+    ):
+        def on_progress(event: Dict[str, Any]):
+            res_item = None
+            if event.get("status") == "ITERATION_RESULT" and "result" in event:
+                res_item = event["result"]
+            elif event.get("status") in ("BASELINE_COMPLETED", "ITERATION_COMPLETED") and "summary" in event:
+                res_item = event["summary"]
 
-        async def _watch_client_disconnect():
-            try:
-                while not cancel_event.is_set():
-                    msg_raw = await websocket.receive_text()
-                    try:
-                        msg_obj = json.loads(msg_raw)
-                        if isinstance(msg_obj, dict) and msg_obj.get("type") in ("STOP", "CANCEL"):
-                            cancel_event.set()
-                            break
-                    except Exception:
-                        pass
-            except WebSocketDisconnect:
-                cancel_event.set()
-            except Exception:
-                cancel_event.set()
+            if res_item is not None:
+                with self._lock:
+                    if self._current_job and self._current_job.get("session_id") == session_id:
+                        existing = self._current_job["results"]
+                        run_id = res_item.get("run_id")
+                        idx = next(
+                            (
+                                i for i, r in enumerate(existing)
+                                if (run_id is not None and r.get("run_id") == run_id)
+                                or (r.get("iteration") == res_item.get("iteration"))
+                            ),
+                            None,
+                        )
+                        if idx is not None:
+                            existing[idx] = res_item
+                        else:
+                            existing.append(res_item)
 
-        async def _heartbeat():
-            try:
-                while not cancel_event.is_set():
-                    await asyncio.sleep(15)
-                    if cancel_event.is_set():
-                        break
-                    await websocket.send_json({"type": "PING"})
-            except Exception:
-                cancel_event.set()
+            if event.get("status") != "ITERATION_RESULT":
+                compact_event = {k: v for k, v in event.items() if k != "summary"}
+                with self._lock:
+                    if self._current_job and self._current_job.get("session_id") == session_id:
+                        self._current_job["logs"].append(compact_event)
+                        self._current_job["status_text"] = _format_sweep_status_text(compact_event)
+                self._broadcast({"type": "PROGRESS", "data": event})
 
-        watch_task = asyncio.create_task(_watch_client_disconnect())
-        heartbeat_task = asyncio.create_task(_heartbeat())
-
-        # Run sweep in executor with cooperative cancel_event
-        results = await loop.run_in_executor(
-            None,
-            lambda: orchestrator.run_autonomous_sweep(
-                session_id=s_id,
+        try:
+            results = orchestrator.run_autonomous_sweep(
+                session_id=session_id,
                 goal=goal,
                 base_config_dict=base_cfg,
                 max_iterations=max_iters,
@@ -781,26 +872,154 @@ async def websocket_sweep(websocket: WebSocket):
                 focus_areas=focus_areas,
                 cancel_event=cancel_event,
             )
-        )
-        if not cancel_event.is_set():
-            await websocket.send_json({"type": "COMPLETED", "session_id": s_id, "results": results})
-        else:
+            finished_at = datetime.now(timezone.utc).isoformat()
+            was_cancelled = cancel_event.is_set()
+            with self._lock:
+                if self._current_job and self._current_job.get("session_id") == session_id:
+                    self._current_job["results"] = results
+                    self._current_job["finished_at"] = finished_at
+                    if was_cancelled:
+                        self._current_job["status"] = "CANCELLED"
+                        self._current_job["status_text"] = "Forschung vom Benutzer gestoppt."
+                    else:
+                        self._current_job["status"] = "COMPLETED"
+                        self._current_job["status_text"] = "Forschungszyklus erfolgreich abgeschlossen!"
+            if was_cancelled:
+                self._broadcast({"type": "CANCELLED", "session_id": session_id, "results": results})
+            else:
+                self._broadcast({"type": "COMPLETED", "session_id": session_id, "results": results})
+        except Exception as e:
+            logger.exception(f"Background sweep {session_id} failed: {e}")
             try:
-                await websocket.send_json({"type": "CANCELLED", "session_id": s_id, "results": results})
+                store.update_session_status(session_id, "ERROR")
             except Exception:
                 pass
+            with self._lock:
+                if self._current_job and self._current_job.get("session_id") == session_id:
+                    self._current_job["status"] = "ERROR"
+                    self._current_job["status_text"] = f"Fehler: {e}"
+                    self._current_job["error"] = str(e)
+                    self._current_job["finished_at"] = datetime.now(timezone.utc).isoformat()
+            self._broadcast({"type": "ERROR", "session_id": session_id, "error": str(e)})
+
+    def stop_sweep(self) -> Dict[str, Any]:
+        with self._lock:
+            if self._current_job and self._current_job.get("status") == "RUNNING" and self._cancel_event:
+                self._cancel_event.set()
+                self._current_job["status_text"] = "Forschung wird abgebrochen..."
+                return {"stopped": True, "session_id": self._current_job["session_id"]}
+        return {"stopped": False, "detail": "Keine aktive Forschung."}
+
+    def get_latest_snapshot(self) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            if self._current_job is not None:
+                return copy.deepcopy(self._current_job)
+
+        db_snap = store.get_latest_lab_session_snapshot()
+        if not db_snap:
+            return None
+
+        st = db_snap.get("status", "COMPLETED")
+        if st == "RUNNING":
+            # Server restarted while a previous run was in progress
+            try:
+                store.update_session_status(db_snap["session_id"], "INTERRUPTED")
+            except Exception:
+                pass
+            db_snap["status"] = "INTERRUPTED"
+            db_snap["status_text"] = "Vorheriger Lauf wurde durch Server-Neustart unterbrochen."
+        elif st == "COMPLETED":
+            db_snap["status_text"] = "Forschungszyklus erfolgreich abgeschlossen!"
+        elif st == "CANCELLED":
+            db_snap["status_text"] = "Forschung vom Benutzer gestoppt."
+        elif st == "ERROR":
+            db_snap["status_text"] = "Fehler im letzten Forschungszyklus."
+        else:
+            db_snap["status_text"] = f"Status: {st}"
+        return db_snap
+
+
+lab_manager = LabRunManager()
+
+
+@app.post("/api/research/sweep/start")
+async def start_research_sweep(req: ResearchSweepRequest):
+    loop = asyncio.get_running_loop()
+    return lab_manager.start_sweep(req.model_dump(), loop)
+
+
+@app.get("/api/research/sweep/latest")
+async def get_latest_research_sweep():
+    snap = lab_manager.get_latest_snapshot()
+    if snap is None:
+        return {
+            "session_id": None,
+            "status": "IDLE",
+            "status_text": "Bereit",
+            "goal_prompt": None,
+            "logs": [],
+            "results": [],
+            "error": None,
+        }
+    return snap
+
+
+@app.post("/api/research/sweep/stop")
+async def stop_research_sweep():
+    return lab_manager.stop_sweep()
+
+
+@app.websocket("/ws/research/sweep")
+async def websocket_sweep(websocket: WebSocket):
+    await websocket.accept()
+    queue = lab_manager.subscribe()
+    watch_task = None
+    try:
+        init_data_raw = await websocket.receive_text()
+        req = json.loads(init_data_raw)
+        loop = asyncio.get_running_loop()
+
+        if req.get("type") != "ATTACH":
+            try:
+                job = lab_manager.start_sweep(req, loop)
+                await websocket.send_json({"type": "SESSION_CREATED", "session_id": job["session_id"]})
+            except HTTPException as he:
+                await websocket.send_json({"type": "ERROR", "error": he.detail})
+                return
+
+        async def _watch_client_commands():
+            try:
+                while True:
+                    msg_raw = await websocket.receive_text()
+                    try:
+                        msg_obj = json.loads(msg_raw)
+                        if isinstance(msg_obj, dict) and msg_obj.get("type") in ("STOP", "CANCEL"):
+                            lab_manager.stop_sweep()
+                            break
+                    except Exception:
+                        pass
+            except WebSocketDisconnect:
+                pass
+            except Exception:
+                pass
+
+        watch_task = asyncio.create_task(_watch_client_commands())
+
+        while True:
+            msg = await queue.get()
+            await websocket.send_json(msg)
+            if msg.get("type") in ("COMPLETED", "CANCELLED", "ERROR"):
+                break
     except WebSocketDisconnect:
-        cancel_event.set()
+        # Client disconnected (e.g. tab switch / reload); background sweep continues!
+        pass
     except Exception as e:
-        cancel_event.set()
         try:
             await websocket.send_json({"type": "ERROR", "error": str(e)})
         except Exception:
             pass
     finally:
-        cancel_event.set()
-        if heartbeat_task is not None and not heartbeat_task.done():
-            heartbeat_task.cancel()
+        lab_manager.unsubscribe(queue)
         if watch_task is not None and not watch_task.done():
             watch_task.cancel()
 
