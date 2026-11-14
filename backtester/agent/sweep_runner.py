@@ -433,8 +433,6 @@ def run_autonomous_sweep(
             execute_backtest_fn=execute_backtest_fn,
         )
         history_results.append(base_summary)
-        if progress_callback:
-            progress_callback({"iteration": 0, "status": "ITERATION_RESULT", "result": copy.deepcopy(base_summary)})
         last_metrics = baseline_metrics
         if baseline_metrics and "error" not in baseline_metrics and base_summary.get("run_id"):
             current_parent_run_id = base_summary["run_id"]
