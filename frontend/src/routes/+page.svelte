@@ -1171,10 +1171,15 @@
 	let maxIterations = $state(3);
 	let isSweeping = $state(false);
 	let sweepStatus = $state('Bereit');
+	let sweepRunStatus = $state<'IDLE' | 'RUNNING' | 'COMPLETED' | 'CANCELLED' | 'ERROR' | 'INTERRUPTED'>('IDLE');
+	let sweepSessionId = $state<string | null>(null);
+	let sweepGoalPrompt = $state<string | null>(null);
+	let sweepStartedAt = $state<string | null>(null);
+	let sweepFinishedAt = $state<string | null>(null);
 	let sweepLogs = $state<any[]>([]);
 	let sweepResults = $state<any[]>([]);
-	let sweepWs = $state<WebSocket | null>(null);
 	let showSweepLogs = $state(false);
+	let sweepPollTimer: ReturnType<typeof setInterval> | null = null;
 
 	type LabBaselineSource = 'studio' | 'saved' | 'preset' | 'experiment';
 	let labBaselineSource = $state<LabBaselineSource>('studio');
@@ -1478,79 +1483,82 @@
 		sweepStatus = `Mutation aus Gen ${r.iteration} als neue Ausgangsbasis gesetzt!`;
 	}
 
-	let sweepStopTimer: ReturnType<typeof setTimeout> | null = null;
-
-	function upsertSweepResult(summary: any) {
-		if (!summary) return;
-		const iterKey = summary.iteration;
-		const idx = sweepResults.findIndex((r) => r.iteration === iterKey);
-		if (idx >= 0) {
-			const updated = [...sweepResults];
-			updated[idx] = summary;
-			sweepResults = updated;
-		} else {
-			sweepResults = [...sweepResults, summary].sort((a, b) => (a.iteration ?? 0) - (b.iteration ?? 0));
+	function stopLabPolling() {
+		if (sweepPollTimer !== null) {
+			clearInterval(sweepPollTimer);
+			sweepPollTimer = null;
 		}
 	}
 
-	function stopSweep() {
-		if (sweepStopTimer) {
-			clearTimeout(sweepStopTimer);
-			sweepStopTimer = null;
+	function startLabPolling() {
+		if (sweepPollTimer !== null) return;
+		sweepPollTimer = setInterval(() => {
+			loadLatestLabRun();
+		}, 1500);
+	}
+
+	function applyLabSnapshot(snap: any) {
+		if (!snap) return;
+		const wasRunning = isSweeping;
+		const nextStatus = (snap.status || 'IDLE') as typeof sweepRunStatus;
+		const nextRunning = nextStatus === 'RUNNING';
+
+		sweepRunStatus = nextStatus;
+		sweepSessionId = snap.session_id || null;
+		sweepGoalPrompt = snap.goal_prompt || null;
+		sweepStartedAt = snap.started_at || null;
+		sweepFinishedAt = snap.finished_at || null;
+		if (snap.status_text) {
+			sweepStatus = snap.status_text;
+		} else if (nextStatus === 'IDLE') {
+			sweepStatus = 'Bereit';
 		}
-		if (sweepWs && sweepWs.readyState === WebSocket.OPEN) {
-			sweepStatus = 'Breche Forschung ab (sichere bisherige Ergebnisse)...';
-			try {
-				sweepWs.send(JSON.stringify({ type: 'STOP' }));
-			} catch (_) {}
-			const wsToClose = sweepWs;
-			sweepStopTimer = setTimeout(() => {
-				sweepStopTimer = null;
-				if (sweepWs === wsToClose) {
-					try {
-						wsToClose.close();
-					} catch (_) {}
-					sweepWs = null;
-				}
-				isSweeping = false;
-				sweepStatus =
-					sweepResults.length > 0
-						? `Forschung vom Benutzer gestoppt (${sweepResults.length} Generation(en) gespeichert).`
-						: 'Forschung vom Benutzer gestoppt (laufender Backtest hatte noch keine Ergebnisse gespeichert).';
+		if (Array.isArray(snap.logs)) {
+			sweepLogs = snap.logs;
+		}
+		if (Array.isArray(snap.results)) {
+			sweepResults = snap.results;
+		}
+
+		isSweeping = nextRunning;
+		if (nextRunning) {
+			startLabPolling();
+		} else {
+			stopLabPolling();
+			if (wasRunning && nextStatus === 'COMPLETED') {
 				loadTopExperiments();
 				loadKnowledgeBase();
-			}, 2000);
-			return;
+			}
 		}
-		if (sweepWs) {
-			try {
-				sweepWs.close();
-			} catch (_) {}
-			sweepWs = null;
-		}
-		isSweeping = false;
-		sweepStatus =
-			sweepResults.length > 0
-				? `Forschung vom Benutzer gestoppt (${sweepResults.length} Generation(en) gespeichert).`
-				: 'Forschung vom Benutzer gestoppt.';
-		loadTopExperiments();
-		loadKnowledgeBase();
 	}
 
-	function startSweepWebSocket() {
-		if (sweepStopTimer) {
-			clearTimeout(sweepStopTimer);
-			sweepStopTimer = null;
+	async function loadLatestLabRun() {
+		try {
+			const res = await fetch('/api/research/sweep/latest');
+			if (!res.ok) return;
+			const snap = await res.json();
+			applyLabSnapshot(snap);
+		} catch (e) {
+			console.warn('Could not load latest lab sweep:', e);
 		}
+	}
+
+	async function stopSweep() {
+		sweepStatus = 'Forschung wird abgebrochen...';
+		try {
+			await fetch('/api/research/sweep/stop', { method: 'POST' });
+		} catch (e) {
+			console.warn('Could not stop sweep:', e);
+		}
+		await loadLatestLabRun();
+	}
+
+	async function startSweepWebSocket() {
 		isSweeping = true;
+		sweepRunStatus = 'RUNNING';
 		sweepLogs = [];
 		sweepResults = [];
-		sweepStatus = 'Initialisiere WebSocket Verbindung...';
-
-		const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-		const wsUrl = `${protocol}//${window.location.host}/ws/research/sweep`;
-		const ws = new WebSocket(wsUrl);
-		sweepWs = ws;
+		sweepStatus = 'Starte Hintergrund-Forschung...';
 
 		const baselineCfg = getEffectiveLabBaseline();
 		const basePayload = {
@@ -1591,119 +1599,36 @@
 			policy_code: baselineCfg.policyCode ? baselineCfg.policyCode : undefined
 		};
 
-		ws.onopen = () => {
-			sweepStatus = 'Verbindung hergestellt. Sende Forschungsauftrag & Ausgangsbasis...';
-			ws.send(
-				JSON.stringify({
+		try {
+			const res = await fetch('/api/research/sweep/start', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({
 					goal_prompt: researchGoal,
 					max_iterations: maxIterations,
 					include_baseline: labIncludeBaseline,
 					focus_areas: labFocusAreas,
 					base_config: basePayload
 				})
-			);
-		};
-
-		ws.onmessage = (event) => {
-			const msg = JSON.parse(event.data);
-			if (msg.type === 'PING' || msg.type === 'SESSION_CREATED') {
+			});
+			if (res.status === 409) {
+				await loadLatestLabRun();
 				return;
 			}
-			if (msg.type === 'PROGRESS') {
-				if (msg.data.status === 'SCOUTING') {
-					sweepStatus = 'Durchsuche Knowledge Base nach relevanten Insights...';
-				} else if (msg.data.status === 'BASELINE_RUN') {
-					sweepStatus = 'Gen 0: Führe Benchmark der Ausgangs-Strategie aus...';
-				} else if (msg.data.status === 'BASELINE_COMPLETED') {
-					sweepStatus = `Gen 0 abgeschlossen (Sharpe: ${msg.data.sharpe?.toFixed(2) ?? '0.00'})! Starte Mutation...`;
-					if (msg.data.summary) {
-						upsertSweepResult(msg.data.summary);
-						loadTopExperiments();
-					}
-				} else if (msg.data.status === 'ITERATION_COMPLETED') {
-					sweepStatus = `Gen ${msg.data.iteration ?? ''} abgeschlossen (Sharpe: ${msg.data.sharpe?.toFixed(2) ?? '0.00'}, ${msg.data.verdict || ''})`;
-					if (msg.data.summary) {
-						upsertSweepResult(msg.data.summary);
-						loadTopExperiments();
-					}
-				} else if (msg.data.status === 'REVIEWING') {
-					sweepStatus = 'Phase 4: Agent führt Session-Review & Heuristik-Gegenprüfung durch...';
-				} else if (msg.data.status === 'CANCELLED') {
-					sweepStatus =
-						sweepResults.length > 0
-							? `Forschung abgebrochen (${sweepResults.length} Generation(en) gespeichert).`
-							: 'Forschung abgebrochen.';
-				} else {
-					sweepStatus = `Gen ${msg.data.iteration ?? ''}: ${msg.data.status || ''} ${msg.data.hypothesis ? '- ' + msg.data.hypothesis : ''}`;
-				}
-				sweepLogs.push(msg.data);
-			} else if (msg.type === 'COMPLETED') {
-				if (sweepStopTimer) {
-					clearTimeout(sweepStopTimer);
-					sweepStopTimer = null;
-				}
-				sweepStatus = 'Forschungszyklus erfolgreich abgeschlossen!';
-				sweepResults = msg.results || [];
+			if (!res.ok) {
+				const errText = await res.text();
+				sweepStatus = `Fehler beim Starten: ${errText}`;
 				isSweeping = false;
-				sweepWs = null;
-				loadTopExperiments();
-				loadKnowledgeBase();
-				ws.close();
-			} else if (msg.type === 'CANCELLED') {
-				if (sweepStopTimer) {
-					clearTimeout(sweepStopTimer);
-					sweepStopTimer = null;
-				}
-				if (Array.isArray(msg.results) && msg.results.length > 0) {
-					sweepResults = msg.results;
-				}
-				sweepStatus =
-					sweepResults.length > 0
-						? `Forschung abgebrochen (${sweepResults.length} Generation(en) gespeichert).`
-						: 'Forschung vom Benutzer abgebrochen.';
-				isSweeping = false;
-				sweepWs = null;
-				loadTopExperiments();
-				loadKnowledgeBase();
-				ws.close();
-			} else if (msg.type === 'ERROR') {
-				if (sweepStopTimer) {
-					clearTimeout(sweepStopTimer);
-					sweepStopTimer = null;
-				}
-				sweepStatus = `Fehler: ${msg.error}`;
-				isSweeping = false;
-				sweepWs = null;
-				ws.close();
+				sweepRunStatus = 'ERROR';
+				return;
 			}
-		};
-
-		ws.onerror = () => {
-			if (sweepStopTimer) {
-				clearTimeout(sweepStopTimer);
-				sweepStopTimer = null;
-			}
-			sweepStatus = `WebSocket Fehler.`;
+			const snap = await res.json();
+			applyLabSnapshot(snap);
+		} catch (e: any) {
+			sweepStatus = `Netzwerkfehler beim Starten: ${e?.message || e}`;
 			isSweeping = false;
-			sweepWs = null;
-		};
-
-		ws.onclose = () => {
-			if (sweepStopTimer) {
-				clearTimeout(sweepStopTimer);
-				sweepStopTimer = null;
-			}
-			if (isSweeping) {
-				isSweeping = false;
-				sweepWs = null;
-				sweepStatus =
-					sweepResults.length > 0
-						? `Verbindung geschlossen (${sweepResults.length} bisherige Generation(en) erhalten).`
-						: 'WebSocket-Verbindung unerwartet geschlossen.';
-				loadTopExperiments();
-				loadKnowledgeBase();
-			}
-		};
+			sweepRunStatus = 'ERROR';
+		}
 	}
 
 	// Experiments Leaderboard State
@@ -2089,6 +2014,8 @@
 			loadTopExperiments();
 		} else if (tab === 'knowledge') {
 			loadKnowledgeBase();
+		} else if (tab === 'lab') {
+			loadLatestLabRun();
 		}
 	}
 
@@ -2137,6 +2064,22 @@
 		loadKnowledgeBase();
 		loadSavedStrategies();
 		loadDataStatus(dataSymbol);
+		loadLatestLabRun();
+
+		const handleVisibilityChange = () => {
+			if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+				loadLatestLabRun();
+			}
+		};
+		if (typeof document !== 'undefined') {
+			document.addEventListener('visibilitychange', handleVisibilityChange);
+		}
+		return () => {
+			stopLabPolling();
+			if (typeof document !== 'undefined') {
+				document.removeEventListener('visibilitychange', handleVisibilityChange);
+			}
+		};
 	});
 
 	async function loadTopExperiments() {
@@ -2653,6 +2596,9 @@
 			>
 				<Sparkles class="h-3.5 w-3.5" />
 				Research Lab
+				{#if isSweeping}
+					<span class="h-2 w-2 rounded-full bg-emerald-400 animate-pulse" title="Forschung läuft im Hintergrund"></span>
+				{/if}
 			</button>
 			<button
 				onclick={() => switchTab('experiments')}
@@ -5230,15 +5176,34 @@
 						</div>
 					</div>
 
-					<!-- Live WebSocket Progress Bar & Status -->
+					<!-- Live Background Run Progress Bar & Status -->
 					<div class="mt-4 rounded-lg bg-slate-950 p-3 border border-slate-800">
-						<div class="flex items-center justify-between text-xs mb-1.5">
-							<span class="font-medium text-slate-400">Live Status:</span>
+						<div class="flex flex-wrap items-center justify-between gap-2 text-xs mb-1.5">
+							<div class="flex items-center gap-2">
+								<span class="font-medium text-slate-400">Live Status:</span>
+								{#if isSweeping}
+									<span class="rounded bg-emerald-500/15 border border-emerald-500/30 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+										Hintergrund-Job aktiv
+									</span>
+								{:else if sweepRunStatus !== 'IDLE'}
+									<span class="rounded bg-slate-800 border border-slate-700 px-1.5 py-0.5 text-[10px] font-semibold text-slate-300">
+										Letzter Run: {sweepRunStatus}
+									</span>
+								{/if}
+								{#if sweepSessionId}
+									<span class="text-[10px] font-mono text-slate-500">{sweepSessionId}</span>
+								{/if}
+							</div>
 							<span class="text-sky-400 font-mono text-[11px]">{sweepStatus}</span>
 						</div>
 						<div class="h-1.5 w-full bg-slate-800 rounded-full overflow-hidden">
-							<div class="h-full bg-sky-500 transition-all duration-300 {isSweeping ? 'w-2/3 animate-pulse' : 'w-full'}"></div>
+							<div class="h-full transition-all duration-300 {isSweeping ? 'bg-sky-500 w-2/3 animate-pulse' : sweepRunStatus === 'ERROR' || sweepRunStatus === 'INTERRUPTED' ? 'bg-rose-500 w-full' : sweepRunStatus === 'CANCELLED' ? 'bg-amber-500 w-full' : 'bg-sky-500 w-full'}"></div>
 						</div>
+						{#if sweepGoalPrompt && sweepRunStatus !== 'IDLE'}
+							<p class="mt-2 text-[11px] text-slate-400 truncate" title={sweepGoalPrompt}>
+								<span class="text-slate-500">Ziel:</span> {sweepGoalPrompt}
+							</p>
+						{/if}
 
 						{#if sweepLogs.length > 0}
 							<div class="mt-2.5 pt-2 border-t border-slate-900 flex items-center justify-between">
@@ -5250,7 +5215,7 @@
 									<Terminal class="h-3 w-3" />
 									<span>{showSweepLogs ? 'Forschungs-Logs verbergen' : `Forschungs-Logs anzeigen (${sweepLogs.length})`}</span>
 								</button>
-								<span class="text-[10px] text-slate-500 font-mono">WebSocket Live</span>
+								<span class="text-[10px] text-slate-500 font-mono">{isSweeping ? 'Live Sync' : 'Abgeschlossen'}</span>
 							</div>
 
 							{#if showSweepLogs}
@@ -5276,7 +5241,11 @@
 						</h3>
 						{#if sweepResults.length > 0}
 							<span class="text-xs font-mono text-slate-400">
-								{sweepResults.length} Generation(en)
+								{#if isSweeping}
+									Zwischenstand: {sweepResults.length} Generation(en)
+								{:else}
+									{sweepResults.length} Generation(en)
+								{/if}
 							</span>
 						{/if}
 					</div>

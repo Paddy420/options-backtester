@@ -819,3 +819,120 @@ class ExperimentStore:
                 "deleted_runs": len(deleted_ids),
                 "deleted_run_ids": deleted_ids,
             }
+
+    def get_latest_lab_session_snapshot(self) -> Optional[Dict[str, Any]]:
+        """Reconstruct the latest Lab session and its runs from SQLite."""
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            sess_row = cursor.execute(
+                """
+                SELECT id, created_at, goal_prompt, model, status,
+                       verified_best_run_id, review_summary, heuristic_overridden
+                FROM sessions
+                WHERE id != 'studio_manual'
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT 1
+                """
+            ).fetchone()
+            if not sess_row:
+                return None
+
+            session_id = sess_row["id"]
+            session_review = None
+            if sess_row["review_summary"]:
+                try:
+                    session_review = json.loads(sess_row["review_summary"])
+                except Exception:
+                    session_review = None
+
+            run_rows = cursor.execute(
+                """
+                SELECT h.id AS hypothesis_id, h.parent_id, h.hypothesis_text, h.economic_rationale,
+                       h.generation, h.kb_hypothesis_id,
+                       sc.config_json, sc.policy_code, sc.strategy_type,
+                       r.id AS run_id, r.cagr, r.max_drawdown_pct, r.sharpe_ratio, r.sortino_ratio,
+                       r.win_rate, r.total_trades, r.is_best_in_session
+                FROM hypotheses h
+                JOIN run_metrics r ON r.hypothesis_id = h.id
+                LEFT JOIN strategy_configs sc ON sc.hypothesis_id = h.id
+                WHERE h.session_id = ?
+                ORDER BY h.generation ASC, r.id ASC
+                """,
+                (session_id,),
+            ).fetchall()
+
+            results: List[Dict[str, Any]] = []
+            for row in run_rows:
+                cfg_dict: Dict[str, Any] = {}
+                if row["config_json"]:
+                    try:
+                        cfg_dict = json.loads(row["config_json"])
+                    except Exception:
+                        cfg_dict = {}
+
+                strat_slug, strat_label = classify_strategy(cfg_dict)
+                if row["strategy_type"]:
+                    strat_slug = row["strategy_type"]
+
+                shock_rows = cursor.execute(
+                    """
+                    SELECT shock_name, start_date, end_date, max_drawdown_pct, return_pct, trades_count
+                    FROM shock_stress_results
+                    WHERE run_id = ?
+                    ORDER BY id ASC
+                    """,
+                    (row["run_id"],),
+                ).fetchall()
+                shock_results = [
+                    {
+                        "shock_name": s["shock_name"],
+                        "start_date": s["start_date"],
+                        "end_date": s["end_date"],
+                        "max_drawdown_pct": s["max_drawdown_pct"],
+                        "return_pct": s["return_pct"],
+                        "trades_count": s["trades_count"],
+                    }
+                    for s in shock_rows
+                ]
+
+                is_baseline = int(row["generation"] or 0) == 0
+                is_best = bool(row["is_best_in_session"]) or (
+                    sess_row["verified_best_run_id"] is not None
+                    and int(row["run_id"]) == int(sess_row["verified_best_run_id"])
+                )
+                item: Dict[str, Any] = {
+                    "iteration": int(row["generation"] or 0),
+                    "hypothesis_id": row["hypothesis_id"],
+                    "kb_hypothesis_id": row["kb_hypothesis_id"],
+                    "run_id": int(row["run_id"]),
+                    "strategy_type": strat_slug,
+                    "strategy_label": strat_label,
+                    "hypothesis": row["hypothesis_text"],
+                    "rationale": row["economic_rationale"] or "",
+                    "sharpe_ratio": row["sharpe_ratio"] or 0.0,
+                    "sortino_ratio": row["sortino_ratio"] or 0.0,
+                    "cagr": row["cagr"] or 0.0,
+                    "max_drawdown_pct": row["max_drawdown_pct"] or 0.0,
+                    "win_rate": row["win_rate"] or 0.0,
+                    "total_trades": int(row["total_trades"] or 0),
+                    "config": cfg_dict,
+                    "policy_code": row["policy_code"],
+                    "policy_synthesized": row["policy_code"] is not None,
+                    "shock_results": shock_results,
+                    "is_baseline": is_baseline,
+                    "is_best_in_session": is_best,
+                }
+                if is_best and session_review is not None:
+                    item["session_review"] = session_review
+                results.append(item)
+
+            return {
+                "session_id": session_id,
+                "status": sess_row["status"] or "COMPLETED",
+                "goal_prompt": sess_row["goal_prompt"],
+                "started_at": sess_row["created_at"],
+                "finished_at": sess_row["created_at"] if (sess_row["status"] or "") != "RUNNING" else None,
+                "results": results,
+                "logs": [],
+                "error": None,
+            }
