@@ -4713,13 +4713,13 @@
 							<tr>
 								<th class="p-2.5 w-8"></th>
 								<th class="p-2.5">Quelle & Strategie</th>
-								<th class="p-2.5">Test-Zeitraum</th>
 								<th class="p-2.5">Run / Setup & Parameter-DNA</th>
 								<th class="p-2.5">Sharpe</th>
 								<th class="p-2.5">CAGR</th>
 								<th class="p-2.5">Max DD</th>
 								<th class="p-2.5">Win Rate</th>
 								<th class="p-2.5">Trades</th>
+								<th class="p-2.5">Test-Zeitraum</th>
 								<th class="p-2.5 text-right">Aktion</th>
 							</tr>
 						</thead>
@@ -4728,6 +4728,8 @@
 								{@const expKey = exp.run_id ?? exp.id ?? exp.hypothesis_id}
 								{@const isExpanded = expandedExpId === expKey}
 								{@const pills = getCoreParamPills(exp)}
+								{@const periodStart = exp.start_date || exp.config?.start_date}
+								{@const periodEnd = exp.end_date || exp.config?.end_date}
 								<tr class="hover:bg-slate-800/40 transition-colors {isExpanded ? 'bg-slate-800/30' : ''}">
 									<!-- Expand / Collapse Toggle -->
 									<td class="p-2 text-center w-8">
@@ -4790,25 +4792,6 @@
 										</div>
 									</td>
 
-									<!-- Test Period (Start to End) -->
-									<td class="p-2.5 font-mono text-[11px] whitespace-nowrap text-slate-300">
-										{#if exp.start_date && exp.end_date}
-											<div class="flex items-center gap-1.5">
-												<span>{exp.start_date}</span>
-												<span class="text-slate-500">&rarr;</span>
-												<span>{exp.end_date}</span>
-											</div>
-										{:else if exp.config?.start_date && exp.config?.end_date}
-											<div class="flex items-center gap-1.5">
-												<span>{exp.config.start_date}</span>
-												<span class="text-slate-500">&rarr;</span>
-												<span>{exp.config.end_date}</span>
-											</div>
-										{:else}
-											<span class="text-slate-500 italic">-</span>
-										{/if}
-									</td>
-
 									<!-- Hypothesis & Core Parameter DNA -->
 									<td class="p-2.5 font-sans min-w-[240px]">
 										<div class="font-medium text-slate-200">{exp.hypothesis_text}</div>
@@ -4836,6 +4819,18 @@
 									<td class="p-2.5 text-rose-400">{exp.max_drawdown_pct?.toFixed(1)}%</td>
 									<td class="p-2.5 text-amber-400">{((exp.win_rate !== undefined && exp.win_rate !== null ? (exp.win_rate > 1 ? exp.win_rate : exp.win_rate * 100) : 0)).toFixed(0)}%</td>
 									<td class="p-2.5 text-slate-300">{exp.total_trades ?? '-'}</td>
+
+									<!-- Test Period (Start to End, two-line) -->
+									<td class="p-2.5 font-mono text-[10px] whitespace-nowrap text-slate-300">
+										{#if periodStart && periodEnd}
+											<div class="flex flex-col leading-tight">
+												<span>{periodStart}</span>
+												<span class="text-slate-400">&rarr; {periodEnd}</span>
+											</div>
+										{:else}
+											<span class="text-slate-500 italic">-</span>
+										{/if}
+									</td>
 
 									<!-- Actions -->
 									<td class="p-2.5 text-right whitespace-nowrap">
