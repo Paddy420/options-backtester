@@ -1181,6 +1181,28 @@
 	let showSweepLogs = $state(false);
 	let sweepPollTimer: ReturnType<typeof setInterval> | null = null;
 
+	// Lab Chat & Continue Research State
+	type LabChatMessage = {
+		id?: number;
+		role: 'user' | 'assistant' | string;
+		text: string;
+		content?: string;
+		suggested_follow_up?: string | null;
+		created_at?: string;
+	};
+	let labChatMessages = $state<LabChatMessage[]>([]);
+	let labChatInput = $state('');
+	let isLabChatLoading = $state(false);
+	let labContinueIterations = $state(3);
+	let labContinueFocus = $state('');
+	let labChatScrollArea = $state<HTMLDivElement | null>(null);
+
+	$effect(() => {
+		if (labChatMessages.length && labChatScrollArea) {
+			labChatScrollArea.scrollTop = labChatScrollArea.scrollHeight;
+		}
+	});
+
 	type LabBaselineSource = 'studio' | 'saved' | 'preset' | 'experiment';
 	let labBaselineSource = $state<LabBaselineSource>('studio');
 	let labSelectedSavedName = $state<string>('');
@@ -1519,6 +1541,16 @@
 		if (Array.isArray(snap.results)) {
 			sweepResults = snap.results;
 		}
+		if (Array.isArray(snap.chat_messages) && !isLabChatLoading) {
+			labChatMessages = snap.chat_messages.map((m: any) => ({
+				id: m.id,
+				role: m.role,
+				text: m.text || m.content || '',
+				content: m.content || m.text || '',
+				suggested_follow_up: m.suggested_follow_up || null,
+				created_at: m.created_at
+			}));
+		}
 
 		isSweeping = nextRunning;
 		if (nextRunning) {
@@ -1558,6 +1590,8 @@
 		sweepRunStatus = 'RUNNING';
 		sweepLogs = [];
 		sweepResults = [];
+		labChatMessages = [];
+		labContinueFocus = '';
 		sweepStatus = 'Starte Hintergrund-Forschung...';
 
 		const baselineCfg = getEffectiveLabBaseline();
@@ -1628,6 +1662,96 @@
 			sweepStatus = `Netzwerkfehler beim Starten: ${e?.message || e}`;
 			isSweeping = false;
 			sweepRunStatus = 'ERROR';
+		}
+	}
+
+	async function continueSweep(customFocus?: string) {
+		if (!sweepSessionId || isSweeping) return;
+		const effectiveFocus = (customFocus !== undefined ? customFocus : labContinueFocus).trim();
+		isSweeping = true;
+		sweepRunStatus = 'RUNNING';
+		sweepStatus = `Setze Forschung fort (+${labContinueIterations} Generationen)...`;
+
+		try {
+			const res = await fetch('/api/research/sweep/continue', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({
+					session_id: sweepSessionId,
+					additional_iterations: labContinueIterations,
+					follow_up_goal: effectiveFocus || null,
+					focus_areas: labFocusAreas
+				})
+			});
+			if (res.status === 409) {
+				await loadLatestLabRun();
+				return;
+			}
+			if (!res.ok) {
+				const errText = await res.text();
+				sweepStatus = `Fehler beim Fortsetzen: ${errText}`;
+				isSweeping = false;
+				return;
+			}
+			labContinueFocus = '';
+			const snap = await res.json();
+			applyLabSnapshot(snap);
+		} catch (e: any) {
+			sweepStatus = `Netzwerkfehler beim Fortsetzen: ${e?.message || e}`;
+			isSweeping = false;
+		}
+	}
+
+	async function sendLabChatMessage(presetMsg?: string) {
+		const rawMsg = presetMsg !== undefined ? presetMsg : labChatInput;
+		const userMsg = rawMsg.trim();
+		if (!userMsg || isLabChatLoading || !sweepSessionId) return;
+
+		if (presetMsg === undefined) {
+			labChatInput = '';
+		}
+		isLabChatLoading = true;
+		labChatMessages.push({ role: 'user', text: userMsg, content: userMsg });
+
+		try {
+			const res = await fetch(`/api/research/sweep/${encodeURIComponent(sweepSessionId)}/chat`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ message: userMsg })
+			});
+			if (!res.ok) {
+				const errText = await res.text();
+				labChatMessages.push({
+					role: 'assistant',
+					text: `⚠️ Fehler beim Senden der Nachricht: ${errText}`
+				});
+			} else {
+				const data = await res.json();
+				if (Array.isArray(data.messages)) {
+					labChatMessages = data.messages.map((m: any) => ({
+						id: m.id,
+						role: m.role,
+						text: m.text || m.content || '',
+						content: m.content || m.text || '',
+						suggested_follow_up: m.suggested_follow_up || null,
+						created_at: m.created_at
+					}));
+				} else if (data.reply) {
+					labChatMessages.push({
+						role: 'assistant',
+						text: data.reply,
+						content: data.reply,
+						suggested_follow_up: data.suggested_follow_up || null
+					});
+				}
+			}
+		} catch (e: any) {
+			labChatMessages.push({
+				role: 'assistant',
+				text: `⚠️ Netzwerkfehler im Labor-Chat: ${e?.message || e}`
+			});
+		} finally {
+			isLabChatLoading = false;
 		}
 	}
 
@@ -5569,6 +5693,209 @@
 						{/if}
 					</div>
 				</div>
+
+				<!-- STEP 4: Weiter forschen & Labor-Chat (Post-Run / Live Session Discussion) -->
+				{#if sweepSessionId && (sweepResults.length > 0 || labChatMessages.length > 0)}
+					<div class="rounded-xl border border-slate-800 bg-slate-900/90 p-4 sm:p-5 shadow-xl space-y-5">
+						<!-- Continue Research Controls -->
+						<div class="rounded-xl border border-emerald-500/30 bg-gradient-to-r from-emerald-950/30 via-slate-950/80 to-sky-950/30 p-3.5 sm:p-4">
+							<div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+								<div class="flex items-center gap-2">
+									<div class="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
+										<RefreshCw class="h-4 w-4 {isSweeping ? 'animate-spin' : ''}" />
+									</div>
+									<div>
+										<h3 class="text-xs font-bold uppercase tracking-wider text-white flex items-center gap-2">
+											<span>4. Weiter forschen (Session nahtlos fortsetzen)</span>
+											<span class="rounded bg-emerald-500/20 px-2 py-0.5 text-[10px] font-mono text-emerald-300 border border-emerald-500/30">
+												{sweepSessionId}
+											</span>
+										</h3>
+										<p class="text-[11px] text-slate-400">
+											Setzt direkt auf den bisherigen {sweepResults.length} Läufen dieser Session auf (ohne neue Baseline, inkl. Deduplizierung & Stammbaum).
+										</p>
+									</div>
+								</div>
+
+								<!-- Iteration Budget Selector for Continue -->
+								<div class="flex items-center gap-1.5 bg-slate-950/90 px-2.5 py-1.5 rounded-lg border border-slate-800">
+									<span class="text-[11px] text-slate-400 font-medium mr-1">Zusätzliche Runs:</span>
+									{#each [1, 3, 5, 8] as count}
+										<button
+											type="button"
+											disabled={isSweeping}
+											onclick={() => (labContinueIterations = count)}
+											class="rounded px-2 py-0.5 text-xs font-mono font-bold transition {labContinueIterations === count ? 'bg-emerald-600 text-white shadow-sm' : 'bg-slate-900 text-slate-400 hover:text-white'} disabled:opacity-50"
+										>
+											+{count}
+										</button>
+									{/each}
+								</div>
+							</div>
+
+							{#if sweepResults.some(r => r.session_review?.next_recommended_hypotheses?.length)}
+								{@const nextHypos = sweepResults.find(r => r.session_review)?.session_review?.next_recommended_hypotheses || []}
+								{#if nextHypos.length > 0}
+									<div class="mb-2.5 flex flex-wrap items-center gap-1.5">
+										<span class="text-[10px] font-semibold uppercase tracking-wider text-indigo-300">Review-Vorschläge:</span>
+										{#each nextHypos as nh}
+											<button
+												type="button"
+												disabled={isSweeping}
+												onclick={() => (labContinueFocus = nh)}
+												class="rounded-md border border-indigo-500/30 bg-indigo-950/40 hover:bg-indigo-900/60 px-2 py-0.5 text-[10px] text-indigo-200 transition text-left truncate max-w-md"
+												title={nh}
+											>
+												+ {nh}
+											</button>
+										{/each}
+									</div>
+								{/if}
+							{/if}
+
+							<div class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+								<input
+									type="text"
+									bind:value={labContinueFocus}
+									disabled={isSweeping}
+									placeholder="Optionaler Fokus für die nächsten Runs (z. B. 'Teste engere Profit Targets bei 45 DTE' oder leer lassen)..."
+									onkeydown={(e) => {
+										if (e.key === 'Enter' && !isSweeping) continueSweep();
+									}}
+									class="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white placeholder-slate-500 focus:border-emerald-500 focus:outline-none disabled:opacity-50"
+								/>
+								<button
+									type="button"
+									disabled={isSweeping}
+									onclick={() => continueSweep()}
+									class="flex items-center justify-center gap-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 px-4 py-2 text-xs font-bold text-white shadow-lg shadow-emerald-950/50 transition whitespace-nowrap"
+								>
+									<Play class="h-3.5 w-3.5" />
+									<span>Weiter forschen (+{labContinueIterations} Runs)</span>
+								</button>
+							</div>
+						</div>
+
+						<!-- Interactive Lab Session Chat -->
+						<div class="rounded-xl border border-slate-800 bg-slate-950/80 overflow-hidden">
+							<div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/70 px-4 py-3">
+								<div class="flex items-center gap-2">
+									<Bot class="h-4 w-4 text-sky-400" />
+									<span class="text-xs font-bold uppercase tracking-wider text-slate-200">
+										Labor-Chat • Diskussion über Ergebnisse & nächste Hypothesen
+									</span>
+								</div>
+								<span class="text-[10px] font-mono text-slate-400">
+									Zugriff auf alle {sweepResults.length} Generationen, Stresstests & Knowledge Base
+								</span>
+							</div>
+
+							<!-- Quick Questions Bar when chat is empty -->
+							{#if labChatMessages.length === 0}
+								<div class="p-3.5 border-b border-slate-900 bg-slate-950/60">
+									<p class="text-[11px] text-slate-400 mb-2">
+										Besprich die Ergebnisse dieser Session direkt mit dem Agenten oder lass dir den nächsten Forschungsschritt empfehlen:
+									</p>
+									<div class="flex flex-wrap gap-1.5">
+										{#each [
+											'Warum hat der beste Run besser abgeschnitten als die anderen Generationen?',
+											'Wo lagen die größten Schwachstellen in den Gauntlet-Stresstests?',
+											'Welche Knowledge-Base-Einträge und offenen Fragen passen zu diesen Ergebnissen?',
+											'Was sollten wir in den nächsten +3 Runs konkret testen?'
+										] as q}
+											<button
+												type="button"
+												disabled={isLabChatLoading}
+												onclick={() => sendLabChatMessage(q)}
+												class="rounded-lg border border-slate-800 bg-slate-900/90 hover:border-sky-500/40 hover:bg-slate-800 px-2.5 py-1.5 text-[11px] text-slate-300 hover:text-white transition text-left"
+											>
+												{q}
+											</button>
+										{/each}
+									</div>
+								</div>
+							{/if}
+
+							<!-- Chat Messages Scroll Area -->
+							<div
+								bind:this={labChatScrollArea}
+								class="max-h-96 overflow-y-auto p-4 space-y-3"
+							>
+								{#each labChatMessages as msg}
+									<div class="flex flex-col {msg.role === 'user' ? 'items-end' : 'items-start'}">
+										<div
+											class="max-w-[90%] sm:max-w-[82%] rounded-xl px-3.5 py-2.5 text-xs leading-relaxed {msg.role === 'user'
+												? 'bg-sky-600 text-white'
+												: 'border border-slate-800 bg-slate-900/90 text-slate-200'}"
+										>
+											<div class="whitespace-pre-wrap break-words">{msg.text}</div>
+
+											{#if msg.role === 'assistant' && msg.suggested_follow_up}
+												<div class="mt-3 pt-2.5 border-t border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-emerald-950/30 -mx-2 -mb-1 p-2.5 rounded-lg border border-emerald-500/20">
+													<div class="text-[11px] text-emerald-200 min-w-0">
+														<span class="font-bold text-emerald-400 uppercase text-[10px] block">Empfohlener Fokus für Weiterforschen:</span>
+														<span class="italic">{msg.suggested_follow_up}</span>
+													</div>
+													<div class="flex items-center gap-1.5 flex-shrink-0">
+														<button
+															type="button"
+															onclick={() => (labContinueFocus = msg.suggested_follow_up || '')}
+															class="rounded bg-slate-800 hover:bg-slate-700 px-2.5 py-1 text-[10px] font-semibold text-emerald-300 border border-emerald-500/30 transition whitespace-nowrap"
+														>
+															In Fokus übernehmen
+														</button>
+														<button
+															type="button"
+															disabled={isSweeping}
+															onclick={() => continueSweep(msg.suggested_follow_up || '')}
+															class="rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 px-2.5 py-1 text-[10px] font-bold text-white transition whitespace-nowrap flex items-center gap-1"
+														>
+															<Play class="h-2.5 w-2.5" />
+															<span>Direkt +{labContinueIterations} Runs</span>
+														</button>
+													</div>
+												</div>
+											{/if}
+										</div>
+									</div>
+								{/each}
+
+								{#if isLabChatLoading}
+									<div class="flex items-center gap-2 text-xs text-sky-400 font-mono py-1">
+										<RefreshCw class="h-3.5 w-3.5 animate-spin" />
+										<span>Agent analysiert Session-Ergebnisse & Knowledge Base...</span>
+									</div>
+								{/if}
+							</div>
+
+							<!-- Chat Input Box -->
+							<div class="border-t border-slate-800 bg-slate-900/60 p-3 flex items-center gap-2">
+								<input
+									type="text"
+									bind:value={labChatInput}
+									disabled={isLabChatLoading}
+									placeholder="Frage den Agenten zu den Generationen, Stresstests oder besprich die nächste Hypothese..."
+									onkeydown={(e) => {
+										if (e.key === 'Enter' && !e.shiftKey) {
+											e.preventDefault();
+											sendLabChatMessage();
+										}
+									}}
+									class="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white placeholder-slate-500 focus:border-sky-500 focus:outline-none disabled:opacity-50"
+								/>
+								<button
+									type="button"
+									disabled={isLabChatLoading || !labChatInput.trim()}
+									onclick={() => sendLabChatMessage()}
+									class="flex items-center justify-center gap-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-50 px-3.5 py-2 text-xs font-bold text-white transition"
+								>
+									<Send class="h-3.5 w-3.5" />
+									<span class="hidden sm:inline">Fragen</span>
+								</button>
+							</div>
+						</div>
+					</div>
+				{/if}
 			</div>
 		{:else if activeTab === 'experiments'}
 			<!-- Tab 3: Leaderboard & SQLite Store -->

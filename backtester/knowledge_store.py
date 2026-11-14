@@ -1064,14 +1064,15 @@ class KnowledgeStore:
         self,
         strategy: str,
         focus_areas: Optional[List[str]] = None,
-        max_detailed_files: int = 4,
-        max_index_chars: int = 6000,
+        max_detailed_files: int = 6,
+        max_index_chars: int = 12000,
     ) -> Dict[str, Any]:
         """
         Phase 1 Retrieval for Agent Sweep:
         Reads only the deep `_index.md` files for the relevant domains of `strategy` (and `_global`),
-        and loads full markdown bodies of top priority open/contradicted hypotheses so the agent
-        never repeats dead ends and continues open loops seamlessly.
+        plus any cross-referenced `related_strategies` entries, and loads full markdown bodies of
+        top priority open/contradicted hypotheses so the agent never repeats dead ends and continues
+        open loops seamlessly.
         """
         domains = self.map_focus_areas_to_domains(focus_areas)
         index_snippets: List[str] = []
@@ -1090,6 +1091,28 @@ class KnowledgeStore:
                         if idx_md:
                             index_snippets.append(idx_md.strip())
 
+        # Include cross-strategy entries tagged via `related_strategies`
+        cross_entries = [
+            e for e in all_entries
+            if e["strategy"] not in (strategy, "_global")
+            and strategy in (e.get("related_strategies") or [])
+            and (e["primary_domain"] in domains or any(sd in domains for sd in (e.get("secondary_domains") or [])))
+        ]
+        if cross_entries:
+            cross_lines = [f"# Cross-Strategy Related Knowledge (applicable to {strategy})"]
+            for ce in cross_entries:
+                ce_id = ce.get("id", "?")
+                ce_bucket = ce.get("bucket", "OPEN")
+                ce_strat = ce.get("strategy", "")
+                ce_dom = ce.get("primary_domain", "")
+                ce_title = ce.get("title", "")
+                ce_finding = ce.get("key_finding") or ce.get("failure_reason") or ce.get("boundary_conditions") or ""
+                line = f"- **[{ce_id}]** ({ce_bucket} | from `{ce_strat}/{ce_dom}`): {ce_title}"
+                if ce_finding:
+                    line += f" — *{ce_finding}*"
+                cross_lines.append(line)
+            index_snippets.append("\n".join(cross_lines))
+
         # Automatically select top relevant entries (prioritizing Dead Ends & Open Explorations)
         matching_entries = self.search_entries(strategy=strategy, include_global=True)
         filtered_entries = [
@@ -1097,8 +1120,6 @@ class KnowledgeStore:
             if e["primary_domain"] in domains or any(sd in domains for sd in (e.get("secondary_domains") or []))
         ]
 
-        # Sort neutrally by entry ID so SUPPORTED, OPEN, and CONTRADICTED are treated equally
-        filtered_entries.sort(key=lambda x: str(x.get("id", "")))
         selected_details = filtered_entries[:max_detailed_files] if max_detailed_files > 0 else []
         deep_indexes_md = "\n\n---\n\n".join(index_snippets) if index_snippets else "No prior knowledge entries recorded for these domains yet."
         if max_index_chars > 0 and len(deep_indexes_md) > max_index_chars:
