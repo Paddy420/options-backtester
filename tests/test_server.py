@@ -1,6 +1,10 @@
+import os
+import tempfile
 import unittest
+from unittest.mock import patch
 import base64
 from fastapi.testclient import TestClient
+from backtester.experiment_store import ExperimentStore
 from server.main import app
 from server.auth import (
     BASIC_AUTH_USER,
@@ -320,6 +324,57 @@ class SimpleExit:
         self.assertEqual(len(matching), 1)
         self.assertEqual(len(matching[0]["shock_results"]), 2)
         self.assertEqual(matching[0]["shock_results"][1]["max_drawdown_pct"], -14.2)
+
+    def test_delete_and_prune_zero_trade_endpoints(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_store = ExperimentStore(db_path=os.path.join(tmpdir, "test_prune_api.db"))
+            s_id = tmp_store.create_session("API Prune Test")
+            h_zero = tmp_store.save_hypothesis(s_id, "Zero API Run", generation=1)
+            h_valid1 = tmp_store.save_hypothesis(s_id, "Valid API Run 1", generation=2)
+            h_valid2 = tmp_store.save_hypothesis(s_id, "Valid API Run 2", generation=3)
+
+            r_zero = tmp_store.save_run_result(
+                hypothesis_id=h_zero,
+                config_dict={"symbol": "SPX", "dte": 30},
+                policy_code=None,
+                metrics={"sharpe_ratio": 0.0, "total_trades": 0},
+                closed_trades=[]
+            )
+            r_valid1 = tmp_store.save_run_result(
+                hypothesis_id=h_valid1,
+                config_dict={"symbol": "SPX", "dte": 45},
+                policy_code=None,
+                metrics={"sharpe_ratio": 1.1, "total_trades": 5},
+                closed_trades=[]
+            )
+            r_valid2 = tmp_store.save_run_result(
+                hypothesis_id=h_valid2,
+                config_dict={"symbol": "SPX", "dte": 60},
+                policy_code=None,
+                metrics={"sharpe_ratio": 1.4, "total_trades": 9},
+                closed_trades=[]
+            )
+
+            with patch("server.main.store", tmp_store):
+                prune_resp = self.auth_client.post("/api/experiments/prune-zero-trades")
+                self.assertEqual(prune_resp.status_code, 200)
+                self.assertEqual(prune_resp.json()["status"], "SUCCESS")
+                self.assertEqual(prune_resp.json()["deleted_runs"], 1)
+                self.assertEqual(prune_resp.json()["deleted_run_ids"], [r_zero])
+
+                top_resp = self.auth_client.get("/api/experiments/top?limit=50")
+                self.assertEqual(top_resp.status_code, 200)
+                self.assertEqual({r["run_id"] for r in top_resp.json()}, {r_valid1, r_valid2})
+
+                del_resp = self.auth_client.delete(f"/api/experiments/{r_valid1}")
+                self.assertEqual(del_resp.status_code, 200)
+                self.assertEqual(del_resp.json(), {"status": "DELETED", "run_id": r_valid1})
+
+                missing_resp = self.auth_client.delete(f"/api/experiments/{r_valid1}")
+                self.assertEqual(missing_resp.status_code, 404)
+
+                top_after = self.auth_client.get("/api/experiments/top?limit=50").json()
+                self.assertEqual([r["run_id"] for r in top_after], [r_valid2])
 
 
 if __name__ == "__main__":

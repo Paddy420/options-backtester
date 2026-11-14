@@ -746,3 +746,76 @@ class ExperimentStore:
                 current_id = row_dict.get("parent_id")
         lineage.reverse()
         return lineage
+
+    def _delete_runs_by_ids(self, cursor: sqlite3.Cursor, run_ids: List[int]) -> List[int]:
+        """Delete specific runs and clean up orphaned configs/hypotheses safely."""
+        if not run_ids:
+            return []
+
+        placeholders = ",".join("?" for _ in run_ids)
+        rows = cursor.execute(
+            f"SELECT id, hypothesis_id FROM run_metrics WHERE id IN ({placeholders})",
+            tuple(run_ids),
+        ).fetchall()
+        if not rows:
+            return []
+
+        found_run_ids = [int(r["id"]) for r in rows]
+        candidate_hypo_ids = sorted({r["hypothesis_id"] for r in rows if r["hypothesis_id"]})
+        found_placeholders = ",".join("?" for _ in found_run_ids)
+
+        cursor.execute(
+            f"DELETE FROM trade_summaries WHERE run_id IN ({found_placeholders})",
+            tuple(found_run_ids),
+        )
+        cursor.execute(
+            f"DELETE FROM shock_stress_results WHERE run_id IN ({found_placeholders})",
+            tuple(found_run_ids),
+        )
+        cursor.execute(
+            f"UPDATE sessions SET verified_best_run_id = NULL WHERE verified_best_run_id IN ({found_placeholders})",
+            tuple(found_run_ids),
+        )
+        cursor.execute(
+            f"DELETE FROM run_metrics WHERE id IN ({found_placeholders})",
+            tuple(found_run_ids),
+        )
+
+        # Clean up hypotheses & configs only if no other runs or child hypotheses reference them
+        for hypo_id in candidate_hypo_ids:
+            has_runs = cursor.execute(
+                "SELECT 1 FROM run_metrics WHERE hypothesis_id = ? LIMIT 1",
+                (hypo_id,),
+            ).fetchone()
+            has_children = cursor.execute(
+                "SELECT 1 FROM hypotheses WHERE parent_id = ? LIMIT 1",
+                (hypo_id,),
+            ).fetchone()
+            if not has_runs and not has_children:
+                cursor.execute("DELETE FROM strategy_configs WHERE hypothesis_id = ?", (hypo_id,))
+                cursor.execute("DELETE FROM hypotheses WHERE id = ?", (hypo_id,))
+
+        return found_run_ids
+
+    def delete_run(self, run_id: int) -> bool:
+        """Delete a single experiment run by run_id without touching unrelated runs."""
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            deleted = self._delete_runs_by_ids(cursor, [run_id])
+            conn.commit()
+            return len(deleted) > 0
+
+    def prune_zero_trade_runs(self) -> Dict[str, Any]:
+        """Delete only runs with 0 trades (COALESCE(total_trades, 0) = 0)."""
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            rows = cursor.execute(
+                "SELECT id FROM run_metrics WHERE COALESCE(total_trades, 0) = 0 ORDER BY id ASC"
+            ).fetchall()
+            target_ids = [int(r["id"]) for r in rows]
+            deleted_ids = self._delete_runs_by_ids(cursor, target_ids)
+            conn.commit()
+            return {
+                "deleted_runs": len(deleted_ids),
+                "deleted_run_ids": deleted_ids,
+            }

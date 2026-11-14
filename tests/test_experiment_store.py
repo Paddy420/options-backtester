@@ -461,5 +461,71 @@ class TestExperimentStoreAndStress(unittest.TestCase):
         self.assertEqual(len(top), 1)
         self.assertEqual(top[0]["hypothesis_id"], h_valid)
 
+    def test_delete_run_and_prune_zero_trade_runs_preserve_other_data(self):
+        s_id = self.store.create_session("Prune Isolation Test")
+        h_parent_zero = self.store.save_hypothesis(s_id, "Zero Parent", generation=1)
+        h_child_valid = self.store.save_hypothesis(s_id, "Valid Child", parent_id=h_parent_zero, generation=2)
+        h_zero_leaf = self.store.save_hypothesis(s_id, "Zero Leaf", generation=3)
+        h_valid_leaf = self.store.save_hypothesis(s_id, "Valid Leaf", generation=4)
+
+        r_parent_zero = self.store.save_run_result(
+            hypothesis_id=h_parent_zero,
+            config_dict={"symbol": "SPX", "dte": 30},
+            policy_code=None,
+            metrics={"sharpe_ratio": 0.0, "total_trades": 0},
+            closed_trades=[]
+        )
+        r_child_valid = self.store.save_run_result(
+            hypothesis_id=h_child_valid,
+            config_dict={"symbol": "SPX", "dte": 45},
+            policy_code=None,
+            metrics={"sharpe_ratio": 1.2, "total_trades": 15},
+            closed_trades=[MockTradeSummary("T1", 250)],
+            shock_results=[{"shock_name": "COVID", "start_date": "2020-02-19", "end_date": "2020-03-23", "max_drawdown_pct": -12.0, "return_pct": -5.0, "trades_count": 3}]
+        )
+        r_zero_leaf = self.store.save_run_result(
+            hypothesis_id=h_zero_leaf,
+            config_dict={"symbol": "SPX", "dte": 60},
+            policy_code=None,
+            metrics={"sharpe_ratio": 0.0, "total_trades": 0},
+            closed_trades=[]
+        )
+        r_valid_leaf = self.store.save_run_result(
+            hypothesis_id=h_valid_leaf,
+            config_dict={"symbol": "SPX", "dte": 75},
+            policy_code=None,
+            metrics={"sharpe_ratio": 0.9, "total_trades": 8},
+            closed_trades=[MockTradeSummary("T2", 120)]
+        )
+
+        # Prune zero-trade runs
+        prune_res = self.store.prune_zero_trade_runs()
+        self.assertEqual(prune_res["deleted_runs"], 2)
+        self.assertEqual(sorted(prune_res["deleted_run_ids"]), sorted([r_parent_zero, r_zero_leaf]))
+
+        # Verify valid runs and their child tables are completely intact
+        with self.store._get_connection() as conn:
+            remaining_runs = [r["id"] for r in conn.execute("SELECT id FROM run_metrics ORDER BY id").fetchall()]
+            self.assertEqual(remaining_runs, [r_child_valid, r_valid_leaf])
+
+            # Parent hypothesis with child must still exist for lineage integrity; leaf zero-trade hypothesis should be removed
+            remaining_hypos = {r["id"] for r in conn.execute("SELECT id FROM hypotheses").fetchall()}
+            self.assertIn(h_parent_zero, remaining_hypos)
+            self.assertIn(h_child_valid, remaining_hypos)
+            self.assertIn(h_valid_leaf, remaining_hypos)
+            self.assertNotIn(h_zero_leaf, remaining_hypos)
+
+            # Shock results and trade summaries for valid child run must remain
+            shock_cnt = conn.execute("SELECT COUNT(*) FROM shock_stress_results WHERE run_id = ?", (r_child_valid,)).fetchone()[0]
+            trade_cnt = conn.execute("SELECT COUNT(*) FROM trade_summaries WHERE run_id = ?", (r_child_valid,)).fetchone()[0]
+            self.assertEqual(shock_cnt, 1)
+            self.assertEqual(trade_cnt, 1)
+
+        # Delete a single valid run by ID and verify the other valid run remains untouched
+        self.assertTrue(self.store.delete_run(r_valid_leaf))
+        self.assertFalse(self.store.delete_run(999999))
+        top = self.store.get_top_hypotheses(limit=10)
+        self.assertEqual([r["run_id"] for r in top], [r_child_valid])
+
 if __name__ == "__main__":
     unittest.main()

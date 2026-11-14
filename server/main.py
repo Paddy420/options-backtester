@@ -557,6 +557,18 @@ def mark_experiment_best(run_id: int):
 def get_lineage(hypothesis_id: str):
     return store.get_hypothesis_lineage(hypothesis_id)
 
+@app.delete("/api/experiments/{run_id}")
+def delete_experiment_run(run_id: int):
+    deleted = store.delete_run(run_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
+    return {"status": "DELETED", "run_id": run_id}
+
+@app.post("/api/experiments/prune-zero-trades")
+def prune_zero_trade_experiments():
+    result = store.prune_zero_trade_runs()
+    return {"status": "SUCCESS", **result}
+
 # ---------------------------------------------------------------------------
 # Historical Data Management & ThetaData Merge Endpoints
 # ---------------------------------------------------------------------------
