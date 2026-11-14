@@ -107,9 +107,9 @@
 	let rollMaxTargetDte = $state<number>(14);
 	let useMinRollPremium = $state(false);
 	let rollMinPremium = $state<number>(0.00);
+	let additionalRollRules = $state<any[]>([]);
 
-	function buildRollRules(): any[] {
-		if (!useRolling) return [];
+	function buildPrimaryRollRule(): any {
 		const rule: any = {
 			trigger_event: rollTrigger,
 			roll_action: rollAction,
@@ -135,7 +135,20 @@
 		if (useMinRollPremium) {
 			rule.min_roll_premium = Number(rollMinPremium);
 		}
-		return [rule];
+		return rule;
+	}
+
+	function buildRollRules(): any[] {
+		if (!useRolling) return [];
+		return [buildPrimaryRollRule(), ...additionalRollRules.map((r) => ({ ...r }))];
+	}
+
+	function appendCurrentRuleAsAdditional() {
+		additionalRollRules = [...additionalRollRules, buildPrimaryRollRule()];
+	}
+
+	function removeAdditionalRollRule(idx: number) {
+		additionalRollRules = additionalRollRules.filter((_, i) => i !== idx);
 	}
 
 	function applyRollRulesFromConfig(rollRules: any[]) {
@@ -147,7 +160,7 @@
 			rollKeepExpiration = Boolean(r.keep_expiration);
 
 			if (rollTrigger === 'PROFIT' || rollTrigger === 'LOSS') {
-				rollTriggerVal = r.trigger_value !== undefined ? Math.round(r.trigger_value * 100) : (rollTrigger === 'PROFIT' ? 50 : 200);
+				rollTriggerVal = r.trigger_value !== undefined && r.trigger_value !== null ? Math.round(r.trigger_value * 100) : (rollTrigger === 'PROFIT' ? 50 : 200);
 			} else if (rollTrigger === 'DTE') {
 				rollTriggerVal = r.trigger_value ?? 21;
 			} else if (rollTrigger === 'DELTA') {
@@ -169,10 +182,13 @@
 			if (r.max_target_dte) rollMaxTargetDte = r.max_target_dte;
 
 			useMinRollPremium = r.min_roll_premium !== undefined && r.min_roll_premium !== null;
-			if (r.min_roll_premium) rollMinPremium = r.min_roll_premium;
+			if (r.min_roll_premium !== undefined && r.min_roll_premium !== null) rollMinPremium = r.min_roll_premium;
+
+			additionalRollRules = rollRules.slice(1).map((item) => ({ ...item }));
 		} else {
 			useRolling = false;
 			rollTriggerRule = '';
+			additionalRollRules = [];
 		}
 	}
 
@@ -212,12 +228,154 @@
 		isSaveModalOpen = true;
 	}
 
+	const DEFAULT_SYMBOLS = [
+		{ code: 'SPX', label: 'SPX (S&P 500 Index)' },
+		{ code: 'QQQ', label: 'QQQ (Nasdaq 100)' },
+		{ code: 'SPY', label: 'SPY (S&P 500 ETF)' },
+		{ code: 'NDX', label: 'NDX (Nasdaq 100 Index)' },
+		{ code: 'RUT', label: 'RUT (Russell 2000)' }
+	];
+
+	function inferSymbolFromConfig(cfg: any): string | null {
+		if (!cfg || typeof cfg !== 'object') return null;
+		if (typeof cfg.symbol === 'string' && cfg.symbol.trim()) {
+			return cfg.symbol.trim().toUpperCase();
+		}
+		if (typeof cfg.options_dir === 'string' && cfg.options_dir.trim()) {
+			const parts = cfg.options_dir.replace(/\\/g, '/').split('/').filter((p: string) => p && p !== 'parquet');
+			if (parts.length > 0) return parts[parts.length - 1].toUpperCase();
+		}
+		return null;
+	}
+
+	function serializeLegsForConfig(rawLegs: any[]): any[] {
+		return (rawLegs || []).map((leg, idx) => {
+			const obj: any = {
+				action: leg.action || 'BUY',
+				option_type: leg.option_type || 'P',
+				target_dte: Number(leg.target_dte ?? 30),
+				contracts: Math.max(1, Number(leg.contracts ?? 1))
+			};
+			if (idx === 0 || leg.mode === 'DELTA' || leg.strike_offset === undefined || leg.strike_offset === null) {
+				obj.target_delta = Number(leg.target_delta ?? 0.20);
+				obj.strike_offset = null;
+			} else {
+				obj.strike_offset = Number(leg.strike_offset);
+				obj.target_delta = null;
+			}
+			return obj;
+		});
+	}
+
+	function parseOptionalFloat(v: any): number | null {
+		if (v === '' || v === null || v === undefined) return null;
+		const n = Number(v);
+		return Number.isFinite(n) ? n : null;
+	}
+
+	function serializeStudioEntryFilters() {
+		return {
+			weekdays: $state.snapshot(weekdays),
+			min_underlying_price: parseOptionalFloat(minUnderlyingPrice),
+			sma_period: Math.max(1, Number(smaPeriod) || 50),
+			atr_period: Math.max(1, Number(atrPeriod) || 14),
+			distance_to_sma_atr_min: parseOptionalFloat(distanceToSmaAtrMin),
+			distance_to_sma_atr_max: parseOptionalFloat(distanceToSmaAtrMax),
+			min_entry_premium: parseOptionalFloat(minEntryPremium),
+			custom_entry_rules: customEntryRulesText.split('\n').map((s) => s.trim()).filter(Boolean)
+		};
+	}
+
+	function serializeStudioExitRules() {
+		return {
+			profit_target_pct: parseOptionalFloat(profitTargetPct),
+			stop_loss_pct: parseOptionalFloat(stopLossPct),
+			dte_limit: dteLimit === null || dteLimit === undefined ? null : Math.max(0, Number(dteLimit)),
+			custom_exit_rules: customExitRulesText.split('\n').map((s) => s.trim()).filter(Boolean)
+		};
+	}
+
+	function applyConfigObjectToStudio(cfg: any, options: { resetMissingAdvanced?: boolean } = {}) {
+		if (!cfg || typeof cfg !== 'object') return;
+		const sym = inferSymbolFromConfig(cfg);
+		if (sym) onSymbolChange(sym);
+
+		if (cfg.start_date) startDate = cfg.start_date;
+		if (cfg.end_date) endDate = cfg.end_date;
+		if (cfg.initial_capital !== undefined && cfg.initial_capital !== null) initialCapital = cfg.initial_capital;
+		if (cfg.slippage !== undefined && cfg.slippage !== null) slippage = cfg.slippage;
+		if (cfg.sizing_mode) sizingMode = cfg.sizing_mode;
+		if (cfg.risk_pct !== undefined && cfg.risk_pct !== null) riskPct = cfg.risk_pct;
+		if (cfg.fixed_contracts !== undefined && cfg.fixed_contracts !== null) {
+			fixedContracts = cfg.fixed_contracts;
+		} else if (cfg.legs && Array.isArray(cfg.legs) && cfg.legs.length > 0 && cfg.legs[0]?.contracts) {
+			fixedContracts = Number(cfg.legs[0].contracts) || 1;
+		}
+		if (cfg.margin_mode) marginMode = cfg.margin_mode;
+		if (cfg.max_margin_usage_pct !== undefined && cfg.max_margin_usage_pct !== null) maxMarginUsagePct = cfg.max_margin_usage_pct;
+		if (cfg.earn_interest !== undefined && cfg.earn_interest !== null) earnInterest = Boolean(cfg.earn_interest);
+		if (cfg.sharpe_frequency) {
+			sharpeFrequency = cfg.sharpe_frequency;
+		} else if (options.resetMissingAdvanced) {
+			sharpeFrequency = 'DAILY';
+		}
+		if (cfg.close_open_trades_on_end !== undefined && cfg.close_open_trades_on_end !== null) {
+			closeOpenTradesOnEnd = Boolean(cfg.close_open_trades_on_end);
+		} else if (options.resetMissingAdvanced) {
+			closeOpenTradesOnEnd = false;
+		}
+
+		if (cfg.legs && Array.isArray(cfg.legs) && cfg.legs.length > 0) {
+			legs = cfg.legs.map((l: any, i: number) => ({
+				action: l.action || 'BUY',
+				option_type: l.option_type || 'P',
+				mode: (i > 0 && l.strike_offset !== undefined && l.strike_offset !== null) ? 'OFFSET' : 'DELTA',
+				target_delta: l.target_delta ?? 0.20,
+				strike_offset: l.strike_offset ?? (l.option_type === 'C' ? 25 : -25),
+				target_dte: l.target_dte ?? 30,
+				contracts: l.contracts ?? 1
+			}));
+		}
+
+		const ef = cfg.entry_filters || {};
+		if (ef.weekdays) weekdays = [...ef.weekdays];
+		customEntryRulesText = Array.isArray(ef.custom_entry_rules) ? ef.custom_entry_rules.join('\n') : '';
+		minUnderlyingPrice = ef.min_underlying_price ?? (options.resetMissingAdvanced ? null : minUnderlyingPrice);
+		minEntryPremium = ef.min_entry_premium ?? (options.resetMissingAdvanced ? null : minEntryPremium);
+		smaPeriod = ef.sma_period ?? (options.resetMissingAdvanced ? 50 : smaPeriod);
+		atrPeriod = ef.atr_period ?? (options.resetMissingAdvanced ? 14 : atrPeriod);
+		distanceToSmaAtrMin = ef.distance_to_sma_atr_min ?? (options.resetMissingAdvanced ? null : distanceToSmaAtrMin);
+		distanceToSmaAtrMax = ef.distance_to_sma_atr_max ?? (options.resetMissingAdvanced ? null : distanceToSmaAtrMax);
+
+		const er = cfg.exit_rules || {};
+		if (er.profit_target_pct !== undefined) profitTargetPct = er.profit_target_pct;
+		if (er.stop_loss_pct !== undefined) stopLossPct = er.stop_loss_pct;
+		if (er.dte_limit !== undefined) dteLimit = er.dte_limit;
+		customExitRulesText = Array.isArray(er.custom_exit_rules) ? er.custom_exit_rules.join('\n') : '';
+
+		applyRollRulesFromConfig(cfg.roll_rules);
+
+		if (
+			minUnderlyingPrice !== null ||
+			minEntryPremium !== null ||
+			smaPeriod !== 50 ||
+			atrPeriod !== 14 ||
+			distanceToSmaAtrMin !== null ||
+			distanceToSmaAtrMax !== null ||
+			sharpeFrequency !== 'DAILY' ||
+			closeOpenTradesOnEnd
+		) {
+			showAdvancedConfig = true;
+		}
+	}
+
 	async function saveCurrentStrategy() {
 		if (!newStrategyName.trim() || isSavingStrategy) return;
 		isSavingStrategy = true;
 		const stratName = newStrategyName.trim();
+		const currentSymbol = dataSymbol || 'SPX';
 		const strategyData = strategyToSaveOverride ? { ...strategyToSaveOverride } : {
-			symbol: 'SPX',
+			symbol: currentSymbol,
 			start_date: startDate,
 			end_date: endDate,
 			initial_capital: initialCapital,
@@ -228,24 +386,11 @@
 			margin_mode: marginMode,
 			max_margin_usage_pct: maxMarginUsagePct,
 			earn_interest: earnInterest,
-			legs: legs.map((leg, idx) => ({
-				action: leg.action,
-				option_type: leg.option_type,
-				target_dte: leg.target_dte,
-				contracts: leg.contracts,
-				target_delta: (idx === 0 || leg.mode === 'DELTA' || leg.strike_offset === undefined) ? leg.target_delta : null,
-				strike_offset: (idx > 0 && leg.mode === 'OFFSET') ? leg.strike_offset : null
-			})),
-			entry_filters: {
-				weekdays: weekdays,
-				custom_entry_rules: customEntryRulesText.split('\n').map((s) => s.trim()).filter(Boolean)
-			},
-			exit_rules: {
-				profit_target_pct: profitTargetPct,
-				stop_loss_pct: stopLossPct,
-				dte_limit: dteLimit,
-				custom_exit_rules: customExitRulesText.split('\n').map((s) => s.trim()).filter(Boolean)
-			},
+			sharpe_frequency: sharpeFrequency,
+			close_open_trades_on_end: closeOpenTradesOnEnd,
+			legs: serializeLegsForConfig(legs),
+			entry_filters: serializeStudioEntryFilters(),
+			exit_rules: serializeStudioExitRules(),
 			roll_rules: buildRollRules(),
 			policy_code: policyCode.trim() ? policyCode.trim() : undefined
 		};
@@ -306,46 +451,7 @@
 		selectedSavedStrategy = name;
 		selectedPreset = 'CUSTOM';
 
-		if (strat.start_date) startDate = strat.start_date;
-		if (strat.end_date) endDate = strat.end_date;
-		if (strat.initial_capital) initialCapital = strat.initial_capital;
-		if (strat.slippage !== undefined) slippage = strat.slippage;
-		if (strat.sizing_mode) sizingMode = strat.sizing_mode;
-		if (strat.risk_pct !== undefined) riskPct = strat.risk_pct;
-		if (strat.fixed_contracts !== undefined) fixedContracts = strat.fixed_contracts;
-		if (strat.margin_mode) marginMode = strat.margin_mode;
-		if (strat.max_margin_usage_pct !== undefined) maxMarginUsagePct = strat.max_margin_usage_pct;
-		if (strat.earn_interest !== undefined) earnInterest = strat.earn_interest;
-
-		if (strat.legs && Array.isArray(strat.legs) && strat.legs.length > 0) {
-			legs = strat.legs.map((l: any, i: number) => ({
-				action: l.action || 'BUY',
-				option_type: l.option_type || 'P',
-				mode: (i > 0 && l.strike_offset !== undefined && l.strike_offset !== null) ? 'OFFSET' : 'DELTA',
-				target_delta: l.target_delta ?? 0.20,
-				strike_offset: l.strike_offset ?? (l.option_type === 'C' ? 25 : -25),
-				target_dte: l.target_dte ?? 30,
-				contracts: l.contracts ?? 1
-			}));
-		}
-
-		if (strat.entry_filters?.weekdays) weekdays = strat.entry_filters.weekdays;
-		if (strat.entry_filters?.custom_entry_rules) {
-			customEntryRulesText = strat.entry_filters.custom_entry_rules.join('\n');
-		} else {
-			customEntryRulesText = '';
-		}
-
-		if (strat.exit_rules?.profit_target_pct !== undefined) profitTargetPct = strat.exit_rules.profit_target_pct;
-		if (strat.exit_rules?.stop_loss_pct !== undefined) stopLossPct = strat.exit_rules.stop_loss_pct;
-		if (strat.exit_rules?.dte_limit !== undefined) dteLimit = strat.exit_rules.dte_limit;
-		if (strat.exit_rules?.custom_exit_rules) {
-			customExitRulesText = strat.exit_rules.custom_exit_rules.join('\n');
-		} else {
-			customExitRulesText = '';
-		}
-
-		applyRollRulesFromConfig(strat.roll_rules);
+		applyConfigObjectToStudio(strat, { resetMissingAdvanced: true });
 
 		if (strat.policy_code) {
 			policyCode = strat.policy_code;
@@ -433,9 +539,18 @@
 	let marginMode = $state<'REG_T' | 'CASH_SECURED'>('REG_T');
 	let maxMarginUsagePct = $state(1.0);
 	let earnInterest = $state(true);
+	let sharpeFrequency = $state<'DAILY' | 'WEEKLY' | 'MONTHLY'>('DAILY');
+	let closeOpenTradesOnEnd = $state(false);
+	let showAdvancedConfig = $state(false);
 
 	// Entry Filters & Timing
 	let weekdays = $state<number[]>([0, 2, 4]); // 0=Mo, 1=Di, 2=Mi, 3=Do, 4=Fr
+	let minUnderlyingPrice = $state<number | null>(null);
+	let minEntryPremium = $state<number | null>(null);
+	let smaPeriod = $state<number>(50);
+	let atrPeriod = $state<number>(14);
+	let distanceToSmaAtrMin = $state<number | null>(null);
+	let distanceToSmaAtrMax = $state<number | null>(null);
 	const weekdayLabels = [
 		{ id: 0, label: 'Mo' },
 		{ id: 1, label: 'Di' },
@@ -455,9 +570,9 @@
 	}
 
 	// Exit Rules & Risk Management
-	let profitTargetPct = $state(0.50);
-	let stopLossPct = $state(2.00);
-	let dteLimit = $state(2);
+	let profitTargetPct = $state<number | null>(0.50);
+	let stopLossPct = $state<number | null>(2.00);
+	let dteLimit = $state<number | null>(2);
 
 	// Custom Rules (Simple indicator expressions for Entry and Exit)
 	let customEntryRulesText = $state('');
@@ -570,6 +685,11 @@
 		};
 		const newModified: Record<string, { oldValue: any; newValue: any }> = {};
 
+		if (suggested.symbol !== undefined && String(suggested.symbol).trim()) {
+			const nextSym = String(suggested.symbol).trim().toUpperCase();
+			newModified['Symbol'] = { oldValue: dataSymbol, newValue: nextSym };
+			onSymbolChange(nextSym);
+		}
 		if (suggested.start_date !== undefined) {
 			newModified['Startdatum'] = { oldValue: startDate, newValue: suggested.start_date };
 			startDate = suggested.start_date;
@@ -591,20 +711,66 @@
 			riskPct = suggested.risk_pct;
 		}
 		if (suggested.profit_target_pct !== undefined) {
-			newModified['Profit Target'] = { oldValue: `${(profitTargetPct * 100).toFixed(0)}%`, newValue: `${(suggested.profit_target_pct * 100).toFixed(0)}%` };
+			newModified['Profit Target'] = {
+				oldValue: profitTargetPct !== null ? `${(profitTargetPct * 100).toFixed(0)}%` : 'Inaktiv',
+				newValue: suggested.profit_target_pct !== null ? `${(suggested.profit_target_pct * 100).toFixed(0)}%` : 'Inaktiv'
+			};
 			profitTargetPct = suggested.profit_target_pct;
 		}
 		if (suggested.stop_loss_pct !== undefined) {
-			newModified['Stop Loss'] = { oldValue: `${(stopLossPct * 100).toFixed(0)}%`, newValue: `${(suggested.stop_loss_pct * 100).toFixed(0)}%` };
+			newModified['Stop Loss'] = {
+				oldValue: stopLossPct !== null ? `${(stopLossPct * 100).toFixed(0)}%` : 'Inaktiv',
+				newValue: suggested.stop_loss_pct !== null ? `${(suggested.stop_loss_pct * 100).toFixed(0)}%` : 'Inaktiv'
+			};
 			stopLossPct = suggested.stop_loss_pct;
 		}
 		if (suggested.dte_limit !== undefined) {
-			newModified['DTE Limit'] = { oldValue: `${dteLimit}d`, newValue: `${suggested.dte_limit}d` };
+			newModified['DTE Limit'] = { oldValue: `${dteLimit ?? '-'}d`, newValue: `${suggested.dte_limit ?? '-'}d` };
 			dteLimit = suggested.dte_limit;
 		}
 		if (suggested.weekdays !== undefined && Array.isArray(suggested.weekdays)) {
 			newModified['Wochentage'] = { oldValue: weekdays.join(','), newValue: suggested.weekdays.join(',') };
 			weekdays = suggested.weekdays;
+		}
+		if (suggested.min_underlying_price !== undefined) {
+			newModified['Min. Kurs'] = { oldValue: minUnderlyingPrice ?? '-', newValue: suggested.min_underlying_price ?? '-' };
+			minUnderlyingPrice = suggested.min_underlying_price;
+			if (minUnderlyingPrice !== null) showAdvancedConfig = true;
+		}
+		if (suggested.min_entry_premium !== undefined) {
+			newModified['Min. Prämie'] = { oldValue: minEntryPremium ?? '-', newValue: suggested.min_entry_premium ?? '-' };
+			minEntryPremium = suggested.min_entry_premium;
+			if (minEntryPremium !== null) showAdvancedConfig = true;
+		}
+		if (suggested.sma_period !== undefined && suggested.sma_period !== null) {
+			newModified['SMA Period'] = { oldValue: smaPeriod, newValue: suggested.sma_period };
+			smaPeriod = Number(suggested.sma_period);
+			if (smaPeriod !== 50) showAdvancedConfig = true;
+		}
+		if (suggested.atr_period !== undefined && suggested.atr_period !== null) {
+			newModified['ATR Period'] = { oldValue: atrPeriod, newValue: suggested.atr_period };
+			atrPeriod = Number(suggested.atr_period);
+			if (atrPeriod !== 14) showAdvancedConfig = true;
+		}
+		if (suggested.distance_to_sma_atr_min !== undefined) {
+			newModified['SMA/ATR Min'] = { oldValue: distanceToSmaAtrMin ?? '-', newValue: suggested.distance_to_sma_atr_min ?? '-' };
+			distanceToSmaAtrMin = suggested.distance_to_sma_atr_min;
+			if (distanceToSmaAtrMin !== null) showAdvancedConfig = true;
+		}
+		if (suggested.distance_to_sma_atr_max !== undefined) {
+			newModified['SMA/ATR Max'] = { oldValue: distanceToSmaAtrMax ?? '-', newValue: suggested.distance_to_sma_atr_max ?? '-' };
+			distanceToSmaAtrMax = suggested.distance_to_sma_atr_max;
+			if (distanceToSmaAtrMax !== null) showAdvancedConfig = true;
+		}
+		if (suggested.sharpe_frequency !== undefined) {
+			newModified['Sharpe Frequenz'] = { oldValue: sharpeFrequency, newValue: suggested.sharpe_frequency };
+			sharpeFrequency = suggested.sharpe_frequency;
+			if (sharpeFrequency !== 'DAILY') showAdvancedConfig = true;
+		}
+		if (suggested.close_open_trades_on_end !== undefined) {
+			newModified['Ende schließen'] = { oldValue: closeOpenTradesOnEnd, newValue: Boolean(suggested.close_open_trades_on_end) };
+			closeOpenTradesOnEnd = Boolean(suggested.close_open_trades_on_end);
+			if (closeOpenTradesOnEnd) showAdvancedConfig = true;
 		}
 		if (suggested.sizing_mode !== undefined) {
 			newModified['Sizing Modus'] = { oldValue: sizingMode, newValue: suggested.sizing_mode };
@@ -687,35 +853,21 @@
 		isChatLoading = true;
 
 		const currentCfg = {
+			symbol: dataSymbol || 'SPX',
 			start_date: startDate,
 			end_date: endDate,
 			initial_capital: initialCapital,
 			slippage: slippage,
-			legs: legs.map((leg, idx) => {
-				const res: any = {
-					action: leg.action,
-					option_type: leg.option_type,
-					target_dte: leg.target_dte,
-					contracts: sizingMode === 'STATIC' ? fixedContracts : leg.contracts
-				};
-				if (idx === 0 || leg.mode === 'DELTA' || leg.strike_offset === undefined || leg.strike_offset === null) {
-					res.target_delta = leg.target_delta ?? 0.20;
-				} else {
-					res.strike_offset = leg.strike_offset;
-				}
-				return res;
-			}),
-			weekdays: weekdays,
-			profit_target_pct: profitTargetPct,
-			stop_loss_pct: stopLossPct,
-			dte_limit: dteLimit,
+			legs: serializeLegsForConfig(legs),
+			...serializeStudioEntryFilters(),
+			...serializeStudioExitRules(),
 			sizing_mode: sizingMode,
 			risk_pct: riskPct,
 			margin_mode: marginMode,
 			max_margin_usage_pct: maxMarginUsagePct,
 			earn_interest: earnInterest,
-			custom_entry_rules: customEntryRulesText.split('\n').map((s) => s.trim()).filter(Boolean),
-			custom_exit_rules: customExitRulesText.split('\n').map((s) => s.trim()).filter(Boolean),
+			sharpe_frequency: sharpeFrequency,
+			close_open_trades_on_end: closeOpenTradesOnEnd,
 			roll_rules: buildRollRules(),
 			policy_code: policyCode || undefined
 		};
@@ -919,36 +1071,17 @@
 			slippage: slippage,
 			index_file_path: `historical_data/${currentSymbol}/${currentSymbol.toLowerCase()}_index_history.parquet`,
 			options_dir: `historical_data/${currentSymbol}/parquet`,
-			legs: legs.map((leg, idx) => {
-				const obj: any = {
-					action: leg.action,
-					option_type: leg.option_type,
-					target_dte: leg.target_dte,
-					contracts: sizingMode === 'STATIC' ? fixedContracts : leg.contracts
-				};
-				if (idx === 0 || leg.mode === 'DELTA' || leg.strike_offset === undefined || leg.strike_offset === null) {
-					obj.target_delta = leg.target_delta ?? 0.20;
-				} else {
-					obj.strike_offset = leg.strike_offset;
-				}
-				return obj;
-			}),
-			entry_filters: {
-				weekdays: weekdays,
-				custom_entry_rules: customEntryRulesText.split('\n').map((s) => s.trim()).filter(Boolean)
-			},
-			exit_rules: {
-				profit_target_pct: profitTargetPct,
-				stop_loss_pct: stopLossPct,
-				dte_limit: dteLimit,
-				custom_exit_rules: customExitRulesText.split('\n').map((s) => s.trim()).filter(Boolean)
-			},
+			legs: serializeLegsForConfig(legs),
+			entry_filters: serializeStudioEntryFilters(),
+			exit_rules: serializeStudioExitRules(),
 			roll_rules: buildRollRules(),
 			sizing_mode: sizingMode,
 			risk_pct: riskPct,
 			margin_mode: marginMode,
 			max_margin_usage_pct: maxMarginUsagePct,
 			earn_interest: earnInterest,
+			sharpe_frequency: sharpeFrequency,
+			close_open_trades_on_end: closeOpenTradesOnEnd,
 			policy_code: policyCode.trim() ? policyCode.trim() : undefined
 		};
 	}
@@ -1094,22 +1227,7 @@
 	}
 
 	function sanitizeLegsForLab(rawLegs: any[]): any[] {
-		return (rawLegs || []).map((leg, idx) => {
-			const obj: any = {
-				action: leg.action || 'BUY',
-				option_type: leg.option_type || 'P',
-				target_dte: leg.target_dte || 30,
-				contracts: sizingMode === 'STATIC' ? fixedContracts : (leg.contracts || 1)
-			};
-			if (idx === 0 || leg.mode === 'DELTA' || leg.strike_offset === undefined || leg.strike_offset === null) {
-				obj.target_delta = leg.target_delta ?? 0.20;
-				obj.strike_offset = null;
-			} else {
-				obj.strike_offset = leg.strike_offset;
-				obj.target_delta = null;
-			}
-			return obj;
-		});
+		return serializeLegsForConfig(rawLegs);
 	}
 
 	function getEffectiveLabBaseline() {
@@ -1118,7 +1236,7 @@
 			return {
 				name: labSelectedSavedName,
 				sourceLabel: `Gespeicherte Strategie: ${labSelectedSavedName}`,
-				symbol: s.symbol || dataSymbol,
+				symbol: inferSymbolFromConfig(s) || dataSymbol,
 				startDate: s.start_date || startDate,
 				endDate: s.end_date || endDate,
 				initialCapital: s.initial_capital ?? initialCapital,
@@ -1129,12 +1247,20 @@
 				marginMode: s.margin_mode ?? marginMode,
 				maxMarginUsagePct: s.max_margin_usage_pct ?? maxMarginUsagePct,
 				earnInterest: s.earn_interest ?? earnInterest,
+				sharpeFrequency: s.sharpe_frequency ?? sharpeFrequency,
+				closeOpenTradesOnEnd: s.close_open_trades_on_end ?? closeOpenTradesOnEnd,
 				legs: sanitizeLegsForLab((s.legs && s.legs.length > 0) ? s.legs : legs),
 				weekdays: s.entry_filters?.weekdays || weekdays,
+				minUnderlyingPrice: s.entry_filters?.min_underlying_price ?? null,
+				smaPeriod: s.entry_filters?.sma_period ?? 50,
+				atrPeriod: s.entry_filters?.atr_period ?? 14,
+				distanceToSmaAtrMin: s.entry_filters?.distance_to_sma_atr_min ?? null,
+				distanceToSmaAtrMax: s.entry_filters?.distance_to_sma_atr_max ?? null,
+				minEntryPremium: s.entry_filters?.min_entry_premium ?? null,
 				customEntryRules: s.entry_filters?.custom_entry_rules || [],
-				profitTargetPct: s.exit_rules?.profit_target_pct ?? profitTargetPct,
-				stopLossPct: s.exit_rules?.stop_loss_pct ?? stopLossPct,
-				dteLimit: s.exit_rules?.dte_limit ?? dteLimit,
+				profitTargetPct: s.exit_rules?.profit_target_pct !== undefined ? s.exit_rules.profit_target_pct : profitTargetPct,
+				stopLossPct: s.exit_rules?.stop_loss_pct !== undefined ? s.exit_rules.stop_loss_pct : stopLossPct,
+				dteLimit: s.exit_rules?.dte_limit !== undefined ? s.exit_rules.dte_limit : dteLimit,
 				customExitRules: s.exit_rules?.custom_exit_rules || [],
 				roll_rules: s.roll_rules || [],
 				policyCode: s.policy_code || ''
@@ -1188,8 +1314,16 @@
 				marginMode,
 				maxMarginUsagePct,
 				earnInterest,
+				sharpeFrequency: 'DAILY' as const,
+				closeOpenTradesOnEnd: false,
 				legs: sanitizeLegsForLab(presetLegs),
 				weekdays,
+				minUnderlyingPrice: null,
+				smaPeriod: 50,
+				atrPeriod: 14,
+				distanceToSmaAtrMin: null,
+				distanceToSmaAtrMax: null,
+				minEntryPremium: null,
 				customEntryRules: [],
 				profitTargetPct: tp,
 				stopLossPct: sl,
@@ -1207,7 +1341,7 @@
 				return {
 					name: exp.hypothesis_text?.slice(0, 45) || `Experiment #${exp.id}`,
 					sourceLabel: `Leaderboard (Gen ${exp.generation ?? '?'})`,
-					symbol: dataSymbol,
+					symbol: inferSymbolFromConfig(c) || dataSymbol,
 					startDate: c.start_date || startDate,
 					endDate: c.end_date || endDate,
 					initialCapital: c.initial_capital ?? initialCapital,
@@ -1218,12 +1352,20 @@
 					marginMode: c.margin_mode ?? marginMode,
 					maxMarginUsagePct: c.max_margin_usage_pct ?? maxMarginUsagePct,
 					earnInterest: c.earn_interest ?? earnInterest,
+					sharpeFrequency: c.sharpe_frequency ?? sharpeFrequency,
+					closeOpenTradesOnEnd: c.close_open_trades_on_end ?? closeOpenTradesOnEnd,
 					legs: sanitizeLegsForLab((c.legs && c.legs.length > 0) ? c.legs : legs),
 					weekdays: c.entry_filters?.weekdays || weekdays,
+					minUnderlyingPrice: c.entry_filters?.min_underlying_price ?? null,
+					smaPeriod: c.entry_filters?.sma_period ?? 50,
+					atrPeriod: c.entry_filters?.atr_period ?? 14,
+					distanceToSmaAtrMin: c.entry_filters?.distance_to_sma_atr_min ?? null,
+					distanceToSmaAtrMax: c.entry_filters?.distance_to_sma_atr_max ?? null,
+					minEntryPremium: c.entry_filters?.min_entry_premium ?? null,
 					customEntryRules: c.entry_filters?.custom_entry_rules || [],
-					profitTargetPct: c.exit_rules?.profit_target_pct ?? profitTargetPct,
-					stopLossPct: c.exit_rules?.stop_loss_pct ?? stopLossPct,
-					dteLimit: c.exit_rules?.dte_limit ?? dteLimit,
+					profitTargetPct: c.exit_rules?.profit_target_pct !== undefined ? c.exit_rules.profit_target_pct : profitTargetPct,
+					stopLossPct: c.exit_rules?.stop_loss_pct !== undefined ? c.exit_rules.stop_loss_pct : stopLossPct,
+					dteLimit: c.exit_rules?.dte_limit !== undefined ? c.exit_rules.dte_limit : dteLimit,
 					customExitRules: c.exit_rules?.custom_exit_rules || [],
 					roll_rules: c.roll_rules || [],
 					policyCode: c.policy_code || exp.policy_code || ''
@@ -1246,12 +1388,20 @@
 			marginMode,
 			maxMarginUsagePct,
 			earnInterest,
+			sharpeFrequency,
+			closeOpenTradesOnEnd,
 			legs: sanitizeLegsForLab(legs),
 			weekdays: $state.snapshot(weekdays),
+			minUnderlyingPrice: parseOptionalFloat(minUnderlyingPrice),
+			smaPeriod: Math.max(1, Number(smaPeriod) || 50),
+			atrPeriod: Math.max(1, Number(atrPeriod) || 14),
+			distanceToSmaAtrMin: parseOptionalFloat(distanceToSmaAtrMin),
+			distanceToSmaAtrMax: parseOptionalFloat(distanceToSmaAtrMax),
+			minEntryPremium: parseOptionalFloat(minEntryPremium),
 			customEntryRules: customEntryRulesText.split('\n').map((s) => s.trim()).filter(Boolean),
-			profitTargetPct,
-			stopLossPct,
-			dteLimit,
+			profitTargetPct: parseOptionalFloat(profitTargetPct),
+			stopLossPct: parseOptionalFloat(stopLossPct),
+			dteLimit: dteLimit === null || dteLimit === undefined ? null : Math.max(0, Number(dteLimit)),
 			customExitRules: customExitRulesText.split('\n').map((s) => s.trim()).filter(Boolean),
 			roll_rules: buildRollRules(),
 			policyCode
@@ -1275,33 +1425,50 @@
 
 	function loadLabBaselineIntoStudio() {
 		const b = getEffectiveLabBaseline();
-		startDate = b.startDate;
-		endDate = b.endDate;
-		initialCapital = b.initialCapital;
-		slippage = b.slippage;
-		sizingMode = b.sizingMode;
-		riskPct = b.riskPct;
-		fixedContracts = b.fixedContracts;
-		marginMode = b.marginMode;
-		maxMarginUsagePct = b.maxMarginUsagePct;
-		earnInterest = b.earnInterest;
-		legs = b.legs.map((l: any, i: number) => ({
-			action: l.action || 'BUY',
-			option_type: l.option_type || 'P',
-			mode: (i > 0 && l.strike_offset !== undefined && l.strike_offset !== null) ? 'OFFSET' : 'DELTA',
-			target_delta: l.target_delta ?? 0.20,
-			strike_offset: l.strike_offset ?? (l.option_type === 'C' ? 25 : -25),
-			target_dte: l.target_dte ?? 30,
-			contracts: l.contracts ?? 1
-		}));
-		weekdays = [...b.weekdays];
-		customEntryRulesText = (b.customEntryRules || []).join('\n');
-		profitTargetPct = b.profitTargetPct;
-		stopLossPct = b.stopLossPct;
-		dteLimit = b.dteLimit;
-		customExitRulesText = (b.customExitRules || []).join('\n');
-		applyRollRulesFromConfig(b.roll_rules);
+		applyConfigObjectToStudio(
+			{
+				symbol: b.symbol,
+				start_date: b.startDate,
+				end_date: b.endDate,
+				initial_capital: b.initialCapital,
+				slippage: b.slippage,
+				sizing_mode: b.sizingMode,
+				risk_pct: b.riskPct,
+				fixed_contracts: b.fixedContracts,
+				margin_mode: b.marginMode,
+				max_margin_usage_pct: b.maxMarginUsagePct,
+				earn_interest: b.earnInterest,
+				sharpe_frequency: b.sharpeFrequency,
+				close_open_trades_on_end: b.closeOpenTradesOnEnd,
+				legs: b.legs,
+				entry_filters: {
+					weekdays: b.weekdays,
+					min_underlying_price: b.minUnderlyingPrice,
+					sma_period: b.smaPeriod,
+					atr_period: b.atrPeriod,
+					distance_to_sma_atr_min: b.distanceToSmaAtrMin,
+					distance_to_sma_atr_max: b.distanceToSmaAtrMax,
+					min_entry_premium: b.minEntryPremium,
+					custom_entry_rules: b.customEntryRules
+				},
+				exit_rules: {
+					profit_target_pct: b.profitTargetPct,
+					stop_loss_pct: b.stopLossPct,
+					dte_limit: b.dteLimit,
+					custom_exit_rules: b.customExitRules
+				},
+				roll_rules: b.roll_rules
+			},
+			{ resetMissingAdvanced: true }
+		);
 		policyCode = b.policyCode || '';
+		if (policyCode) {
+			showPolicyEditor = true;
+			validatePolicyCode();
+		} else {
+			policyValidationStatus = null;
+		}
+		selectedPreset = 'CUSTOM';
 		switchTab('studio');
 	}
 
@@ -1350,11 +1517,19 @@
 			margin_mode: baselineCfg.marginMode,
 			max_margin_usage_pct: baselineCfg.maxMarginUsagePct,
 			earn_interest: baselineCfg.earnInterest,
+			sharpe_frequency: baselineCfg.sharpeFrequency,
+			close_open_trades_on_end: baselineCfg.closeOpenTradesOnEnd,
 			index_file_path: `historical_data/${baselineCfg.symbol}/${baselineCfg.symbol.toLowerCase()}_index_history.parquet`,
 			options_dir: `historical_data/${baselineCfg.symbol}/parquet`,
 			legs: sanitizeLegsForLab(baselineCfg.legs),
 			entry_filters: {
 				weekdays: baselineCfg.weekdays,
+				min_underlying_price: baselineCfg.minUnderlyingPrice,
+				sma_period: baselineCfg.smaPeriod,
+				atr_period: baselineCfg.atrPeriod,
+				distance_to_sma_atr_min: baselineCfg.distanceToSmaAtrMin,
+				distance_to_sma_atr_max: baselineCfg.distanceToSmaAtrMax,
+				min_entry_premium: baselineCfg.minEntryPremium,
 				custom_entry_rules: baselineCfg.customEntryRules
 			},
 			exit_rules: {
@@ -1439,6 +1614,9 @@
 			(leaderboardSource !== 'all' ? 1 : 0) +
 			(leaderboardBestOnly ? 1 : 0)
 	);
+	let lineageCache = $state<Record<string, any[]>>({});
+	let lineageLoading = $state<Record<string, boolean>>({});
+	let healthStatus = $state<{ status: string; agent_live: boolean; model: string; agent_last_error: string | null } | null>(null);
 
 	// Knowledge Base (LLM-Wiki) State
 	let kbEntries = $state<any[]>([]);
@@ -1485,6 +1663,7 @@
 	let kbDomainIndexMd = $state('');
 	let kbShowRawIndex = $state(false);
 	let kbIsEditing = $state(false);
+	let kbCreateCategory = $state<'hypotheses' | 'insights' | null>(null);
 	let kbEditSaving = $state(false);
 	let kbEditDeleting = $state(false);
 	let kbActionError = $state('');
@@ -1532,13 +1711,49 @@
 	function selectKnowledgeEntry(entry: any) {
 		kbSelectedEntry = entry;
 		kbIsEditing = false;
+		kbCreateCategory = null;
 		kbActionError = '';
+	}
+
+	function startCreateKnowledgeEntry(category: 'hypotheses' | 'insights' = 'hypotheses') {
+		kbShowRawIndex = false;
+		kbActionError = '';
+		kbCreateCategory = category;
+		kbIsEditing = true;
+		const defaultStrategy =
+			kbSelectedStrategy !== 'all'
+				? kbSelectedStrategy
+				: (kbStrategies.find((s) => s.slug === 'naked_put')?.slug || kbStrategies[0]?.slug || 'naked_put');
+		const defaultDomain =
+			kbSelectedDomain !== 'all'
+				? kbSelectedDomain
+				: (kbDomains.find((d) => d.slug === '00_strategy_general')?.slug || kbDomains[0]?.slug || '00_strategy_general');
+		kbEditForm = {
+			title: '',
+			strategy: defaultStrategy,
+			primary_domain: defaultDomain,
+			secondary_domains: '',
+			related_strategies: '',
+			tested_scope: '',
+			key_finding: '',
+			failure_reason: '',
+			supporting_runs: '',
+			contradicting_runs: '',
+			untested_blindspots: '',
+			open_questions: '',
+			derived_from: '',
+			insight_type: 'RULE',
+			supporting_runs_count: 0,
+			boundary_conditions: '',
+			body: ''
+		};
 	}
 
 	function startEditKnowledgeEntry() {
 		if (!kbSelectedEntry) return;
 		kbShowRawIndex = false;
 		kbActionError = '';
+		kbCreateCategory = null;
 		kbEditForm = {
 			title: kbSelectedEntry.title || '',
 			strategy: kbSelectedEntry.strategy || 'naked_put',
@@ -1563,11 +1778,12 @@
 
 	function cancelEditKnowledgeEntry() {
 		kbIsEditing = false;
+		kbCreateCategory = null;
 		kbActionError = '';
 	}
 
 	async function saveKnowledgeEntry() {
-		if (!kbSelectedEntry || kbEditSaving) return;
+		if ((!kbSelectedEntry && !kbCreateCategory) || kbEditSaving) return;
 		if (!kbEditForm.title.trim()) {
 			kbActionError = 'Titel darf nicht leer sein.';
 			return;
@@ -1575,11 +1791,15 @@
 		kbEditSaving = true;
 		kbActionError = '';
 		try {
-			const isHypothesis = kbSelectedEntry.category === 'hypotheses';
+			const isCreating = kbCreateCategory !== null;
+			const isHypothesis = isCreating
+				? kbCreateCategory === 'hypotheses'
+				: kbSelectedEntry.category === 'hypotheses';
+			const entryIdPayload = isCreating ? null : kbSelectedEntry.id;
 			const url = isHypothesis ? '/api/knowledge/hypothesis' : '/api/knowledge/insight';
 			const payload = isHypothesis
 				? {
-						entry_id: kbSelectedEntry.id,
+						entry_id: entryIdPayload,
 						strategy: kbEditForm.strategy,
 						title: kbEditForm.title.trim(),
 						primary_domain: kbEditForm.primary_domain,
@@ -1596,7 +1816,7 @@
 						replace_fields: true
 					}
 				: {
-						entry_id: kbSelectedEntry.id,
+						entry_id: entryIdPayload,
 						strategy: kbEditForm.strategy,
 						title: kbEditForm.title.trim(),
 						derived_from: parseCsvList(kbEditForm.derived_from),
@@ -1627,6 +1847,7 @@
 				}
 			}
 			kbIsEditing = false;
+			kbCreateCategory = null;
 			await loadKnowledgeBase();
 		} catch (e: any) {
 			kbActionError = e?.message || 'Speichern fehlgeschlagen.';
@@ -1766,6 +1987,17 @@
 		loadDataStatus(newSym);
 	}
 
+	async function loadHealthStatus() {
+		try {
+			const res = await fetch('/api/health');
+			if (res.ok) {
+				healthStatus = await res.json();
+			}
+		} catch (e) {
+			console.warn('Could not load /api/health:', e);
+		}
+	}
+
 	onMount(() => {
 		if (typeof window !== 'undefined') {
 			try {
@@ -1780,11 +2012,12 @@
 				activeTab = initialTab;
 
 				const savedSymbol = localStorage.getItem('antigravity_data_symbol');
-				if (savedSymbol && ['SPX', 'QQQ', 'SPY', 'NDX', 'RUT'].includes(savedSymbol)) {
-					dataSymbol = savedSymbol;
+				if (savedSymbol && savedSymbol.trim()) {
+					dataSymbol = savedSymbol.trim().toUpperCase();
 				}
 			} catch (_) {}
 		}
+		loadHealthStatus();
 		loadTopExperiments();
 		loadKnowledgeBase();
 		loadSavedStrategies();
@@ -1856,8 +2089,28 @@
 		loadTopExperiments();
 	}
 
-	function toggleExpandRow(id: any) {
-		expandedExpId = expandedExpId === id ? null : id;
+	async function fetchHypothesisLineage(hypothesisId: string) {
+		if (!hypothesisId || lineageCache[hypothesisId] || lineageLoading[hypothesisId]) return;
+		lineageLoading = { ...lineageLoading, [hypothesisId]: true };
+		try {
+			const res = await fetch(`/api/experiments/lineage/${encodeURIComponent(hypothesisId)}`);
+			if (res.ok) {
+				const data = await res.json();
+				lineageCache = { ...lineageCache, [hypothesisId]: Array.isArray(data) ? data : [] };
+			}
+		} catch (e) {
+			console.warn('Could not fetch hypothesis lineage:', e);
+		} finally {
+			lineageLoading = { ...lineageLoading, [hypothesisId]: false };
+		}
+	}
+
+	function toggleExpandRow(id: any, hypothesisId?: string) {
+		const willExpand = expandedExpId !== id;
+		expandedExpId = willExpand ? id : null;
+		if (willExpand && hypothesisId) {
+			fetchHypothesisLineage(hypothesisId);
+		}
 	}
 
 	async function copyConfigJson(exp: any) {
@@ -1987,50 +2240,10 @@
 
 	function loadExperimentIntoStudio(exp: any) {
 		const cfg = exp.config || {};
-		if (cfg.start_date) startDate = cfg.start_date;
-		if (cfg.end_date) endDate = cfg.end_date;
-		if (cfg.initial_capital) initialCapital = cfg.initial_capital;
-		if (cfg.slippage) slippage = cfg.slippage;
-		if (cfg.sizing_mode) sizingMode = cfg.sizing_mode;
-		if (cfg.risk_pct !== undefined) riskPct = cfg.risk_pct;
-		if (cfg.margin_mode) marginMode = cfg.margin_mode;
-		if (cfg.max_margin_usage_pct !== undefined) maxMarginUsagePct = cfg.max_margin_usage_pct;
-		if (cfg.earn_interest !== undefined) earnInterest = cfg.earn_interest;
-		if (cfg.legs && Array.isArray(cfg.legs) && cfg.legs.length > 0) {
-			legs = cfg.legs.map((l: any, i: number) => ({
-				action: l.action || 'BUY',
-				option_type: l.option_type || 'P',
-				mode: (i > 0 && l.strike_offset !== undefined && l.strike_offset !== null) ? 'OFFSET' : 'DELTA',
-				target_delta: l.target_delta ?? 0.20,
-				strike_offset: l.strike_offset ?? (l.option_type === 'C' ? 25 : -25),
-				target_dte: l.target_dte ?? 30,
-				contracts: l.contracts ?? 1
-			}));
-			selectedPreset = 'CUSTOM';
-		}
-		if (cfg.entry_filters?.weekdays) {
-			weekdays = cfg.entry_filters.weekdays;
-		}
-		if (cfg.entry_filters?.custom_entry_rules && Array.isArray(cfg.entry_filters.custom_entry_rules)) {
-			customEntryRulesText = cfg.entry_filters.custom_entry_rules.join('\n');
-		} else {
-			customEntryRulesText = '';
-		}
-		if (cfg.exit_rules?.profit_target_pct) {
-			profitTargetPct = cfg.exit_rules.profit_target_pct;
-		}
-		if (cfg.exit_rules?.stop_loss_pct) {
-			stopLossPct = cfg.exit_rules.stop_loss_pct;
-		}
-		if (cfg.exit_rules?.dte_limit !== undefined) {
-			dteLimit = cfg.exit_rules.dte_limit;
-		}
-		if (cfg.exit_rules?.custom_exit_rules && Array.isArray(cfg.exit_rules.custom_exit_rules)) {
-			customExitRulesText = cfg.exit_rules.custom_exit_rules.join('\n');
-		} else {
-			customExitRulesText = '';
-		}
-		applyRollRulesFromConfig(cfg.roll_rules);
+		selectedSavedStrategy = '';
+		selectedPreset = 'CUSTOM';
+		applyConfigObjectToStudio(cfg, { resetMissingAdvanced: true });
+
 		if (exp.policy_code || cfg.policy_code) {
 			policyCode = exp.policy_code || cfg.policy_code;
 			showPolicyEditor = true;
@@ -2290,7 +2503,9 @@
 					<h1 class="text-sm font-bold tracking-tight text-white truncate">Options Backtester & Lab</h1>
 					<span class="flex-shrink-0 rounded bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-sky-400 border border-sky-500/20">Studio v2</span>
 				</div>
-				<p class="hidden sm:block text-[11px] text-slate-400 truncate">Polars Vector Engine &bull; Gemini 3.8 Flash Co-Pilot</p>
+				<p class="hidden sm:block text-[11px] text-slate-400 truncate">
+					Polars Vector Engine &bull; {healthStatus?.model ? `${healthStatus.model} Co-Pilot` : 'Gemini Co-Pilot'}
+				</p>
 			</div>
 		</div>
 
@@ -2350,10 +2565,30 @@
 
 		<!-- Status & System Indicators -->
 		<div class="flex flex-shrink-0 items-center gap-2 sm:gap-3 order-2 lg:order-3">
-			<span title="Dokploy Live" class="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/10 px-2 sm:px-2.5 py-0.5 sm:py-1 text-[10px] sm:text-[11px] font-medium text-emerald-400 border border-emerald-500/20 whitespace-nowrap">
-				<span class="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
-				<span class="inline-flex items-center gap-1"><span class="hidden sm:inline">Dokploy</span><span>Live</span></span>
-			</span>
+			{#if healthStatus}
+				{#if healthStatus.agent_live}
+					<span
+						title={`API Online • Model: ${healthStatus.model || 'active'}`}
+						class="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/10 px-2 sm:px-2.5 py-0.5 sm:py-1 text-[10px] sm:text-[11px] font-medium text-emerald-400 border border-emerald-500/20 whitespace-nowrap"
+					>
+						<span class="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+						<span><span class="hidden sm:inline">Agent&nbsp;</span>Live</span>
+					</span>
+				{:else}
+					<span
+						title={healthStatus.agent_last_error || 'Co-Pilot Agent nicht live (Offline/Fallback)'}
+						class="inline-flex items-center gap-1.5 rounded-full bg-amber-500/10 px-2 sm:px-2.5 py-0.5 sm:py-1 text-[10px] sm:text-[11px] font-medium text-amber-300 border border-amber-500/20 whitespace-nowrap"
+					>
+						<span class="h-1.5 w-1.5 rounded-full bg-amber-400"></span>
+						<span><span class="hidden sm:inline">Engine OK &bull;&nbsp;</span>Agent Offline</span>
+					</span>
+				{/if}
+			{:else}
+				<span title="Systemstatus wird geladen" class="inline-flex items-center gap-1.5 rounded-full bg-slate-800/80 px-2 sm:px-2.5 py-0.5 sm:py-1 text-[10px] sm:text-[11px] font-medium text-slate-400 border border-slate-700 whitespace-nowrap">
+					<span class="h-1.5 w-1.5 rounded-full bg-slate-400 animate-pulse"></span>
+					<span>Status...</span>
+				</span>
+			{/if}
 		</div>
 	</header>
 
@@ -2539,6 +2774,20 @@
 					<div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-900/90 p-3 shadow-lg">
 						<div class="flex flex-wrap items-center gap-2.5 sm:gap-3 w-full sm:w-auto min-w-0">
 							<div class="flex flex-wrap items-center gap-2 w-full sm:w-auto min-w-0">
+								<span class="text-xs font-semibold text-slate-400">Symbol:</span>
+								<select
+									aria-label="Basiswert Symbol"
+									value={dataSymbol}
+									onchange={(e) => onSymbolChange((e.target as HTMLSelectElement).value)}
+									class="rounded-lg border border-sky-500/30 bg-slate-950 px-2 py-2 sm:py-1.5 font-mono text-xs font-bold text-sky-300 focus:border-sky-500 focus:outline-none"
+								>
+									{#each DEFAULT_SYMBOLS as sym}
+										<option value={sym.code}>{sym.code}</option>
+									{/each}
+									{#if !DEFAULT_SYMBOLS.some((s) => s.code === dataSymbol)}
+										<option value={dataSymbol}>{dataSymbol}</option>
+									{/if}
+								</select>
 								<span class="text-xs font-semibold text-slate-400">Strategie:</span>
 								<select
 									value={selectedSavedStrategy ? `SAVED:${selectedSavedStrategy}` : selectedPreset}
@@ -2828,7 +3077,7 @@
 										<input
 											type="number"
 											min="0"
-											max="120"
+											max="1095"
 											bind:value={leg.target_dte}
 											class="w-16 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-center font-mono text-xs text-white focus:border-sky-500 focus:outline-none"
 										/>
@@ -2978,14 +3227,18 @@
 										/>
 										<span class="text-[9px] text-slate-500 block mt-0.5">{(riskPct * 100).toFixed(1)}% der Equity pro Trade</span>
 									{:else}
-										<span class="block text-[10px] font-medium text-slate-400">Feste Kontrakte</span>
+										<span class="block text-[10px] font-medium text-slate-400">Basis-Kontrakte (alle Legs)</span>
 										<input
 											type="number"
 											min="1"
 											bind:value={fixedContracts}
+											oninput={() => {
+												const n = Math.max(1, Number(fixedContracts) || 1);
+												legs = legs.map((l) => ({ ...l, contracts: n }));
+											}}
 											class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 focus:border-sky-500 focus:outline-none"
 										/>
-										<span class="text-[9px] text-slate-500 block mt-0.5">Feste Kontraktanzahl</span>
+										<span class="text-[9px] text-slate-500 block mt-0.5">Setzt alle Leg-Ratios auf {fixedContracts}; Ratios pro Leg bleiben sonst erhalten</span>
 									{/if}
 								</div>
 							</div>
@@ -3055,10 +3308,12 @@
 										id="studio-profit-target"
 										type="number"
 										step="0.05"
+										min="0"
+										placeholder="Aus"
 										bind:value={profitTargetPct}
-										class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 sm:py-1 text-center font-mono text-xs text-white"
+										class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 sm:py-1 text-center font-mono text-xs text-white placeholder-slate-500"
 									/>
-									<span class="text-[9px] text-slate-500 text-center block mt-0.5">{(profitTargetPct * 100).toFixed(0)}%</span>
+									<span class="text-[9px] text-slate-500 text-center block mt-0.5">{profitTargetPct !== null && profitTargetPct !== undefined ? `${(profitTargetPct * 100).toFixed(0)}%` : 'Aus'}</span>
 								</div>
 								<div>
 									<label for="studio-stop-loss" class="block text-[10px] font-medium text-slate-400">Stop Loss</label>
@@ -3066,10 +3321,12 @@
 										id="studio-stop-loss"
 										type="number"
 										step="0.25"
+										min="0"
+										placeholder="Aus"
 										bind:value={stopLossPct}
-										class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 sm:py-1 text-center font-mono text-xs text-white"
+										class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 sm:py-1 text-center font-mono text-xs text-white placeholder-slate-500"
 									/>
-									<span class="text-[9px] text-slate-500 text-center block mt-0.5">{(stopLossPct * 100).toFixed(0)}%</span>
+									<span class="text-[9px] text-slate-500 text-center block mt-0.5">{stopLossPct !== null && stopLossPct !== undefined ? `${(stopLossPct * 100).toFixed(0)}%` : 'Aus'}</span>
 								</div>
 								<div>
 									<label for="studio-dte-exit" class="block text-[10px] font-medium text-slate-400">DTE Exit</label>
@@ -3077,11 +3334,12 @@
 										id="studio-dte-exit"
 										type="number"
 										min="0"
-										max="10"
+										max="365"
+										placeholder="Aus"
 										bind:value={dteLimit}
-										class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 sm:py-1 text-center font-mono text-xs text-white"
+										class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 sm:py-1 text-center font-mono text-xs text-white placeholder-slate-500"
 									/>
-									<span class="text-[9px] text-slate-500 text-center block mt-0.5">&le; {dteLimit} DTE</span>
+									<span class="text-[9px] text-slate-500 text-center block mt-0.5">{dteLimit !== null && dteLimit !== undefined ? `≤ ${dteLimit} DTE` : 'Bis Verfall'}</span>
 								</div>
 							</div>
 
@@ -3118,7 +3376,7 @@
 											<div><code class="text-amber-300">price</code> / <code class="text-amber-300">close</code>: Schlusskurs Basiswert</div>
 											<div><code class="text-amber-300">vix</code>: CBOE VIX Indexwert</div>
 											<div><code class="text-emerald-300">sma(N)</code>: SMA über N Tage (z.B. <code class="text-emerald-300">sma(200)</code>)</div>
-											<div><code class="text-emerald-300">vix_rank</code>: VIX 252d-Rang (0.0-1.0)</div>
+											<div><code class="text-emerald-300">vix_rank</code> / <code class="text-emerald-300">iv_rank</code>: VIX 252d-Rang (0.0-1.0)</div>
 											<div><code class="text-emerald-300">ema(N)</code>: EMA über N Tage (z.B. <code class="text-emerald-300">ema(21)</code>)</div>
 											<div><code class="text-sky-300">delta</code>: Short-Leg Delta (Exits)</div>
 											<div><code class="text-emerald-300">atr(N)</code>: ATR über N Tage (z.B. <code class="text-emerald-300">atr(14)</code>)</div>
@@ -3190,6 +3448,123 @@
 										></textarea>
 									</div>
 								</div>
+							</div>
+
+							<!-- Advanced Entry Filters & Engine Metrics -->
+							<div class="mt-3 border-t border-slate-800/80 pt-2.5">
+								<button
+									type="button"
+									onclick={() => (showAdvancedConfig = !showAdvancedConfig)}
+									class="w-full flex items-center justify-between text-[11px] font-semibold text-slate-300 hover:text-white transition"
+								>
+									<span class="flex items-center gap-1.5">
+										<Sliders class="h-3.5 w-3.5 text-violet-400" />
+										Erweiterte Filter & Metrik-Optionen
+									</span>
+									<span class="text-[10px] text-slate-400">{showAdvancedConfig ? '▲ Ausblenden' : '▼ Einblenden'}</span>
+								</button>
+
+								{#if showAdvancedConfig}
+									<div class="mt-2.5 space-y-2.5 rounded-lg border border-slate-800 bg-slate-950/70 p-2.5 text-xs">
+										<div class="grid grid-cols-2 sm:grid-cols-3 gap-2">
+											<div>
+												<label for="adv-min-price" class="block text-[10px] font-medium text-slate-400">Min Underlying Preis ($)</label>
+												<input
+													id="adv-min-price"
+													type="number"
+													step="1"
+													min="0"
+													placeholder="Keine"
+													bind:value={minUnderlyingPrice}
+													class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-white placeholder-slate-500"
+												/>
+											</div>
+											<div>
+												<label for="adv-min-premium" class="block text-[10px] font-medium text-slate-400">Min Entry Prämie ($)</label>
+												<input
+													id="adv-min-premium"
+													type="number"
+													step="0.05"
+													min="0"
+													placeholder="Keine"
+													bind:value={minEntryPremium}
+													class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-white placeholder-slate-500"
+												/>
+											</div>
+											<div>
+												<label for="adv-sharpe-freq" class="block text-[10px] font-medium text-slate-400">Sharpe Frequenz</label>
+												<select
+													id="adv-sharpe-freq"
+													bind:value={sharpeFrequency}
+													class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-white"
+												>
+													<option value="DAILY">DAILY (252)</option>
+													<option value="WEEKLY">WEEKLY (52)</option>
+													<option value="MONTHLY">MONTHLY (12)</option>
+												</select>
+											</div>
+										</div>
+
+										<div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
+											<div>
+												<label for="adv-sma-period" class="block text-[10px] font-medium text-slate-400">SMA Period</label>
+												<input
+													id="adv-sma-period"
+													type="number"
+													min="2"
+													max="500"
+													bind:value={smaPeriod}
+													class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-white"
+												/>
+											</div>
+											<div>
+												<label for="adv-atr-period" class="block text-[10px] font-medium text-slate-400">ATR Period</label>
+												<input
+													id="adv-atr-period"
+													type="number"
+													min="2"
+													max="200"
+													bind:value={atrPeriod}
+													class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-white"
+												/>
+											</div>
+											<div>
+												<label for="adv-sma-atr-min" class="block text-[10px] font-medium text-slate-400">SMA-ATR Dist Min</label>
+												<input
+													id="adv-sma-atr-min"
+													type="number"
+													step="0.5"
+													placeholder="Aus"
+													bind:value={distanceToSmaAtrMin}
+													class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-white placeholder-slate-500"
+												/>
+											</div>
+											<div>
+												<label for="adv-sma-atr-max" class="block text-[10px] font-medium text-slate-400">SMA-ATR Dist Max</label>
+												<input
+													id="adv-sma-atr-max"
+													type="number"
+													step="0.5"
+													placeholder="Aus"
+													bind:value={distanceToSmaAtrMax}
+													class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-white placeholder-slate-500"
+												/>
+											</div>
+										</div>
+
+										<div class="flex items-center gap-2 pt-1">
+											<input
+												type="checkbox"
+												id="closeOpenEndChk"
+												bind:checked={closeOpenTradesOnEnd}
+												class="rounded border-slate-700 bg-slate-950 text-sky-600 focus:ring-sky-500"
+											/>
+											<label for="closeOpenEndChk" class="text-[11px] text-slate-300 cursor-pointer">
+												Offene Positionen am Periodenende automatisch schließen (<code class="text-[10px] text-sky-300">close_open_trades_on_end</code>)
+											</label>
+										</div>
+									</div>
+								{/if}
 							</div>
 						</div>
 					</div>
@@ -3459,6 +3834,39 @@
 											{/if}
 										</div>
 									</div>
+								</div>
+
+								<!-- Multi-Rule List & Add Additional Roll Rule -->
+								<div class="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/80 pt-2.5">
+									<div class="flex flex-wrap items-center gap-1.5">
+										<span class="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+											Aktive Roll-Regeln ({1 + additionalRollRules.length}):
+										</span>
+										<span class="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] text-amber-300">
+											#1 {rollTrigger} &rarr; {rollAction}
+										</span>
+										{#each additionalRollRules as rr, idx}
+											<span class="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-950 px-2 py-0.5 font-mono text-[10px] text-slate-200">
+												<span>#{idx + 2} {rr.trigger_event} &rarr; {rr.roll_action}</span>
+												<button
+													type="button"
+													onclick={() => removeAdditionalRollRule(idx)}
+													title="Zusätzliche Roll-Regel entfernen"
+													class="text-rose-400 hover:text-rose-300"
+												>
+													&times;
+												</button>
+											</span>
+										{/each}
+									</div>
+									<button
+										type="button"
+										onclick={appendCurrentRuleAsAdditional}
+										class="inline-flex items-center gap-1 rounded border border-amber-500/30 bg-amber-500/10 hover:bg-amber-500/20 px-2 py-1 text-[10px] font-medium text-amber-300 transition"
+									>
+										<Plus class="h-3 w-3" />
+										<span>Weitere Roll-Regel merken</span>
+									</button>
 								</div>
 							</div>
 						{/if}
@@ -4494,6 +4902,9 @@
 									<span class="rounded bg-sky-500/20 px-2 py-0.5 text-[10px] font-bold text-sky-400 border border-sky-500/30">
 										{effectiveBaseline.sourceLabel}
 									</span>
+									<span class="rounded bg-indigo-500/15 px-2 py-0.5 font-mono text-[10px] font-bold text-indigo-300 border border-indigo-500/30">
+										{effectiveBaseline.symbol || dataSymbol}
+									</span>
 									<h4 class="text-xs font-bold text-white flex items-center gap-1.5">
 										<span>{effectiveBaseline.name}</span>
 									</h4>
@@ -4984,6 +5395,77 @@
 											{/if}
 										</div>
 									</div>
+
+									<!-- Per-Iteration Shock Stress-Tests -->
+									{#if r.shock_results && r.shock_results.length > 0}
+										<div class="mt-2.5 flex flex-wrap items-center gap-1.5 rounded-lg border border-slate-800/80 bg-slate-900/50 p-2">
+											<span class="text-[10px] font-bold uppercase tracking-wider text-amber-400 flex items-center gap-1 mr-1">
+												<Flame class="h-3 w-3" />
+												Stress-Tests:
+											</span>
+											{#each r.shock_results as sr}
+												<span class="inline-flex items-center gap-1.5 rounded border border-slate-700/80 bg-slate-950 px-2 py-0.5 text-[10px] font-mono">
+													<span class="text-slate-300 font-sans font-medium">{sr.shock_name}</span>
+													<span class="{sr.return_pct >= 0 ? 'text-emerald-400' : 'text-rose-400'}">
+														{sr.return_pct >= 0 ? '+' : ''}{Number(sr.return_pct ?? 0).toFixed(1)}%
+													</span>
+													<span class="text-rose-400/90">DD {Number(sr.max_drawdown_pct ?? 0).toFixed(1)}%</span>
+													<span class="text-slate-500">({sr.trades_count ?? 0}T)</span>
+												</span>
+											{/each}
+										</div>
+									{/if}
+
+									<!-- Per-Iteration AI Critique -->
+									{#if r.critique}
+										<div class="mt-2.5 rounded-lg border border-purple-500/20 bg-purple-950/10 p-2.5 text-[11px] space-y-1.5">
+											<div class="flex flex-wrap items-center justify-between gap-2">
+												<span class="text-[10px] font-bold uppercase tracking-wider text-purple-300 flex items-center gap-1">
+													<Sparkles class="h-3 w-3 text-purple-400" />
+													Agent Critique
+												</span>
+												<span class="rounded px-2 py-0.5 text-[10px] font-semibold {r.critique.supports_hypothesis ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30' : 'bg-rose-500/15 text-rose-300 border border-rose-500/30'}">
+													{r.critique.supports_hypothesis ? '✓ Stützt Hypothese' : '✗ Hypothese verfehlt'}
+												</span>
+											</div>
+											{#if r.critique.verdict}
+												<p class="text-slate-200 font-medium">{r.critique.verdict}</p>
+											{/if}
+											{#if r.critique.strengths?.length > 0 || r.critique.weaknesses?.length > 0}
+												<div class="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-0.5">
+													{#if r.critique.strengths?.length > 0}
+														<div class="space-y-0.5">
+															<span class="text-[10px] font-semibold text-emerald-400 uppercase">Stärken</span>
+															<ul class="list-disc list-inside text-[10px] text-slate-300 space-y-0.5">
+																{#each r.critique.strengths as s}
+																	<li>{s}</li>
+																{/each}
+															</ul>
+														</div>
+													{/if}
+													{#if r.critique.weaknesses?.length > 0}
+														<div class="space-y-0.5">
+															<span class="text-[10px] font-semibold text-amber-400 uppercase">Schwächen</span>
+															<ul class="list-disc list-inside text-[10px] text-slate-300 space-y-0.5">
+																{#each r.critique.weaknesses as w}
+																	<li>{w}</li>
+																{/each}
+															</ul>
+														</div>
+													{/if}
+												</div>
+											{/if}
+											{#if r.critique.loss_clusters_analysis}
+												<p class="text-[10px] text-slate-400"><strong class="text-slate-300">Verlustcluster:</strong> {r.critique.loss_clusters_analysis}</p>
+											{/if}
+											{#if r.critique.failure_reason}
+												<p class="text-[10px] text-rose-300"><strong class="text-rose-400">Scheitergrund:</strong> {r.critique.failure_reason}</p>
+											{/if}
+											{#if r.critique.untested_blindspots}
+												<p class="text-[10px] text-amber-200/90"><strong class="text-amber-400">Blindspots:</strong> {r.critique.untested_blindspots}</p>
+											{/if}
+										</div>
+									{/if}
 								</div>
 							{/if}
 						{/each}
@@ -5205,6 +5687,9 @@
 							<div class="flex flex-wrap items-center gap-2">
 								<Sliders class="h-4 w-4 text-sky-400" />
 								<span class="font-bold text-slate-100">Vollständige Konfiguration & Parameter</span>
+								<span class="rounded bg-indigo-500/15 border border-indigo-500/30 px-1.5 py-0.5 font-mono text-[10px] font-bold text-indigo-300">
+									{exp.config?.symbol || inferSymbolFromConfig(exp.config)}
+								</span>
 								<span class="text-[11px] text-slate-400 font-mono">({exp.strategy_label || exp.strategy_type || 'Custom'})</span>
 							</div>
 							<div class="flex flex-wrap items-center gap-2 font-sans">
@@ -5371,8 +5856,8 @@
 										<span class="text-slate-200 ml-1 font-mono">
 											{#if exp.config?.sizing_mode === 'RISK_PCT'}
 												Risk {((exp.config.risk_pct || 0.02) * 100).toFixed(1)}%
-											{:else if exp.config?.sizing_mode === 'FIXED_CONTRACTS'}
-												{exp.config.fixed_contracts || 1} Kontrakt(e)
+											{:else if exp.config?.sizing_mode === 'STATIC' || exp.config?.sizing_mode === 'FIXED_CONTRACTS'}
+												STATIC ({(exp.config.legs || []).map((l: any) => l.contracts ?? 1).join(':') || exp.config.fixed_contracts || 1} Kontrakte)
 											{:else}
 												{exp.config?.sizing_mode || 'Risk 2%'}
 											{/if}
@@ -5385,12 +5870,88 @@
 										</span>
 									</div>
 									<div>
-										<span class="text-slate-400">Slippage:</span>
-										<span class="text-slate-200 ml-1 font-mono">${exp.config?.slippage ?? 0.05} / Leg</span>
+										<span class="text-slate-400">Slippage / Sharpe:</span>
+										<span class="text-slate-200 ml-1 font-mono">${exp.config?.slippage ?? 0.05} &bull; {exp.config?.sharpe_frequency || 'DAILY'}</span>
 									</div>
 								</div>
 							</div>
 						</div>
+
+						<!-- Shock Stress Tests (falls vorhanden) -->
+						{#if exp.shock_results && exp.shock_results.length > 0}
+							<div class="rounded-lg border border-slate-800 bg-slate-950/75 p-3 space-y-2">
+								<div class="font-bold text-amber-400 flex items-center gap-1.5 text-[11px] uppercase tracking-wider">
+									<Flame class="h-3.5 w-3.5" />
+									<span>Krisen- & Shock Stress-Tests ({exp.shock_results.length})</span>
+								</div>
+								<div class="grid grid-cols-1 md:grid-cols-3 gap-2">
+									{#each exp.shock_results as sr}
+										<div class="rounded border border-slate-800 bg-slate-900/90 p-2.5 space-y-1">
+											<div class="flex items-center justify-between gap-2">
+												<span class="font-semibold text-slate-200 text-[11px] truncate">{sr.shock_name}</span>
+												<span class="text-[10px] font-mono text-slate-400">{sr.trades_count ?? 0} Trades</span>
+											</div>
+											<div class="text-[10px] font-mono text-slate-500">{sr.start_date} &rarr; {sr.end_date}</div>
+											<div class="flex items-center justify-between pt-1 border-t border-slate-800/80 font-mono text-[11px]">
+												<span class="{sr.return_pct >= 0 ? 'text-emerald-400 font-bold' : 'text-rose-400 font-bold'}">
+													Ret: {sr.return_pct >= 0 ? '+' : ''}{Number(sr.return_pct ?? 0).toFixed(1)}%
+												</span>
+												<span class="text-rose-400">
+													MaxDD: {Number(sr.max_drawdown_pct ?? 0).toFixed(1)}%
+												</span>
+											</div>
+										</div>
+									{/each}
+								</div>
+							</div>
+						{/if}
+
+						<!-- Mutations-Stammbaum (Lineage) -->
+						{#if exp.hypothesis_id}
+							{@const lineageNodes = lineageCache[exp.hypothesis_id] || []}
+							<div class="rounded-lg border border-slate-800 bg-slate-950/75 p-3 space-y-2">
+								<div class="flex items-center justify-between gap-2">
+									<span class="font-bold text-purple-400 flex items-center gap-1.5 text-[11px] uppercase tracking-wider">
+										<GitBranch class="h-3.5 w-3.5" />
+										<span>Mutations-Stammbaum (Lineage)</span>
+									</span>
+									{#if lineageLoading[exp.hypothesis_id]}
+										<span class="text-[10px] text-slate-400 italic">Lade Lineage...</span>
+									{/if}
+								</div>
+								{#if !lineageLoading[exp.hypothesis_id] && lineageNodes.length > 0}
+									<div class="flex flex-col gap-1.5">
+										{#each lineageNodes as node, idx}
+											{@const nodeWr = node.win_rate !== undefined && node.win_rate !== null ? (node.win_rate > 1 ? node.win_rate : node.win_rate * 100) : null}
+											<div class="flex flex-wrap items-center justify-between gap-2 rounded border px-2.5 py-1.5 text-[11px] {node.id === exp.hypothesis_id ? 'border-purple-500/50 bg-purple-950/20' : 'border-slate-800 bg-slate-900/70'}">
+												<div class="flex items-center gap-2 min-w-0 flex-1">
+													<span class="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] font-bold {node.id === exp.hypothesis_id ? 'text-purple-300' : 'text-slate-300'}">
+														{#if idx > 0}&rarr; {/if}Gen {node.generation ?? idx}
+													</span>
+													<span class="text-slate-200 truncate">{node.hypothesis_text}</span>
+												</div>
+												<div class="flex items-center gap-2 font-mono text-[10px] flex-shrink-0">
+													{#if node.sharpe_ratio !== undefined && node.sharpe_ratio !== null}
+														<span class="text-sky-400">SR {Number(node.sharpe_ratio).toFixed(2)}</span>
+													{/if}
+													{#if node.cagr !== undefined && node.cagr !== null}
+														<span class="text-emerald-400">CAGR {Number(node.cagr).toFixed(1)}%</span>
+													{/if}
+													{#if node.max_drawdown_pct !== undefined && node.max_drawdown_pct !== null}
+														<span class="text-rose-400">DD {Number(node.max_drawdown_pct).toFixed(1)}%</span>
+													{/if}
+													{#if nodeWr !== null}
+														<span class="text-amber-400">WR {nodeWr.toFixed(0)}%</span>
+													{/if}
+												</div>
+											</div>
+										{/each}
+									</div>
+								{:else if !lineageLoading[exp.hypothesis_id]}
+									<div class="text-[10px] text-slate-500 italic">Keine verknüpften Vorgänger-Generationen vorhanden.</div>
+								{/if}
+							</div>
+						{/if}
 
 						<!-- Policy Code if custom -->
 						{#if exp.policy_code || exp.config?.policy_code}
@@ -5443,6 +6004,15 @@
 									>
 										{exp.strategy_label || exp.strategy_type || 'Custom'}
 									</button>
+									<span class="rounded bg-indigo-500/15 border border-indigo-500/30 px-1.5 py-0.5 font-mono text-[10px] font-bold text-indigo-300">
+										{exp.config?.symbol || inferSymbolFromConfig(exp.config)}
+									</span>
+									{#if exp.shock_results && exp.shock_results.length > 0}
+										<span class="inline-flex items-center gap-0.5 rounded bg-amber-500/10 border border-amber-500/30 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+											<Flame class="h-2.5 w-2.5" />
+											{exp.shock_results.length} Shocks
+										</span>
+									{/if}
 									{#if exp.kb_hypothesis_id}
 										<button
 											type="button"
@@ -5516,7 +6086,7 @@
 									</button>
 									<button
 										type="button"
-										onclick={() => toggleExpandRow(expKey)}
+										onclick={() => toggleExpandRow(expKey, exp.hypothesis_id)}
 										class="rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-[11px] font-medium text-slate-300 hover:bg-slate-700 hover:text-white transition"
 									>
 										{isExpanded ? 'Schließen' : 'Details'}
@@ -5581,7 +6151,7 @@
 									<td class="p-2 text-center w-8">
 										<button
 											type="button"
-											onclick={() => toggleExpandRow(expKey)}
+											onclick={() => toggleExpandRow(expKey, exp.hypothesis_id)}
 											class="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white transition"
 											title={isExpanded ? 'Details zuklappen' : 'Parameter & Details aufklappen'}
 										>
@@ -5615,7 +6185,7 @@
 													<span>Studio</span>
 												</span>
 											{/if}
-											<div class="flex items-center gap-1">
+											<div class="flex flex-wrap items-center gap-1">
 												<button
 													type="button"
 													onclick={() => { leaderboardStrategy = exp.strategy_type || 'custom'; loadTopExperiments(); }}
@@ -5624,6 +6194,15 @@
 												>
 													{exp.strategy_label || exp.strategy_type || 'Custom'}
 												</button>
+												<span class="rounded bg-indigo-500/15 border border-indigo-500/30 px-1.5 py-0.5 font-mono text-[9px] font-bold text-indigo-300">
+													{exp.config?.symbol || inferSymbolFromConfig(exp.config)}
+												</span>
+												{#if exp.shock_results && exp.shock_results.length > 0}
+													<span title={`${exp.shock_results.length} Shock Stress-Tests vorhanden`} class="inline-flex items-center gap-0.5 rounded bg-amber-500/10 border border-amber-500/30 px-1.5 py-0.5 text-[9px] font-medium text-amber-300">
+														<Flame class="h-2.5 w-2.5" />
+														{exp.shock_results.length}
+													</span>
+												{/if}
 												{#if exp.kb_hypothesis_id}
 													<button
 														type="button"
@@ -5689,7 +6268,7 @@
 											</button>
 											<button
 												type="button"
-												onclick={() => toggleExpandRow(expKey)}
+												onclick={() => toggleExpandRow(expKey, exp.hypothesis_id)}
 												class="rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-300 hover:bg-slate-700 hover:text-white transition font-sans"
 											>
 												{isExpanded ? 'Schließen' : 'Details'}
@@ -5798,6 +6377,14 @@
 							<option value="GUARDRAIL">GUARDRAIL (Warnregel)</option>
 							<option value="RULE">RULE (Destillierte Regel)</option>
 						</select>
+						<button
+							type="button"
+							onclick={() => startCreateKnowledgeEntry('hypotheses')}
+							class="flex items-center gap-1 rounded-lg bg-sky-600 hover:bg-sky-500 px-3 py-1.5 text-xs font-semibold text-white transition"
+						>
+							<Plus class="h-3.5 w-3.5" />
+							<span>Neue Akte / Regel</span>
+						</button>
 						<button
 							type="button"
 							onclick={loadKnowledgeBase}
@@ -5935,18 +6522,45 @@
 
 					<!-- Right Column: Dossier & Deep _index.md Inspector -->
 					<div class="lg:col-span-7 rounded-xl border border-slate-800 bg-slate-900/90 p-5 shadow-xl">
-						{#if kbSelectedEntry}
+						{#if kbCreateCategory !== null || kbSelectedEntry}
 							<div class="flex flex-wrap items-start justify-between gap-3 border-b border-slate-800 pb-4 mb-4">
 								<div>
-									<div class="flex items-center gap-2 mb-1">
-										<span class="rounded bg-sky-500/20 px-2 py-0.5 font-mono text-xs font-bold text-sky-300 border border-sky-500/30">
-											{kbSelectedEntry.id}
-										</span>
-										<span class="rounded bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-300">
-											{kbSelectedEntry.file_path}
-										</span>
-									</div>
-									<h3 class="text-base font-bold text-white">{kbSelectedEntry.title}</h3>
+									{#if kbCreateCategory !== null}
+										<div class="flex flex-wrap items-center gap-2 mb-1.5">
+											<span class="rounded bg-emerald-500/20 px-2 py-0.5 font-mono text-xs font-bold text-emerald-300 border border-emerald-500/30">
+												NEU (Auto-ID)
+											</span>
+											<div class="inline-flex rounded-lg border border-slate-700 bg-slate-950 p-0.5 text-[11px]">
+												<button
+													type="button"
+													onclick={() => startCreateKnowledgeEntry('hypotheses')}
+													class="rounded px-2.5 py-1 font-medium transition {kbCreateCategory === 'hypotheses' ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-white'}"
+												>
+													Hypothese (Hxxx)
+												</button>
+												<button
+													type="button"
+													onclick={() => startCreateKnowledgeEntry('insights')}
+													class="rounded px-2.5 py-1 font-medium transition {kbCreateCategory === 'insights' ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-white'}"
+												>
+													Insight / Regel (Ixxx)
+												</button>
+											</div>
+										</div>
+										<h3 class="text-base font-bold text-white">
+											{kbCreateCategory === 'hypotheses' ? 'Neue Hypothesen-Akte anlegen' : 'Neues Strategie-Insight / Guardrail anlegen'}
+										</h3>
+									{:else if kbSelectedEntry}
+										<div class="flex items-center gap-2 mb-1">
+											<span class="rounded bg-sky-500/20 px-2 py-0.5 font-mono text-xs font-bold text-sky-300 border border-sky-500/30">
+												{kbSelectedEntry.id}
+											</span>
+											<span class="rounded bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-300">
+												{kbSelectedEntry.file_path}
+											</span>
+										</div>
+										<h3 class="text-base font-bold text-white">{kbSelectedEntry.title}</h3>
+									{/if}
 								</div>
 
 								<div class="flex flex-wrap items-center gap-2">
@@ -5970,22 +6584,24 @@
 											Abbrechen
 										</button>
 									{/if}
-									<button
-										type="button"
-										onclick={deleteKnowledgeEntry}
-										disabled={kbEditDeleting || kbEditSaving}
-										class="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-950/50 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-900/60 transition disabled:opacity-50"
-									>
-										<Trash2 class="w-3.5 h-3.5" />
-										{kbEditDeleting ? 'Löscht...' : 'Löschen'}
-									</button>
-									<button
-										type="button"
-										onclick={() => (kbShowRawIndex = !kbShowRawIndex)}
-										class="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-sky-300 hover:bg-slate-700 transition"
-									>
-										{kbShowRawIndex ? 'Dossier-Ansicht zeigen' : 'Generierte _index.md prüfen'}
-									</button>
+									{#if kbCreateCategory === null && kbSelectedEntry}
+										<button
+											type="button"
+											onclick={deleteKnowledgeEntry}
+											disabled={kbEditDeleting || kbEditSaving}
+											class="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-950/50 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-900/60 transition disabled:opacity-50"
+										>
+											<Trash2 class="w-3.5 h-3.5" />
+											{kbEditDeleting ? 'Löscht...' : 'Löschen'}
+										</button>
+										<button
+											type="button"
+											onclick={() => (kbShowRawIndex = !kbShowRawIndex)}
+											class="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-sky-300 hover:bg-slate-700 transition"
+										>
+											{kbShowRawIndex ? 'Dossier-Ansicht zeigen' : 'Generierte _index.md prüfen'}
+										</button>
+									{/if}
 								</div>
 							</div>
 
@@ -5996,7 +6612,7 @@
 								</div>
 							{/if}
 
-							{#if kbShowRawIndex}
+							{#if kbShowRawIndex && kbSelectedEntry}
 								<div class="space-y-2">
 									<div class="text-xs font-semibold text-slate-400">
 										Deterministisch aus dem YAML-Frontmatter generierte <code class="text-sky-300">_index.md</code> (Single Source of Truth):
@@ -6070,7 +6686,7 @@
 											/>
 										</div>
 
-										{#if kbSelectedEntry.category === 'hypotheses'}
+										{#if (kbCreateCategory ?? kbSelectedEntry?.category) === 'hypotheses'}
 											<div class="sm:col-span-2">
 												<label class="block text-[10px] uppercase font-bold text-slate-400 mb-1" for="kb-edit-finding">Kernaussage (Key Finding)</label>
 												<input
@@ -6136,8 +6752,12 @@
 													class="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white focus:border-sky-500 focus:outline-none"
 												>
 													<option value="RULE">RULE</option>
-													<option value="ANTI_RULE">ANTI_RULE</option>
+													<option value="GUARDRAIL">GUARDRAIL</option>
 													<option value="PLAYBOOK">PLAYBOOK</option>
+													<option value="REGIME_CONDITION">REGIME_CONDITION</option>
+													{#if kbEditForm.insight_type === 'ANTI_RULE'}
+														<option value="ANTI_RULE">ANTI_RULE (Legacy)</option>
+													{/if}
 												</select>
 											</div>
 											<div>
@@ -6198,11 +6818,11 @@
 											class="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-500 transition disabled:opacity-50"
 										>
 											<Save class="w-3.5 h-3.5" />
-											{kbEditSaving ? 'Speichert...' : 'Änderungen speichern'}
+											{kbEditSaving ? 'Speichert...' : kbCreateCategory ? 'Erstellen & Indizieren' : 'Änderungen speichern'}
 										</button>
 									</div>
 								</div>
-							{:else}
+							{:else if kbSelectedEntry}
 								<!-- YAML Frontmatter Facts Grid -->
 								<div class="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-lg border border-slate-800 bg-slate-950/80 p-3.5 mb-4 text-xs">
 									<div>
@@ -6325,11 +6945,12 @@
 								onchange={(e) => onSymbolChange((e.target as HTMLSelectElement).value)}
 								class="flex-1 sm:flex-initial bg-transparent text-xs font-bold text-sky-400 focus:outline-none min-w-0"
 							>
-								<option value="SPX" class="bg-slate-900 text-white">SPX (S&P 500 Index)</option>
-								<option value="QQQ" class="bg-slate-900 text-white">QQQ (Nasdaq 100)</option>
-								<option value="SPY" class="bg-slate-900 text-white">SPY (S&P 500 ETF)</option>
-								<option value="NDX" class="bg-slate-900 text-white">NDX (Nasdaq 100 Index)</option>
-								<option value="RUT" class="bg-slate-900 text-white">RUT (Russell 2000)</option>
+								{#each DEFAULT_SYMBOLS as sym}
+									<option value={sym.code} class="bg-slate-900 text-white">{sym.label}</option>
+								{/each}
+								{#if !DEFAULT_SYMBOLS.some((s) => s.code === dataSymbol)}
+									<option value={dataSymbol} class="bg-slate-900 text-white">{dataSymbol}</option>
+								{/if}
 							</select>
 						</div>
 
