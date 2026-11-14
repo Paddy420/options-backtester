@@ -2089,6 +2089,14 @@
 		loadTopExperiments();
 	}
 
+	function formatCreatedAt(val?: string | null): string {
+		if (!val) return '';
+		const iso = val.includes('T') ? val : `${val.replace(' ', 'T')}Z`;
+		const dt = new Date(iso);
+		if (Number.isNaN(dt.getTime())) return val;
+		return dt.toLocaleString('de-DE', { dateStyle: 'short', timeStyle: 'short' });
+	}
+
 	async function fetchHypothesisLineage(hypothesisId: string) {
 		if (!hypothesisId || lineageCache[hypothesisId] || lineageLoading[hypothesisId]) return;
 		lineageLoading = { ...lineageLoading, [hypothesisId]: true };
@@ -5691,6 +5699,11 @@
 									{exp.config?.symbol || inferSymbolFromConfig(exp.config)}
 								</span>
 								<span class="text-[11px] text-slate-400 font-mono">({exp.strategy_label || exp.strategy_type || 'Custom'})</span>
+								{#if exp.created_at}
+									<span class="text-[11px] text-slate-500 font-mono" title={exp.created_at}>
+										&bull; Erstellt: {formatCreatedAt(exp.created_at)}
+									</span>
+								{/if}
 							</div>
 							<div class="flex flex-wrap items-center gap-2 font-sans">
 								<button

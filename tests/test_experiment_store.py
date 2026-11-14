@@ -437,5 +437,29 @@ class TestExperimentStoreAndStress(unittest.TestCase):
         # Verify the newest run (r2) was retained
         self.assertEqual(top_after[0]["run_id"], r2)
 
+    def test_zero_trade_runs_excluded_from_leaderboard(self):
+        s_id = self.store.create_session("Zero Trade Filter Test")
+        h_zero = self.store.save_hypothesis(s_id, "Zero Trades Run", generation=1)
+        h_valid = self.store.save_hypothesis(s_id, "Valid Run", generation=2)
+
+        self.store.save_run_result(
+            hypothesis_id=h_zero,
+            config_dict={"symbol": "SPX"},
+            policy_code=None,
+            metrics={"sharpe_ratio": 0.0, "cagr": 0.0, "max_drawdown_pct": 0.0, "total_trades": 0},
+            closed_trades=[]
+        )
+        self.store.save_run_result(
+            hypothesis_id=h_valid,
+            config_dict={"symbol": "SPX"},
+            policy_code=None,
+            metrics={"sharpe_ratio": -0.2, "cagr": -1.5, "max_drawdown_pct": -10.0, "total_trades": 12},
+            closed_trades=[MockTradeSummary("T1", -100)]
+        )
+
+        top = self.store.get_top_hypotheses(metric="sharpe_ratio", limit=10)
+        self.assertEqual(len(top), 1)
+        self.assertEqual(top[0]["hypothesis_id"], h_valid)
+
 if __name__ == "__main__":
     unittest.main()

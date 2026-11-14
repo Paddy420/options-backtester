@@ -648,7 +648,7 @@ class ExperimentStore:
         else:
             order_clause = f"r.{sort_col} DESC NULLS LAST"
 
-        where_clauses = []
+        where_clauses = ["COALESCE(r.total_trades, 0) > 0"]
         params: List[Any] = []
         if source == "lab":
             where_clauses.append("h.session_id != 'studio_manual'")
