@@ -1418,6 +1418,8 @@
 
 	// Experiments Leaderboard State
 	let topExperiments = $state<any[]>([]);
+	let isLeaderboardLoading = $state(false);
+	let mobileLeaderboardFiltersOpen = $state(false);
 	let selectedSort = $state('sharpe_ratio');
 	let leaderboardSource = $state<'all' | 'lab' | 'studio'>('all');
 	let leaderboardBestOnly = $state(false);
@@ -1429,9 +1431,19 @@
 	let leaderboardMinDays = $state(0);
 	let expandedExpId = $state<number | string | null>(null);
 	let copiedExpId = $state<number | string | null>(null);
+	let activeLeaderboardFilterCount = $derived(
+		(leaderboardPeriodPreset !== 'all' ? 1 : 0) +
+			(leaderboardStartDate || leaderboardEndDate ? 1 : 0) +
+			(leaderboardMinDays > 0 ? 1 : 0) +
+			(leaderboardStrategy !== 'all' ? 1 : 0) +
+			(leaderboardSource !== 'all' ? 1 : 0) +
+			(leaderboardBestOnly ? 1 : 0)
+	);
 
 	// Knowledge Base (LLM-Wiki) State
 	let kbEntries = $state<any[]>([]);
+	let isKbLoading = $state(false);
+	let mobileKbFiltersOpen = $state(false);
 	let kbStrategies = $state<{ slug: string; label: string }[]>([
 		{ slug: '_global', label: 'Global (Cross-Strategy)' },
 		{ slug: 'naked_put', label: 'Naked Put' },
@@ -1458,6 +1470,17 @@
 	let kbSelectedCategory = $state('all');
 	let kbSelectedBucket = $state('all');
 	let kbSearchQuery = $state('');
+	let activeKbFilterCount = $derived(
+		(kbSearchQuery.trim() ? 1 : 0) +
+			(kbSelectedStrategy !== 'all' ? 1 : 0) +
+			(kbSelectedCategory !== 'all' ? 1 : 0) +
+			(kbSelectedBucket !== 'all' ? 1 : 0) +
+			(kbSelectedDomain !== 'all' ? 1 : 0)
+	);
+	let activeCustomRulesCount = $derived(
+		customEntryRulesText.split('\n').map((s) => s.trim()).filter(Boolean).length +
+			customExitRulesText.split('\n').map((s) => s.trim()).filter(Boolean).length
+	);
 	let kbSelectedEntry = $state<any | null>(null);
 	let kbDomainIndexMd = $state('');
 	let kbShowRawIndex = $state(false);
@@ -1655,6 +1678,7 @@
 	}
 
 	async function loadKnowledgeBase() {
+		isKbLoading = true;
 		try {
 			const params = new URLSearchParams({
 				strategy: kbSelectedStrategy,
@@ -1681,6 +1705,8 @@
 			}
 		} catch (e) {
 			console.warn('Could not load knowledge base:', e);
+		} finally {
+			isKbLoading = false;
 		}
 	}
 
@@ -1766,6 +1792,7 @@
 	});
 
 	async function loadTopExperiments() {
+		isLeaderboardLoading = true;
 		try {
 			const params = new URLSearchParams({
 				metric: selectedSort,
@@ -1784,6 +1811,8 @@
 			}
 		} catch (e) {
 			console.warn('Backend not yet reachable on static build:', e);
+		} finally {
+			isLeaderboardLoading = false;
 		}
 	}
 
@@ -2323,7 +2352,7 @@
 		<div class="flex flex-shrink-0 items-center gap-2 sm:gap-3 order-2 lg:order-3">
 			<span title="Dokploy Live" class="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/10 px-2 sm:px-2.5 py-0.5 sm:py-1 text-[10px] sm:text-[11px] font-medium text-emerald-400 border border-emerald-500/20 whitespace-nowrap">
 				<span class="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
-				<span><span class="hidden sm:inline">Dokploy </span>Live</span>
+				<span class="inline-flex items-center gap-1"><span class="hidden sm:inline">Dokploy</span><span>Live</span></span>
 			</span>
 		</div>
 	</header>
@@ -2843,31 +2872,33 @@
 
 							<div class="grid grid-cols-2 gap-3 text-xs">
 								<div>
-									<label class="block text-[10px] font-medium text-slate-400">Startdatum</label>
+									<label for="studio-start-date" class="block text-[10px] font-medium text-slate-400">Startdatum</label>
 									<input
+										id="studio-start-date"
 										type="date"
 										bind:value={startDate}
-										class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 focus:border-sky-500 focus:outline-none"
+										class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-2 sm:py-1.5 text-xs text-slate-200 focus:border-sky-500 focus:outline-none"
 									/>
 								</div>
 								<div>
-									<label class="block text-[10px] font-medium text-slate-400">Enddatum</label>
+									<label for="studio-end-date" class="block text-[10px] font-medium text-slate-400">Enddatum</label>
 									<input
+										id="studio-end-date"
 										type="date"
 										bind:value={endDate}
-										class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 focus:border-sky-500 focus:outline-none"
+										class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-2 sm:py-1.5 text-xs text-slate-200 focus:border-sky-500 focus:outline-none"
 									/>
 								</div>
 							</div>
 
 							<!-- Quick Date Preset Buttons -->
-							<div class="mt-2.5 flex flex-wrap gap-1">
+							<div class="mt-2.5 flex flex-wrap gap-1.5">
 								<button
 									onclick={() => {
 										startDate = '2023-01-01';
 										endDate = '2023-12-31';
 									}}
-									class="rounded bg-slate-800 px-2 py-0.5 text-[10px] text-slate-400 hover:text-white"
+									class="rounded bg-slate-800 px-2.5 py-1 sm:px-2 sm:py-0.5 text-[10px] text-slate-400 hover:text-white"
 								>
 									2023 (1J)
 								</button>
@@ -2876,7 +2907,7 @@
 										startDate = '2022-01-01';
 										endDate = '2022-12-31';
 									}}
-									class="rounded bg-slate-800 px-2 py-0.5 text-[10px] text-slate-400 hover:text-white"
+									class="rounded bg-slate-800 px-2.5 py-1 sm:px-2 sm:py-0.5 text-[10px] text-slate-400 hover:text-white"
 								>
 									2022 Bear Market
 								</button>
@@ -2885,7 +2916,7 @@
 										startDate = '2020-01-01';
 										endDate = '2023-12-31';
 									}}
-									class="rounded bg-slate-800 px-2 py-0.5 text-[10px] text-slate-400 hover:text-white"
+									class="rounded bg-slate-800 px-2.5 py-1 sm:px-2 sm:py-0.5 text-[10px] text-slate-400 hover:text-white"
 								>
 									2020-2023 (4J)
 								</button>
@@ -2893,21 +2924,23 @@
 
 							<div class="grid grid-cols-2 gap-3 mt-3 text-xs border-t border-slate-800/80 pt-3">
 								<div>
-									<label class="block text-[10px] font-medium text-slate-400">Startkapital ($)</label>
+									<label for="studio-initial-capital" class="block text-[10px] font-medium text-slate-400">Startkapital ($)</label>
 									<input
+										id="studio-initial-capital"
 										type="number"
 										step="10000"
 										bind:value={initialCapital}
-										class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 focus:border-sky-500 focus:outline-none"
+										class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-2 sm:py-1.5 text-xs text-slate-200 focus:border-sky-500 focus:outline-none"
 									/>
 								</div>
 								<div>
-									<label class="block text-[10px] font-medium text-slate-400">Slippage ($/Leg)</label>
+									<label for="studio-slippage" class="block text-[10px] font-medium text-slate-400">Slippage ($/Leg)</label>
 									<input
+										id="studio-slippage"
 										type="number"
 										step="0.01"
 										bind:value={slippage}
-										class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 focus:border-sky-500 focus:outline-none"
+										class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-2 sm:py-1.5 text-xs text-slate-200 focus:border-sky-500 focus:outline-none"
 									/>
 								</div>
 							</div>
@@ -2998,13 +3031,13 @@
 
 							<!-- Weekdays Selection -->
 							<div class="mt-3">
-								<label class="block text-[10px] font-medium text-slate-400 mb-1">Einstiegstage (Weekdays):</label>
-								<div class="flex items-center gap-1.5">
+								<span class="block text-[10px] font-medium text-slate-400 mb-1">Einstiegstage (Weekdays):</span>
+								<div class="flex flex-wrap items-center gap-1.5">
 									{#each weekdayLabels as day}
 										<button
 											type="button"
 											onclick={() => toggleWeekday(day.id)}
-											class="h-7 w-9 rounded text-xs font-bold transition {weekdays.includes(day.id)
+											class="h-9 w-10 sm:h-7 sm:w-9 rounded text-xs font-bold transition {weekdays.includes(day.id)
 												? 'bg-sky-600 text-white shadow-sm'
 												: 'bg-slate-950 text-slate-400 hover:text-white border border-slate-800'}"
 										>
@@ -3017,33 +3050,36 @@
 							<!-- Exit Rules: Profit Target & Stop Loss -->
 							<div class="grid grid-cols-3 gap-2 mt-3 border-t border-slate-800/80 pt-3 text-xs">
 								<div>
-									<label class="block text-[10px] font-medium text-slate-400">Profit Target</label>
+									<label for="studio-profit-target" class="block text-[10px] font-medium text-slate-400">Profit Target</label>
 									<input
+										id="studio-profit-target"
 										type="number"
 										step="0.05"
 										bind:value={profitTargetPct}
-										class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-center font-mono text-xs text-white"
+										class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 sm:py-1 text-center font-mono text-xs text-white"
 									/>
 									<span class="text-[9px] text-slate-500 text-center block mt-0.5">{(profitTargetPct * 100).toFixed(0)}%</span>
 								</div>
 								<div>
-									<label class="block text-[10px] font-medium text-slate-400">Stop Loss</label>
+									<label for="studio-stop-loss" class="block text-[10px] font-medium text-slate-400">Stop Loss</label>
 									<input
+										id="studio-stop-loss"
 										type="number"
 										step="0.25"
 										bind:value={stopLossPct}
-										class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-center font-mono text-xs text-white"
+										class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 sm:py-1 text-center font-mono text-xs text-white"
 									/>
 									<span class="text-[9px] text-slate-500 text-center block mt-0.5">{(stopLossPct * 100).toFixed(0)}%</span>
 								</div>
 								<div>
-									<label class="block text-[10px] font-medium text-slate-400">DTE Exit</label>
+									<label for="studio-dte-exit" class="block text-[10px] font-medium text-slate-400">DTE Exit</label>
 									<input
+										id="studio-dte-exit"
 										type="number"
 										min="0"
 										max="10"
 										bind:value={dteLimit}
-										class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-center font-mono text-xs text-white"
+										class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 sm:py-1 text-center font-mono text-xs text-white"
 									/>
 									<span class="text-[9px] text-slate-500 text-center block mt-0.5">&le; {dteLimit} DTE</span>
 								</div>
@@ -3051,12 +3087,17 @@
 
 							<!-- Custom Rules (Simple indicator expressions for Entry & Exit) -->
 							<div class="mt-3 border-t border-slate-800/80 pt-3">
-								<div class="flex items-center justify-between mb-1.5">
+								<div class="flex flex-wrap items-center justify-between gap-2 mb-1.5">
 									<div class="flex items-center gap-1.5">
 										<Sliders class="h-3.5 w-3.5 text-sky-400" />
 										<span class="text-[10px] font-bold uppercase tracking-wider text-slate-300">
 											Benutzerdefinierte Regeln (Custom Rules)
 										</span>
+										{#if activeCustomRulesCount > 0}
+											<span class="rounded bg-sky-500/20 border border-sky-500/30 px-1.5 py-0.5 text-[9px] font-bold text-sky-300">
+												{activeCustomRulesCount} aktiv
+											</span>
+										{/if}
 									</div>
 									<button
 										type="button"
@@ -3159,8 +3200,13 @@
 							<div class="flex items-center gap-2">
 								<RotateCw class="h-4 w-4 text-amber-400" />
 								<div>
-									<h3 class="text-xs font-bold uppercase tracking-wider text-slate-200">
-										Positionen Rollen (Option Rolling)
+									<h3 class="text-xs font-bold uppercase tracking-wider text-slate-200 flex flex-wrap items-center gap-2">
+										<span>Positionen Rollen (Option Rolling)</span>
+										{#if useRolling}
+											<span class="rounded bg-amber-500/20 border border-amber-500/30 px-1.5 py-0.5 text-[9px] font-bold text-amber-300 normal-case tracking-normal">
+												Aktiv ({rollTrigger})
+											</span>
+										{/if}
 									</h3>
 									<p class="text-[10px] text-slate-400">
 										Verteidigungs- und Anpassungsregeln bei Erreichen von DTE, Delta oder PnL Schwellen
@@ -3973,6 +4019,8 @@
 									<!-- Hover trigger bars across the SVG -->
 									{#each chartPoints as p, i}
 										<rect
+											role="presentation"
+											aria-hidden="true"
 											x={Math.max(0, p.x - svgWidth / chartPoints.length / 2)}
 											y="0"
 											width={svgWidth / chartPoints.length}
@@ -4963,20 +5011,20 @@
 							<p class="text-xs text-slate-400">Alle im Labor sowie manuell im Studio durchgeführten Backtest-Runs & Strategie-Setups</p>
 						</div>
 
-						<div class="flex flex-wrap items-center gap-2.5">
+						<div class="flex flex-wrap items-center gap-2 sm:gap-2.5 w-full md:w-auto">
 							<!-- Source Filter Tabs -->
 							<div class="flex items-center rounded-lg border border-slate-800 bg-slate-950 p-0.5">
 								<button
 									type="button"
 									onclick={() => { leaderboardSource = 'all'; loadTopExperiments(); }}
-									class="rounded-md px-2.5 py-1 text-xs font-medium transition {leaderboardSource === 'all' ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-white'}"
+									class="rounded-md px-2.5 py-1.5 sm:py-1 text-xs font-medium transition {leaderboardSource === 'all' ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-white'}"
 								>
 									Alle ({topExperiments.length})
 								</button>
 								<button
 									type="button"
 									onclick={() => { leaderboardSource = 'lab'; loadTopExperiments(); }}
-									class="flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium transition {leaderboardSource === 'lab' ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-white'}"
+									class="flex items-center gap-1 rounded-md px-2.5 py-1.5 sm:py-1 text-xs font-medium transition {leaderboardSource === 'lab' ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-white'}"
 								>
 									<Sparkles class="h-3 w-3" />
 									<span>Labor</span>
@@ -4984,15 +5032,35 @@
 								<button
 									type="button"
 									onclick={() => { leaderboardSource = 'studio'; loadTopExperiments(); }}
-									class="flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium transition {leaderboardSource === 'studio' ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-white'}"
+									class="flex items-center gap-1 rounded-md px-2.5 py-1.5 sm:py-1 text-xs font-medium transition {leaderboardSource === 'studio' ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-white'}"
 								>
 									<Sliders class="h-3 w-3" />
 									<span>Studio</span>
 								</button>
 							</div>
 
+							<!-- Mobile Collapsible Filter Toggle (< md) -->
+							<button
+								type="button"
+								onclick={() => (mobileLeaderboardFiltersOpen = !mobileLeaderboardFiltersOpen)}
+								class="md:hidden ml-auto flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 transition"
+							>
+								<Filter class="h-3.5 w-3.5 text-sky-400" />
+								<span>Filter</span>
+								{#if activeLeaderboardFilterCount > 0}
+									<span class="rounded-full bg-sky-600 px-1.5 py-0.5 text-[10px] font-bold text-white leading-none">
+										{activeLeaderboardFilterCount}
+									</span>
+								{/if}
+								{#if mobileLeaderboardFiltersOpen}
+									<ChevronUp class="h-3.5 w-3.5 text-slate-400" />
+								{:else}
+									<ChevronDown class="h-3.5 w-3.5 text-slate-400" />
+								{/if}
+							</button>
+
 							<!-- Only Best per Session Checkbox -->
-							<label class="flex items-center gap-1.5 cursor-pointer text-xs text-slate-300 bg-slate-900 border border-slate-800 px-2 py-1 rounded-lg">
+							<label class="{mobileLeaderboardFiltersOpen ? 'flex' : 'hidden md:flex'} items-center gap-1.5 cursor-pointer text-xs text-slate-300 bg-slate-900 border border-slate-800 px-2.5 py-1.5 sm:px-2 sm:py-1 rounded-lg">
 								<input
 									type="checkbox"
 									bind:checked={leaderboardBestOnly}
@@ -5006,12 +5074,12 @@
 							</label>
 
 							<!-- Sort Select -->
-							<div class="flex items-center gap-1 text-xs text-slate-400">
+							<div class="{mobileLeaderboardFiltersOpen ? 'flex' : 'hidden md:flex'} items-center gap-1 text-xs text-slate-400">
 								<span>Sortierung:</span>
 								<select
 									bind:value={selectedSort}
 									onchange={loadTopExperiments}
-									class="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-white"
+									class="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 sm:py-1 text-xs text-white"
 								>
 									<option value="sharpe_ratio">Sharpe Ratio</option>
 									<option value="cagr">CAGR (%)</option>
@@ -5022,12 +5090,12 @@
 							</div>
 
 							<!-- Limit Select -->
-							<div class="flex items-center gap-1 text-xs text-slate-400">
+							<div class="{mobileLeaderboardFiltersOpen ? 'flex' : 'hidden md:flex'} items-center gap-1 text-xs text-slate-400">
 								<span>Limit:</span>
 								<select
 									bind:value={leaderboardLimit}
 									onchange={loadTopExperiments}
-									class="rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-white"
+									class="rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 sm:py-1 text-xs text-white"
 								>
 									<option value={10}>10</option>
 									<option value={25}>25</option>
@@ -5039,8 +5107,8 @@
 					</div>
 
 					<!-- Second Row: Time Horizon & Parameter Filtering Bar -->
-					<div class="flex flex-wrap items-center justify-between gap-2.5 pt-1 text-xs text-slate-400">
-						<div class="flex flex-wrap items-center gap-2">
+					<div class="{mobileLeaderboardFiltersOpen ? 'flex' : 'hidden md:flex'} flex-wrap items-center justify-between gap-2.5 pt-1 text-xs text-slate-400">
+						<div class="flex flex-wrap items-center gap-2 w-full md:w-auto">
 							<!-- Time Horizon Presets -->
 							<div class="flex items-center gap-1">
 								<Calendar class="h-3.5 w-3.5 text-sky-400" />
@@ -5048,7 +5116,7 @@
 								<select
 									value={leaderboardPeriodPreset}
 									onchange={(e) => handlePeriodPresetChange(e.currentTarget.value)}
-									class="rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-white"
+									class="rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 sm:py-1 text-xs text-white"
 								>
 									<option value="all">Alle Zeiträume</option>
 									<option value="2024">2024 (01/24 - 12/24)</option>
@@ -5086,7 +5154,7 @@
 								<select
 									bind:value={leaderboardMinDays}
 									onchange={loadTopExperiments}
-									class="rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-white"
+									class="rounded-lg border border-slate-700 bg-slate-900 px-2 py-2 sm:py-1 text-xs text-white"
 								>
 									<option value={0}>Alle Laufzeiten</option>
 									<option value={30}>&ge; 1 Monat (30 Tage)</option>
@@ -5106,7 +5174,7 @@
 								<select
 									bind:value={leaderboardStrategy}
 									onchange={loadTopExperiments}
-									class="rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-white"
+									class="rounded-lg border border-slate-700 bg-slate-900 px-2 py-2 sm:py-1 text-xs text-white"
 								>
 									<option value="all">Alle Strategien</option>
 									{#each kbStrategies.filter((s) => s.slug !== '_global') as st}
@@ -5464,7 +5532,20 @@
 						</div>
 					{/each}
 
-					{#if topExperiments.length === 0}
+					{#if isLeaderboardLoading && topExperiments.length === 0}
+						<div class="space-y-3">
+							{#each [1, 2, 3] as _}
+								<div class="rounded-xl border border-slate-800 bg-slate-900/60 p-4 animate-pulse space-y-2.5">
+									<div class="flex gap-2">
+										<div class="h-4 w-20 rounded bg-slate-800"></div>
+										<div class="h-4 w-24 rounded bg-slate-800"></div>
+									</div>
+									<div class="h-3.5 w-3/4 rounded bg-slate-800"></div>
+									<div class="h-10 w-full rounded-lg bg-slate-800/70"></div>
+								</div>
+							{/each}
+						</div>
+					{:else if topExperiments.length === 0}
 						<div class="rounded-xl border border-slate-800 bg-slate-900/80 p-8 text-center text-slate-500 italic text-xs">
 							Keine Experimente für diesen Filter gefunden. Starte einen Lauf im Studio oder führe eine Forschung im Labor durch!
 						</div>
@@ -5626,7 +5707,16 @@
 									</tr>
 								{/if}
 							{/each}
-							{#if topExperiments.length === 0}
+							{#if isLeaderboardLoading && topExperiments.length === 0}
+								<tr>
+									<td colspan="10" class="p-8 text-center text-slate-400 font-sans text-xs">
+										<span class="inline-flex items-center gap-2">
+											<RefreshCw class="h-3.5 w-3.5 animate-spin text-sky-400" />
+											<span>Lade Leaderboard-Experimente...</span>
+										</span>
+									</td>
+								</tr>
+							{:else if topExperiments.length === 0}
 								<tr>
 									<td colspan="10" class="p-8 text-center text-slate-500 italic font-sans text-xs">
 										Keine Experimente für diesen Filter gefunden. Starte einen Lauf im Studio oder führe eine Forschung im Labor durch!
@@ -5651,18 +5741,36 @@
 						</p>
 					</div>
 
-					<div class="flex flex-wrap items-center gap-2">
+					<div class="flex flex-wrap items-center gap-2 w-full md:w-auto">
 						<input
 							type="text"
 							bind:value={kbSearchQuery}
 							oninput={loadKnowledgeBase}
 							placeholder="Suche in Hxxx / Ixxx / Blindspots..."
-							class="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-white placeholder-slate-500 focus:border-sky-500 focus:outline-none w-56"
+							class="flex-1 min-w-0 md:flex-initial rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 sm:py-1.5 text-xs text-white placeholder-slate-500 focus:border-sky-500 focus:outline-none md:w-56"
 						/>
+						<button
+							type="button"
+							onclick={() => (mobileKbFiltersOpen = !mobileKbFiltersOpen)}
+							class="md:hidden flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 transition"
+						>
+							<Filter class="h-3.5 w-3.5 text-sky-400" />
+							<span>Filter</span>
+							{#if activeKbFilterCount > 0}
+								<span class="rounded-full bg-sky-600 px-1.5 py-0.5 text-[10px] font-bold text-white leading-none">
+									{activeKbFilterCount}
+								</span>
+							{/if}
+							{#if mobileKbFiltersOpen}
+								<ChevronUp class="h-3.5 w-3.5 text-slate-400" />
+							{:else}
+								<ChevronDown class="h-3.5 w-3.5 text-slate-400" />
+							{/if}
+						</button>
 						<select
 							bind:value={kbSelectedStrategy}
 							onchange={loadKnowledgeBase}
-							class="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
+							class="{mobileKbFiltersOpen ? 'block' : 'hidden md:block'} w-full sm:w-auto rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-2 sm:py-1.5 text-xs text-white"
 						>
 							<option value="all">Alle Strategien</option>
 							{#each kbStrategies as st}
@@ -5672,7 +5780,7 @@
 						<select
 							bind:value={kbSelectedCategory}
 							onchange={loadKnowledgeBase}
-							class="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
+							class="{mobileKbFiltersOpen ? 'block' : 'hidden md:block'} w-full sm:w-auto rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-2 sm:py-1.5 text-xs text-white"
 						>
 							<option value="all">Hypotheses & Insights</option>
 							<option value="hypotheses">Nur Hypotheses (Hxxx)</option>
@@ -5681,7 +5789,7 @@
 						<select
 							bind:value={kbSelectedBucket}
 							onchange={loadKnowledgeBase}
-							class="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
+							class="{mobileKbFiltersOpen ? 'block' : 'hidden md:block'} w-full sm:w-auto rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-2 sm:py-1.5 text-xs text-white"
 						>
 							<option value="all">Alle Prioritäts-Stufen</option>
 							<option value="CONTRADICTED">CONTRADICTED (Dead-Ends)</option>
@@ -5693,20 +5801,20 @@
 						<button
 							type="button"
 							onclick={loadKnowledgeBase}
-							class="flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
+							class="flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-2 sm:py-1.5 text-xs text-slate-200 hover:bg-slate-700"
 						>
-							<RefreshCw class="h-3.5 w-3.5" />
+							<RefreshCw class="h-3.5 w-3.5 {isKbLoading ? 'animate-spin text-sky-400' : ''}" />
 							<span>Sync</span>
 						</button>
 					</div>
 				</div>
 
 				<!-- 8 Domain Filter Pills -->
-				<div class="flex flex-wrap items-center gap-1.5 bg-slate-900/70 border border-slate-800 rounded-xl p-2">
+				<div class="{mobileKbFiltersOpen ? 'flex' : 'hidden md:flex'} flex-wrap items-center gap-1.5 bg-slate-900/70 border border-slate-800 rounded-xl p-2">
 					<button
 						type="button"
 						onclick={() => { kbSelectedDomain = 'all'; loadKnowledgeBase(); }}
-						class="rounded-lg px-2.5 py-1 text-[11px] font-semibold transition {kbSelectedDomain === 'all' ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-white hover:bg-slate-800'}"
+						class="rounded-lg px-2.5 py-1.5 sm:py-1 text-[11px] font-semibold transition {kbSelectedDomain === 'all' ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-white hover:bg-slate-800'}"
 					>
 						Alle 8 Domänen
 					</button>
@@ -5714,7 +5822,7 @@
 						<button
 							type="button"
 							onclick={() => { kbSelectedDomain = dom.slug; loadKnowledgeBase(); }}
-							class="rounded-lg px-2.5 py-1 text-[11px] font-mono transition {kbSelectedDomain === dom.slug ? 'bg-sky-600 text-white font-bold' : 'text-slate-400 hover:text-white hover:bg-slate-800'}"
+							class="rounded-lg px-2.5 py-1.5 sm:py-1 text-[11px] font-mono transition {kbSelectedDomain === dom.slug ? 'bg-sky-600 text-white font-bold' : 'text-slate-400 hover:text-white hover:bg-slate-800'}"
 						>
 							{dom.slug}
 						</button>
@@ -5805,7 +5913,20 @@
 							</button>
 						{/each}
 
-						{#if kbEntries.length === 0}
+						{#if isKbLoading && kbEntries.length === 0}
+							<div class="space-y-2.5">
+								{#each [1, 2, 3] as _}
+									<div class="rounded-xl border border-slate-800 bg-slate-900/60 p-3.5 animate-pulse space-y-2">
+										<div class="flex gap-2">
+											<div class="h-4 w-16 rounded bg-slate-800"></div>
+											<div class="h-4 w-28 rounded bg-slate-800"></div>
+										</div>
+										<div class="h-3.5 w-4/5 rounded bg-slate-800"></div>
+										<div class="h-3 w-1/2 rounded bg-slate-800/70"></div>
+									</div>
+								{/each}
+							</div>
+						{:else if kbEntries.length === 0}
 							<div class="rounded-xl border border-dashed border-slate-800 p-8 text-center text-xs text-slate-500">
 								Keine Einträge für diese Filterkombination vorhanden.
 							</div>
@@ -6492,28 +6613,31 @@
 
 					<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 bg-slate-950/60 p-3.5 rounded-lg border border-slate-800">
 						<div>
-							<label class="text-[11px] font-semibold text-slate-400 block mb-1">Startdatum (optional)</label>
+							<label for="thetadata-start-date" class="text-[11px] font-semibold text-slate-400 block mb-1">Startdatum (optional)</label>
 							<input
+								id="thetadata-start-date"
 								type="date"
 								bind:value={thetadataStartDate}
 								placeholder="YYYY-MM-DD"
-								class="w-full rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white focus:border-sky-500 focus:outline-none"
+								class="w-full rounded-md border border-slate-700 bg-slate-900 px-2.5 py-2 sm:py-1.5 text-xs text-white focus:border-sky-500 focus:outline-none"
 							/>
 						</div>
 						<div>
-							<label class="text-[11px] font-semibold text-slate-400 block mb-1">Enddatum (optional)</label>
+							<label for="thetadata-end-date" class="text-[11px] font-semibold text-slate-400 block mb-1">Enddatum (optional)</label>
 							<input
+								id="thetadata-end-date"
 								type="date"
 								bind:value={thetadataEndDate}
 								placeholder="YYYY-MM-DD"
-								class="w-full rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white focus:border-sky-500 focus:outline-none"
+								class="w-full rounded-md border border-slate-700 bg-slate-900 px-2.5 py-2 sm:py-1.5 text-xs text-white focus:border-sky-500 focus:outline-none"
 							/>
 						</div>
 						<div>
-							<label class="text-[11px] font-semibold text-slate-400 block mb-1">Sync-Ziel</label>
+							<label for="thetadata-sync-target" class="text-[11px] font-semibold text-slate-400 block mb-1">Sync-Ziel</label>
 							<select
+								id="thetadata-sync-target"
 								bind:value={thetadataSyncTarget}
-								class="w-full rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white focus:border-sky-500 focus:outline-none"
+								class="w-full rounded-md border border-slate-700 bg-slate-900 px-2.5 py-2 sm:py-1.5 text-xs text-white focus:border-sky-500 focus:outline-none"
 							>
 								<option value="all">Optionen & Index EOD</option>
 								<option value="index">Nur Index EOD</option>
