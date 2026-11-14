@@ -376,6 +376,41 @@ class SimpleExit:
                 top_after = self.auth_client.get("/api/experiments/top?limit=50").json()
                 self.assertEqual([r["run_id"] for r in top_after], [r_valid2])
 
+    def test_ws_research_sweep_stop_returns_cancelled_with_partial_results(self):
+        import time
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_store = ExperimentStore(db_path=os.path.join(tmpdir, "test_ws_cancel.db"))
+
+            def fake_sweep(**kwargs):
+                cb = kwargs.get("progress_callback")
+                cancel_ev = kwargs.get("cancel_event")
+                partial = [{"iteration": 0, "is_baseline": True, "sharpe_ratio": 1.25}]
+                if cb:
+                    cb({"iteration": 0, "status": "BASELINE_COMPLETED", "sharpe": 1.25, "summary": partial[0]})
+                for _ in range(50):
+                    if cancel_ev and cancel_ev.is_set():
+                        break
+                    time.sleep(0.02)
+                return partial
+
+            with patch("server.main.store", tmp_store), patch("server.main.orchestrator.run_autonomous_sweep", side_effect=fake_sweep):
+                with self.auth_client.websocket_connect("/ws/research/sweep") as ws:
+                    ws.send_json({"goal_prompt": "Test WS Cancel", "base_config": {}, "max_iterations": 2})
+                    msg1 = ws.receive_json()
+                    self.assertEqual(msg1["type"], "SESSION_CREATED")
+
+                    msg2 = ws.receive_json()
+                    self.assertEqual(msg2["type"], "PROGRESS")
+                    self.assertEqual(msg2["data"]["status"], "BASELINE_COMPLETED")
+                    self.assertEqual(msg2["data"]["summary"]["iteration"], 0)
+
+                    ws.send_json({"type": "STOP"})
+                    msg3 = ws.receive_json()
+                    self.assertEqual(msg3["type"], "CANCELLED")
+                    self.assertEqual(len(msg3["results"]), 1)
+                    self.assertEqual(msg3["results"][0]["iteration"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

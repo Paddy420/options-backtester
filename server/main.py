@@ -709,6 +709,7 @@ async def websocket_sweep(websocket: WebSocket):
     await websocket.accept()
     cancel_event = threading.Event()
     watch_task = None
+    heartbeat_task = None
     try:
         init_data_raw = await websocket.receive_text()
         req = json.loads(init_data_raw)
@@ -753,7 +754,18 @@ async def websocket_sweep(websocket: WebSocket):
             except Exception:
                 cancel_event.set()
 
+        async def _heartbeat():
+            try:
+                while not cancel_event.is_set():
+                    await asyncio.sleep(15)
+                    if cancel_event.is_set():
+                        break
+                    await websocket.send_json({"type": "PING"})
+            except Exception:
+                cancel_event.set()
+
         watch_task = asyncio.create_task(_watch_client_disconnect())
+        heartbeat_task = asyncio.create_task(_heartbeat())
 
         # Run sweep in executor with cooperative cancel_event
         results = await loop.run_in_executor(
@@ -772,6 +784,11 @@ async def websocket_sweep(websocket: WebSocket):
         )
         if not cancel_event.is_set():
             await websocket.send_json({"type": "COMPLETED", "session_id": s_id, "results": results})
+        else:
+            try:
+                await websocket.send_json({"type": "CANCELLED", "session_id": s_id, "results": results})
+            except Exception:
+                pass
     except WebSocketDisconnect:
         cancel_event.set()
     except Exception as e:
@@ -782,6 +799,8 @@ async def websocket_sweep(websocket: WebSocket):
             pass
     finally:
         cancel_event.set()
+        if heartbeat_task is not None and not heartbeat_task.done():
+            heartbeat_task.cancel()
         if watch_task is not None and not watch_task.done():
             watch_task.cancel()
 

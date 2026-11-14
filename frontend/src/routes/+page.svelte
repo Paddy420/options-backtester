@@ -1478,21 +1478,70 @@
 		sweepStatus = `Mutation aus Gen ${r.iteration} als neue Ausgangsbasis gesetzt!`;
 	}
 
+	let sweepStopTimer: ReturnType<typeof setTimeout> | null = null;
+
+	function upsertSweepResult(summary: any) {
+		if (!summary) return;
+		const iterKey = summary.iteration;
+		const idx = sweepResults.findIndex((r) => r.iteration === iterKey);
+		if (idx >= 0) {
+			const updated = [...sweepResults];
+			updated[idx] = summary;
+			sweepResults = updated;
+		} else {
+			sweepResults = [...sweepResults, summary].sort((a, b) => (a.iteration ?? 0) - (b.iteration ?? 0));
+		}
+	}
+
 	function stopSweep() {
+		if (sweepStopTimer) {
+			clearTimeout(sweepStopTimer);
+			sweepStopTimer = null;
+		}
+		if (sweepWs && sweepWs.readyState === WebSocket.OPEN) {
+			sweepStatus = 'Breche Forschung ab (sichere bisherige Ergebnisse)...';
+			try {
+				sweepWs.send(JSON.stringify({ type: 'STOP' }));
+			} catch (_) {}
+			const wsToClose = sweepWs;
+			sweepStopTimer = setTimeout(() => {
+				sweepStopTimer = null;
+				if (sweepWs === wsToClose) {
+					try {
+						wsToClose.close();
+					} catch (_) {}
+					sweepWs = null;
+				}
+				isSweeping = false;
+				sweepStatus =
+					sweepResults.length > 0
+						? `Forschung vom Benutzer gestoppt (${sweepResults.length} Generation(en) gespeichert).`
+						: 'Forschung vom Benutzer gestoppt (laufender Backtest hatte noch keine Ergebnisse gespeichert).';
+				loadTopExperiments();
+				loadKnowledgeBase();
+			}, 2000);
+			return;
+		}
 		if (sweepWs) {
 			try {
-				if (sweepWs.readyState === WebSocket.OPEN) {
-					sweepWs.send(JSON.stringify({ type: 'STOP' }));
-				}
+				sweepWs.close();
 			} catch (_) {}
-			sweepWs.close();
 			sweepWs = null;
 		}
 		isSweeping = false;
-		sweepStatus = 'Forschung vom Benutzer gestoppt.';
+		sweepStatus =
+			sweepResults.length > 0
+				? `Forschung vom Benutzer gestoppt (${sweepResults.length} Generation(en) gespeichert).`
+				: 'Forschung vom Benutzer gestoppt.';
+		loadTopExperiments();
+		loadKnowledgeBase();
 	}
 
 	function startSweepWebSocket() {
+		if (sweepStopTimer) {
+			clearTimeout(sweepStopTimer);
+			sweepStopTimer = null;
+		}
 		isSweeping = true;
 		sweepLogs = [];
 		sweepResults = [];
@@ -1557,18 +1606,42 @@
 
 		ws.onmessage = (event) => {
 			const msg = JSON.parse(event.data);
+			if (msg.type === 'PING' || msg.type === 'SESSION_CREATED') {
+				return;
+			}
 			if (msg.type === 'PROGRESS') {
-				if (msg.data.status === 'BASELINE_RUN') {
-					sweepStatus = `Führe Benchmark der Ausgangs-Strategie aus...`;
+				if (msg.data.status === 'SCOUTING') {
+					sweepStatus = 'Durchsuche Knowledge Base nach relevanten Insights...';
+				} else if (msg.data.status === 'BASELINE_RUN') {
+					sweepStatus = 'Gen 0: Führe Benchmark der Ausgangs-Strategie aus...';
 				} else if (msg.data.status === 'BASELINE_COMPLETED') {
-					sweepStatus = `Ausgangs-Benchmark abgeschlossen (Sharpe: ${msg.data.sharpe?.toFixed(2) || '0.00'})! Starte Mutation...`;
+					sweepStatus = `Gen 0 abgeschlossen (Sharpe: ${msg.data.sharpe?.toFixed(2) ?? '0.00'})! Starte Mutation...`;
+					if (msg.data.summary) {
+						upsertSweepResult(msg.data.summary);
+						loadTopExperiments();
+					}
+				} else if (msg.data.status === 'ITERATION_COMPLETED') {
+					sweepStatus = `Gen ${msg.data.iteration ?? ''} abgeschlossen (Sharpe: ${msg.data.sharpe?.toFixed(2) ?? '0.00'}, ${msg.data.verdict || ''})`;
+					if (msg.data.summary) {
+						upsertSweepResult(msg.data.summary);
+						loadTopExperiments();
+					}
 				} else if (msg.data.status === 'REVIEWING') {
-					sweepStatus = `Phase 4: Agent führt Session-Review & Heuristik-Gegenprüfung durch...`;
+					sweepStatus = 'Phase 4: Agent führt Session-Review & Heuristik-Gegenprüfung durch...';
+				} else if (msg.data.status === 'CANCELLED') {
+					sweepStatus =
+						sweepResults.length > 0
+							? `Forschung abgebrochen (${sweepResults.length} Generation(en) gespeichert).`
+							: 'Forschung abgebrochen.';
 				} else {
-					sweepStatus = `Gen ${msg.data.iteration || ''}: ${msg.data.status || ''} ${msg.data.hypothesis ? '- ' + msg.data.hypothesis : ''}`;
+					sweepStatus = `Gen ${msg.data.iteration ?? ''}: ${msg.data.status || ''} ${msg.data.hypothesis ? '- ' + msg.data.hypothesis : ''}`;
 				}
 				sweepLogs.push(msg.data);
 			} else if (msg.type === 'COMPLETED') {
+				if (sweepStopTimer) {
+					clearTimeout(sweepStopTimer);
+					sweepStopTimer = null;
+				}
 				sweepStatus = 'Forschungszyklus erfolgreich abgeschlossen!';
 				sweepResults = msg.results || [];
 				isSweeping = false;
@@ -1576,7 +1649,28 @@
 				loadTopExperiments();
 				loadKnowledgeBase();
 				ws.close();
+			} else if (msg.type === 'CANCELLED') {
+				if (sweepStopTimer) {
+					clearTimeout(sweepStopTimer);
+					sweepStopTimer = null;
+				}
+				if (Array.isArray(msg.results) && msg.results.length > 0) {
+					sweepResults = msg.results;
+				}
+				sweepStatus =
+					sweepResults.length > 0
+						? `Forschung abgebrochen (${sweepResults.length} Generation(en) gespeichert).`
+						: 'Forschung vom Benutzer abgebrochen.';
+				isSweeping = false;
+				sweepWs = null;
+				loadTopExperiments();
+				loadKnowledgeBase();
+				ws.close();
 			} else if (msg.type === 'ERROR') {
+				if (sweepStopTimer) {
+					clearTimeout(sweepStopTimer);
+					sweepStopTimer = null;
+				}
 				sweepStatus = `Fehler: ${msg.error}`;
 				isSweeping = false;
 				sweepWs = null;
@@ -1585,9 +1679,30 @@
 		};
 
 		ws.onerror = () => {
+			if (sweepStopTimer) {
+				clearTimeout(sweepStopTimer);
+				sweepStopTimer = null;
+			}
 			sweepStatus = `WebSocket Fehler.`;
 			isSweeping = false;
 			sweepWs = null;
+		};
+
+		ws.onclose = () => {
+			if (sweepStopTimer) {
+				clearTimeout(sweepStopTimer);
+				sweepStopTimer = null;
+			}
+			if (isSweeping) {
+				isSweeping = false;
+				sweepWs = null;
+				sweepStatus =
+					sweepResults.length > 0
+						? `Verbindung geschlossen (${sweepResults.length} bisherige Generation(en) erhalten).`
+						: 'WebSocket-Verbindung unerwartet geschlossen.';
+				loadTopExperiments();
+				loadKnowledgeBase();
+			}
 		};
 	}
 

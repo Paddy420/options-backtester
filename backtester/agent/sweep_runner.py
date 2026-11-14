@@ -132,9 +132,12 @@ def run_baseline_benchmark(
             "iteration": 0,
             "status": "BASELINE_COMPLETED",
             "hypothesis": f"Ausgangsbasis: {strat_name}",
+            "run_id": baseline_run_id,
             "sharpe": baseline_metrics.get("sharpe_ratio", 0.0),
             "cagr": baseline_metrics.get("cagr", 0.0),
             "max_drawdown_pct": baseline_metrics.get("max_drawdown_pct", 0.0),
+            "total_trades": base_summary["total_trades"],
+            "summary": base_summary,
         })
 
     return base_summary, baseline_metrics, baseline_hypo_id
@@ -389,6 +392,8 @@ def run_autonomous_sweep(
         max_detailed_files=0,
     )
     kb_indexes_str = kb_retrieval.get("deep_indexes_markdown", "")
+    if progress_callback:
+        progress_callback({"iteration": 0, "status": "SCOUTING", "hypothesis": "Durchsuche Knowledge Base..."})
     try:
         scout_decision = agent.scout_knowledge(goal=goal, domain_indexes=kb_indexes_str)
     except Exception as scout_err:
@@ -592,6 +597,19 @@ def run_autonomous_sweep(
                 open_questions=["Which entry constraint prevented trade execution?"],
                 next_hypotheses=[],
             )
+        elif _is_cancelled():
+            sharpe_val = metrics.get("sharpe_ratio", 0.0)
+            critique = StrategyCritique(
+                verdict="FAILED" if "error" in metrics else ("PROMISING" if sharpe_val >= 1.2 else "NEUTRAL"),
+                supports_hypothesis=None,
+                failure_reason=None,
+                strengths=[],
+                weaknesses=[],
+                loss_clusters_analysis="LLM critique skipped because the sweep was cancelled after backtest completion.",
+                untested_blindspots=[],
+                open_questions=[],
+                next_hypotheses=[],
+            )
         else:
             if progress_callback:
                 progress_callback({"iteration": iteration + 1, "status": "CRITIQUING", "sharpe": metrics.get("sharpe_ratio", 0.0)})
@@ -688,6 +706,19 @@ def run_autonomous_sweep(
             "is_baseline": False,
         }
         history_results.append(result_summary)
+        if progress_callback:
+            progress_callback({
+                "iteration": iteration + 1,
+                "status": "ITERATION_COMPLETED",
+                "hypothesis": hypo.hypothesis_text,
+                "run_id": run_id,
+                "sharpe": metrics.get("sharpe_ratio", 0.0),
+                "cagr": metrics.get("cagr", 0.0),
+                "max_drawdown_pct": metrics.get("max_drawdown_pct", 0.0),
+                "total_trades": run_trades,
+                "verdict": verdict_str,
+                "summary": result_summary,
+            })
 
         run_sharpe = metrics.get("sharpe_ratio", 0.0)
         if "error" not in metrics and run_id:
@@ -740,6 +771,23 @@ def run_autonomous_sweep(
             kb_store=kb_store,
             progress_callback=progress_callback,
         )
+    elif history_results and _is_cancelled() and exp_store:
+        valid_runs = [
+            r for r in history_results
+            if r.get("run_id") and not r.get("error") and int(r.get("total_trades", 0) or 0) > 0
+        ]
+        if not valid_runs:
+            valid_runs = [r for r in history_results if r.get("run_id") and not r.get("error")]
+        if valid_runs:
+            best_partial = max(valid_runs, key=lambda x: x.get("sharpe_ratio", -999.0))
+            best_partial_id = best_partial.get("run_id")
+            if best_partial_id:
+                try:
+                    exp_store.mark_best_run(session_id, best_partial_id)
+                    for r in history_results:
+                        r["is_best_in_session"] = r.get("run_id") == best_partial_id
+                except Exception as e:
+                    logger.warning(f"Could not mark best partial run {best_partial_id}: {e}")
 
     final_status = "CANCELLED" if _is_cancelled() else "COMPLETED"
     exp_store.update_session_status(session_id, final_status)

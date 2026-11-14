@@ -890,3 +890,76 @@ def test_review_prompt_includes_existing_insights_and_hypothesis_prompt_mentions
     assert "Existing Guardrail Title" in captured_prompts[0]
 
 
+def test_sweep_streams_summaries_and_preserves_partial_results_on_cancel(tmp_path, monkeypatch):
+    import threading
+    from backtester.agent.orchestrator import StrategyAgentOrchestrator
+
+    db_file = str(tmp_path / "exp_cancel_partial.db")
+    kb = KnowledgeStore(base_dir=str(tmp_path / "kb_cancel_partial"), db_path=db_file)
+    exp = ExperimentStore(db_path=db_file)
+    s_id = exp.create_session("Cancel Partial Results")
+
+    orch = StrategyAgentOrchestrator(api_key="", kb_store=kb, exp_store=exp, allow_offline_mock=True)
+    cancel_event = threading.Event()
+    progress_events = []
+
+    def on_progress(ev):
+        progress_events.append(ev)
+        if ev.get("status") == "ITERATION_COMPLETED":
+            cancel_event.set()
+
+    monkeypatch.setattr(
+        "backtester.agent.orchestrator.execute_backtest_with_metrics",
+        lambda cfg: (
+            [{"date": "2023-01-02"}],
+            [{"pnl": 150.0, "entry_date": "2023-01-02", "exit_date": "2023-01-03"}],
+            {"sharpe_ratio": 1.35, "cagr": 11.0, "max_drawdown_pct": -4.0, "win_rate": 0.8, "total_trades": 5},
+        ),
+    )
+    monkeypatch.setattr("backtester.agent.orchestrator.ShockStressTester.evaluate_strategy", lambda self, cfg: [])
+
+    results = orch.run_autonomous_sweep(
+        session_id=s_id,
+        goal="Test cancel preserves partial results",
+        base_config_dict={
+            "symbol": "SPX",
+            "start_date": "2023-01-01",
+            "end_date": "2023-02-01",
+            "initial_capital": 100000.0,
+            "index_file_path": str(tmp_path / "index.parquet"),
+            "options_dir": str(tmp_path / "options"),
+            "legs": [],
+        },
+        max_iterations=3,
+        store=exp,
+        progress_callback=on_progress,
+        include_baseline=True,
+        cancel_event=cancel_event,
+    )
+
+    # Gen 0 (baseline) + Gen 1 completed before cancel stopped Gen 2
+    assert len(results) == 2
+    statuses = [e.get("status") for e in progress_events]
+    assert "SCOUTING" in statuses
+    assert "BASELINE_COMPLETED" in statuses
+    assert "ITERATION_COMPLETED" in statuses
+    assert "CANCELLED" in statuses
+
+    baseline_ev = next(e for e in progress_events if e.get("status") == "BASELINE_COMPLETED")
+    assert baseline_ev["summary"]["iteration"] == 0
+    assert baseline_ev["summary"]["is_baseline"] is True
+
+    iter_ev = next(e for e in progress_events if e.get("status") == "ITERATION_COMPLETED")
+    assert iter_ev["summary"]["iteration"] == 1
+
+    sess = exp.get_session(s_id)
+    assert sess is not None
+    assert sess["status"] == "CANCELLED"
+
+    # Best partial run is marked so Leaderboard (even with best_only=True) shows it
+    top_best = exp.get_top_hypotheses(best_only=True)
+    assert len(top_best) == 1
+    assert top_best[0]["session_id"] == s_id
+
+
+
