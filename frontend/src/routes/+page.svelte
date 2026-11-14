@@ -2153,25 +2153,25 @@
 
 <div class="flex min-h-screen w-full flex-col bg-slate-950 font-sans text-slate-100 antialiased selection:bg-sky-500/30 selection:text-white">
 	<!-- Top App Header -->
-	<header class="sticky top-0 z-30 flex h-14 flex-shrink-0 items-center justify-between border-b border-slate-800 bg-slate-900/95 backdrop-blur px-5">
-		<div class="flex items-center gap-3">
-			<div class="flex h-8 w-8 items-center justify-center rounded-lg bg-sky-500/20 text-sky-400">
+	<header class="sticky top-0 z-30 flex flex-wrap lg:flex-nowrap min-h-14 lg:h-14 flex-shrink-0 items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/95 backdrop-blur px-3.5 sm:px-5 py-2 lg:py-0">
+		<div class="flex items-center gap-2.5 sm:gap-3 min-w-0 order-1">
+			<div class="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-lg bg-sky-500/20 text-sky-400">
 				<TrendingUp class="h-5 w-5" />
 			</div>
-			<div>
+			<div class="min-w-0">
 				<div class="flex items-center gap-2">
-					<h1 class="text-sm font-bold tracking-tight text-white">Options Backtester & Lab</h1>
-					<span class="rounded bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-sky-400 border border-sky-500/20">Studio v2</span>
+					<h1 class="text-sm font-bold tracking-tight text-white truncate">Options Backtester & Lab</h1>
+					<span class="flex-shrink-0 rounded bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-sky-400 border border-sky-500/20">Studio v2</span>
 				</div>
-				<p class="text-[11px] text-slate-400">Polars Vector Engine &bull; Gemini 3.8 Flash Co-Pilot</p>
+				<p class="hidden sm:block text-[11px] text-slate-400 truncate">Polars Vector Engine &bull; Gemini 3.8 Flash Co-Pilot</p>
 			</div>
 		</div>
 
 		<!-- Main Workspace Tabs -->
-		<div class="flex items-center gap-1 rounded-lg bg-slate-950/70 p-1 border border-slate-800 overflow-x-auto max-w-full">
+		<nav aria-label="Hauptnavigation" class="order-3 lg:order-2 w-full lg:w-auto flex items-center gap-1 rounded-lg bg-slate-950/70 p-1 border border-slate-800 overflow-x-auto max-w-full">
 			<button
 				onclick={() => switchTab('studio')}
-				class="flex items-center gap-2 rounded-md px-3.5 py-1.5 text-xs font-medium transition {activeTab ===
+				class="flex flex-shrink-0 items-center gap-1.5 sm:gap-2 rounded-md px-2.5 sm:px-3.5 py-1.5 text-xs font-medium whitespace-nowrap transition {activeTab ===
 				'studio'
 					? 'bg-sky-600 text-white shadow-sm'
 					: 'text-slate-400 hover:text-white hover:bg-slate-800/50'}"
@@ -2181,7 +2181,7 @@
 			</button>
 			<button
 				onclick={() => switchTab('lab')}
-				class="flex items-center gap-2 rounded-md px-3.5 py-1.5 text-xs font-medium transition {activeTab ===
+				class="flex flex-shrink-0 items-center gap-1.5 sm:gap-2 rounded-md px-2.5 sm:px-3.5 py-1.5 text-xs font-medium whitespace-nowrap transition {activeTab ===
 				'lab'
 					? 'bg-sky-600 text-white shadow-sm'
 					: 'text-slate-400 hover:text-white hover:bg-slate-800/50'}"
@@ -2191,7 +2191,7 @@
 			</button>
 			<button
 				onclick={() => switchTab('experiments')}
-				class="flex items-center gap-2 rounded-md px-3.5 py-1.5 text-xs font-medium transition {activeTab ===
+				class="flex flex-shrink-0 items-center gap-1.5 sm:gap-2 rounded-md px-2.5 sm:px-3.5 py-1.5 text-xs font-medium whitespace-nowrap transition {activeTab ===
 				'experiments'
 					? 'bg-sky-600 text-white shadow-sm'
 					: 'text-slate-400 hover:text-white hover:bg-slate-800/50'}"
@@ -2201,7 +2201,7 @@
 			</button>
 			<button
 				onclick={() => switchTab('knowledge')}
-				class="flex items-center gap-2 rounded-md px-3.5 py-1.5 text-xs font-medium transition {activeTab ===
+				class="flex flex-shrink-0 items-center gap-1.5 sm:gap-2 rounded-md px-2.5 sm:px-3.5 py-1.5 text-xs font-medium whitespace-nowrap transition {activeTab ===
 				'knowledge'
 					? 'bg-sky-600 text-white shadow-sm'
 					: 'text-slate-400 hover:text-white hover:bg-slate-800/50'}"
@@ -2211,7 +2211,7 @@
 			</button>
 			<button
 				onclick={() => switchTab('data')}
-				class="flex items-center gap-2 rounded-md px-3.5 py-1.5 text-xs font-medium transition {activeTab ===
+				class="flex flex-shrink-0 items-center gap-1.5 sm:gap-2 rounded-md px-2.5 sm:px-3.5 py-1.5 text-xs font-medium whitespace-nowrap transition {activeTab ===
 				'data'
 					? 'bg-sky-600 text-white shadow-sm'
 					: 'text-slate-400 hover:text-white hover:bg-slate-800/50'}"
@@ -2219,14 +2219,13 @@
 				<Database class="h-3.5 w-3.5" />
 				Daten & Parquet
 			</button>
-
-		</div>
+		</nav>
 
 		<!-- Status & System Indicators -->
-		<div class="flex items-center gap-3">
-			<span class="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-400 border border-emerald-500/20">
+		<div class="flex flex-shrink-0 items-center gap-2 sm:gap-3 order-2 lg:order-3">
+			<span title="Dokploy Live" class="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/10 px-2 sm:px-2.5 py-0.5 sm:py-1 text-[10px] sm:text-[11px] font-medium text-emerald-400 border border-emerald-500/20 whitespace-nowrap">
 				<span class="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
-				Dokploy Live
+				<span><span class="hidden sm:inline">Dokploy </span>Live</span>
 			</span>
 		</div>
 	</header>
@@ -2235,11 +2234,12 @@
 	<main class="flex-1 w-full min-h-0 p-3.5">
 		{#if activeTab === 'studio'}
 			<div class="flex flex-col lg:flex-row w-full gap-4 relative">
-				<!-- Left Column: Agent Co-Pilot (Collapsible & Resizable) -->
+				<!-- Left Column: Agent Co-Pilot (Collapsible & Resizable; below editor on mobile) -->
 				{#if isChatOpen}
 					<div
-						style="width: {chatWidth}px; min-width: 300px; max-width: 100%;"
-						class="flex flex-col rounded-xl border border-slate-800 bg-slate-900/90 p-3.5 shadow-2xl lg:sticky lg:top-20 lg:h-[calc(100vh-6rem)] h-[560px] w-full lg:w-auto flex-shrink-0 transition-[width] relative {isDragging ? 'transition-none select-none' : 'duration-150'}"
+						id="mobile-copilot-panel"
+						style="--chat-w: {chatWidth}px;"
+						class="order-2 lg:order-1 flex flex-col rounded-xl border border-slate-800 bg-slate-900/90 p-3.5 shadow-2xl lg:sticky lg:top-20 lg:h-[calc(100vh-6rem)] h-[420px] w-full lg:w-[var(--chat-w)] lg:min-w-[300px] max-w-full flex-shrink-0 transition-[width] relative {isDragging ? 'transition-none select-none' : 'duration-150'}"
 					>
 						<!-- Agent Header -->
 						<div class="mb-2.5 flex flex-shrink-0 items-center justify-between border-b border-slate-800 pb-2.5">
@@ -2386,17 +2386,17 @@
 						role="separator"
 						aria-orientation="vertical"
 						title="Breite anpassen durch Ziehen"
-						class="hidden lg:flex group relative h-full w-3 flex-shrink-0 cursor-col-resize items-center justify-center transition hover:bg-sky-500/10 {isDragging ? 'bg-sky-500/20' : ''}"
+						class="hidden lg:flex lg:order-1 group relative h-full w-3 flex-shrink-0 cursor-col-resize items-center justify-center transition hover:bg-sky-500/10 {isDragging ? 'bg-sky-500/20' : ''}"
 					>
 						<div class="h-10 w-1 rounded-full bg-slate-700 transition group-hover:bg-sky-400 group-hover:w-1.5 {isDragging ? 'bg-sky-400' : ''}"></div>
 					</div>
 				{:else}
 					<!-- Expand Agent Sidebar Button -->
-					<div class="flex flex-shrink-0 flex-col justify-start mb-2 lg:mb-0">
+					<div class="order-2 lg:order-1 flex flex-shrink-0 flex-col justify-start mb-2 lg:mb-0">
 						<button
 							onclick={() => (isChatOpen = true)}
 							title="Agent Co-Pilot einblenden"
-							class="flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-900 px-3 py-2 text-xs font-semibold text-slate-300 shadow-lg hover:bg-slate-800 hover:text-white transition"
+							class="flex items-center justify-center sm:justify-start gap-2 rounded-lg border border-slate-800 bg-slate-900 px-3 py-2 text-xs font-semibold text-slate-300 shadow-lg hover:bg-slate-800 hover:text-white transition"
 						>
 							<Bot class="h-4 w-4 text-sky-400" />
 							<span>Agent Co-Pilot einblenden</span>
@@ -2406,12 +2406,12 @@
 				{/if}
 
 				<!-- Right Column: Manual Strategy Studio & Analytics Workbench -->
-				<div class="flex-1 min-w-0 flex flex-col space-y-4 pb-16">
+				<div class="order-1 lg:order-2 flex-1 min-w-0 flex flex-col space-y-4 pb-24 lg:pb-16">
 
 					<!-- Top Action Bar & Strategy Presets -->
 					<div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-900/90 p-3 shadow-lg">
-						<div class="flex items-center gap-3">
-							<div class="flex items-center gap-2">
+						<div class="flex flex-wrap items-center gap-2.5 sm:gap-3 w-full sm:w-auto min-w-0">
+							<div class="flex flex-wrap items-center gap-2 w-full sm:w-auto min-w-0">
 								<span class="text-xs font-semibold text-slate-400">Strategie:</span>
 								<select
 									value={selectedSavedStrategy ? `SAVED:${selectedSavedStrategy}` : selectedPreset}
@@ -2424,7 +2424,7 @@
 											applyPreset(val as PresetKey);
 										}
 									}}
-									class="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs font-medium text-white focus:border-sky-500 focus:outline-none"
+									class="flex-1 sm:flex-initial min-w-0 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 sm:py-1.5 text-xs font-medium text-white focus:border-sky-500 focus:outline-none"
 								>
 									<optgroup label="Standard-Presets">
 										<option value="BULL_PUT_SPREAD">Bull Put Spread (Credit)</option>
@@ -2487,11 +2487,11 @@
 							{/if}
 						</div>
 
-						<div class="flex items-center gap-2">
+						<div class="flex items-center gap-2 w-full sm:w-auto">
 							<button
 								onclick={runActiveBacktest}
 								disabled={isRunningBacktest}
-								class="flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-bold text-white shadow-md hover:bg-emerald-500 active:scale-95 disabled:opacity-50 transition"
+								class="flex-1 sm:flex-initial flex items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-bold text-white shadow-md hover:bg-emerald-500 active:scale-95 disabled:opacity-50 transition"
 							>
 								{#if isRunningBacktest}
 									<RefreshCw class="h-4 w-4 animate-spin" />
@@ -3882,21 +3882,53 @@
 					</div>
 				</div>
 			</div>
+
+			<!-- Sticky Mobile Action Bar (Studio only) -->
+			<div class="lg:hidden fixed bottom-0 inset-x-0 z-20 flex items-center justify-between gap-2 border-t border-slate-800 bg-slate-900/95 backdrop-blur px-3.5 py-2.5 shadow-2xl">
+				<button
+					type="button"
+					onclick={() => {
+						isChatOpen = true;
+						setTimeout(() => {
+							document.getElementById('mobile-copilot-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+						}, 50);
+					}}
+					class="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700 transition"
+				>
+					<Bot class="h-3.5 w-3.5 text-sky-400" />
+					<span>Co-Pilot</span>
+				</button>
+
+				<button
+					type="button"
+					onclick={runActiveBacktest}
+					disabled={isRunningBacktest}
+					class="flex-1 flex items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-bold text-white shadow-md hover:bg-emerald-500 active:scale-95 disabled:opacity-50 transition"
+				>
+					{#if isRunningBacktest}
+						<RefreshCw class="h-4 w-4 animate-spin" />
+						<span>Berechne... ({elapsedSeconds.toFixed(1)}s)</span>
+					{:else}
+						<Play class="h-4 w-4 fill-white" />
+						<span>Backtest Starten</span>
+					{/if}
+				</button>
+			</div>
 		{:else if activeTab === 'lab'}
 			<!-- Tab 2: Autonomous Research Lab -->
 			<div class="w-full flex flex-col space-y-6 max-w-5xl mx-auto pb-16">
 
 				<!-- Lab Hero / Header Banner -->
-				<div class="rounded-xl border border-slate-800 bg-slate-900/90 p-5 shadow-xl">
-					<div class="flex items-center justify-between border-b border-slate-800 pb-3 mb-5">
-						<div class="flex items-center gap-3">
-							<div class="flex h-10 w-10 items-center justify-center rounded-xl bg-sky-500/10 text-sky-400 border border-sky-500/20 shadow-inner">
+				<div class="rounded-xl border border-slate-800 bg-slate-900/90 p-4 sm:p-5 shadow-xl">
+					<div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3 mb-5">
+						<div class="flex items-start sm:items-center gap-3">
+							<div class="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-xl bg-sky-500/10 text-sky-400 border border-sky-500/20 shadow-inner">
 								<Sparkles class="h-5 w-5" />
 							</div>
-							<div>
-								<div class="flex items-center gap-2">
+							<div class="min-w-0">
+								<div class="flex flex-wrap items-center gap-2">
 									<h2 class="text-base font-bold text-white tracking-tight">Autonomes Forschungs-Labor</h2>
-									<span class="rounded bg-sky-500/10 px-2 py-0.5 text-[10px] font-semibold text-sky-400 border border-sky-500/20">
+									<span class="rounded bg-sky-500/10 px-2 py-0.5 text-[10px] font-semibold text-sky-400 border border-sky-500/20 whitespace-nowrap">
 										Evolutionäre Mutationen
 									</span>
 								</div>
@@ -3908,7 +3940,7 @@
 					</div>
 
 					<!-- STEP 1: Ausgangsbasis / Starting Strategy Selection -->
-					<div class="rounded-xl border border-slate-800 bg-slate-950/70 p-4 mb-5">
+					<div class="rounded-xl border border-slate-800 bg-slate-950/70 p-3.5 sm:p-4 mb-5">
 						<div class="flex flex-wrap items-center justify-between gap-2 mb-3">
 							<div class="flex items-center gap-2">
 								<Compass class="h-4 w-4 text-sky-400" />
@@ -3916,11 +3948,11 @@
 							</div>
 
 							<!-- Source Segmented Pills -->
-							<div class="flex items-center gap-1 bg-slate-900 p-1 rounded-lg border border-slate-800 text-[11px]">
+							<div class="flex items-center gap-1 bg-slate-900 p-1 rounded-lg border border-slate-800 text-[11px] overflow-x-auto max-w-full">
 								<button
 									type="button"
 									onclick={() => (labBaselineSource = 'studio')}
-									class="flex items-center gap-1.5 px-2.5 py-1 rounded-md transition {labBaselineSource === 'studio' ? 'bg-sky-600 text-white font-semibold shadow-sm' : 'text-slate-400 hover:text-white'}"
+									class="flex flex-shrink-0 items-center gap-1.5 px-2.5 py-1.5 sm:py-1 rounded-md whitespace-nowrap transition {labBaselineSource === 'studio' ? 'bg-sky-600 text-white font-semibold shadow-sm' : 'text-slate-400 hover:text-white'}"
 								>
 									<Sliders class="h-3 w-3" />
 									<span>Aktuelles Studio</span>
@@ -3928,7 +3960,7 @@
 								<button
 									type="button"
 									onclick={() => (labBaselineSource = 'saved')}
-									class="flex items-center gap-1.5 px-2.5 py-1 rounded-md transition {labBaselineSource === 'saved' ? 'bg-sky-600 text-white font-semibold shadow-sm' : 'text-slate-400 hover:text-white'}"
+									class="flex flex-shrink-0 items-center gap-1.5 px-2.5 py-1.5 sm:py-1 rounded-md whitespace-nowrap transition {labBaselineSource === 'saved' ? 'bg-sky-600 text-white font-semibold shadow-sm' : 'text-slate-400 hover:text-white'}"
 								>
 									<Bookmark class="h-3 w-3" />
 									<span>Gespeicherte ({Object.keys(savedStrategies).length})</span>
@@ -3936,7 +3968,7 @@
 								<button
 									type="button"
 									onclick={() => (labBaselineSource = 'preset')}
-									class="flex items-center gap-1.5 px-2.5 py-1 rounded-md transition {labBaselineSource === 'preset' ? 'bg-sky-600 text-white font-semibold shadow-sm' : 'text-slate-400 hover:text-white'}"
+									class="flex flex-shrink-0 items-center gap-1.5 px-2.5 py-1.5 sm:py-1 rounded-md whitespace-nowrap transition {labBaselineSource === 'preset' ? 'bg-sky-600 text-white font-semibold shadow-sm' : 'text-slate-400 hover:text-white'}"
 								>
 									<Layers class="h-3 w-3" />
 									<span>Standard-Preset</span>
@@ -3944,7 +3976,7 @@
 								<button
 									type="button"
 									onclick={() => (labBaselineSource = 'experiment')}
-									class="flex items-center gap-1.5 px-2.5 py-1 rounded-md transition {labBaselineSource === 'experiment' ? 'bg-sky-600 text-white font-semibold shadow-sm' : 'text-slate-400 hover:text-white'}"
+									class="flex flex-shrink-0 items-center gap-1.5 px-2.5 py-1.5 sm:py-1 rounded-md whitespace-nowrap transition {labBaselineSource === 'experiment' ? 'bg-sky-600 text-white font-semibold shadow-sm' : 'text-slate-400 hover:text-white'}"
 								>
 									<Flame class="h-3 w-3" />
 									<span>Aus Leaderboard</span>
@@ -3954,14 +3986,14 @@
 
 						<!-- Specific Source Sub-Selection Controls -->
 						{#if labBaselineSource === 'saved'}
-							<div class="mb-3 p-2.5 rounded-lg bg-slate-900/90 border border-slate-800 flex items-center justify-between gap-3">
-								<div class="flex items-center gap-2 flex-1">
+							<div class="mb-3 p-2.5 rounded-lg bg-slate-900/90 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-3">
+								<div class="flex flex-col sm:flex-row sm:items-center gap-2 flex-1 min-w-0">
 									<label class="text-[11px] font-medium text-slate-300 whitespace-nowrap" for="lab-saved-strategy-select">Strategie wählen:</label>
 									{#if Object.keys(savedStrategies).length > 0}
 										<select
 											id="lab-saved-strategy-select"
 											bind:value={labSelectedSavedName}
-											class="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white focus:border-sky-500 focus:outline-none"
+											class="w-full sm:flex-1 min-w-0 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white focus:border-sky-500 focus:outline-none"
 										>
 											{#each Object.keys(savedStrategies) as name}
 												<option value={name}>{name}</option>
@@ -3994,14 +4026,14 @@
 								{/each}
 							</div>
 						{:else if labBaselineSource === 'experiment'}
-							<div class="mb-3 p-2.5 rounded-lg bg-slate-900/90 border border-slate-800 flex items-center justify-between gap-3">
-								<div class="flex items-center gap-2 flex-1">
+							<div class="mb-3 p-2.5 rounded-lg bg-slate-900/90 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-3">
+								<div class="flex flex-col sm:flex-row sm:items-center gap-2 flex-1 min-w-0">
 									<label class="text-[11px] font-medium text-slate-300 whitespace-nowrap" for="lab-experiment-select">Experiment als Ausgangspunkt:</label>
 									{#if topExperiments.length > 0}
 										<select
 											id="lab-experiment-select"
 											bind:value={labSelectedExpId}
-											class="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white focus:border-sky-500 focus:outline-none font-mono"
+											class="w-full sm:flex-1 min-w-0 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white focus:border-sky-500 focus:outline-none font-mono"
 										>
 											{#each topExperiments as exp}
 												<option value={exp.id ?? exp.hypothesis_id}>
@@ -4018,8 +4050,8 @@
 
 						<!-- Selected Baseline Interactive Card -->
 						<div class="rounded-lg border border-sky-500/20 bg-sky-950/10 p-3.5">
-							<div class="flex items-center justify-between mb-3 border-b border-slate-800/80 pb-2.5">
-								<div class="flex items-center gap-2">
+							<div class="flex flex-wrap items-center justify-between gap-2 mb-3 border-b border-slate-800/80 pb-2.5">
+								<div class="flex flex-wrap items-center gap-2 min-w-0">
 									<span class="rounded bg-sky-500/20 px-2 py-0.5 text-[10px] font-bold text-sky-400 border border-sky-500/30">
 										{effectiveBaseline.sourceLabel}
 									</span>
@@ -4027,13 +4059,13 @@
 										<span>{effectiveBaseline.name}</span>
 									</h4>
 								</div>
-								<div class="flex items-center gap-2">
+								<div class="flex flex-wrap items-center gap-2">
 									{#if labBaselineSource === 'studio'}
 										<button
 											type="button"
 											onclick={() => { labBaselineSource = 'studio'; }}
 											title="Aktuelle Studio-Werte synchronisieren"
-											class="flex items-center gap-1 rounded bg-slate-800 hover:bg-slate-700 px-2 py-1 text-[11px] text-slate-300 transition"
+											class="flex items-center gap-1 rounded bg-slate-800 hover:bg-slate-700 px-2.5 py-1.5 sm:py-1 text-[11px] text-slate-300 transition whitespace-nowrap"
 										>
 											<RefreshCw class="h-3 w-3 text-sky-400" />
 											<span>Sync Studio</span>
@@ -4043,7 +4075,7 @@
 										type="button"
 										onclick={loadLabBaselineIntoStudio}
 										title="Diese Konfiguration ins Studio laden und dort anpassen / testen"
-										class="flex items-center gap-1 rounded bg-sky-600/30 hover:bg-sky-600 px-2.5 py-1 text-[11px] font-medium text-sky-300 hover:text-white transition"
+										class="flex items-center gap-1 rounded bg-sky-600/30 hover:bg-sky-600 px-2.5 py-1.5 sm:py-1 text-[11px] font-medium text-sky-300 hover:text-white transition whitespace-nowrap"
 									>
 										<Sliders class="h-3 w-3" />
 										<span>Im Studio ansehen & bearbeiten</span>
@@ -4175,8 +4207,8 @@
 						</div>
 
 						<!-- Controls Row: Max Iterations, Baseline Benchmark Toggle, Start/Stop Button -->
-						<div class="grid grid-cols-12 gap-3 items-end pt-2 border-t border-slate-800/80">
-							<div class="col-span-3">
+						<div class="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end pt-2 border-t border-slate-800/80">
+							<div class="sm:col-span-3">
 								<label class="block text-[11px] font-medium text-slate-400" for="max-iterations-input">
 									Max Generationen
 								</label>
@@ -4190,7 +4222,7 @@
 								/>
 							</div>
 
-							<div class="col-span-5 flex items-center h-full pb-2">
+							<div class="sm:col-span-5 flex items-center h-full py-1 sm:py-0 sm:pb-2">
 								<label class="flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none" for="baseline-checkbox">
 									<input
 										id="baseline-checkbox"
@@ -4202,7 +4234,7 @@
 								</label>
 							</div>
 
-							<div class="col-span-4 flex items-center gap-2">
+							<div class="sm:col-span-4 flex items-center gap-2">
 								{#if isSweeping}
 									<button
 										type="button"
@@ -4366,7 +4398,7 @@
 										</div>
 									{/if}
 
-									<div class="grid grid-cols-4 gap-2 text-center text-xs border-t border-sky-900/40 pt-2 font-mono">
+									<div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center text-xs border-t border-sky-900/40 pt-2 font-mono">
 										<div class="rounded bg-slate-950/60 p-1.5 border border-slate-800/50">
 											<span class="text-[10px] text-slate-400 block font-sans">Sharpe (Basis)</span>
 											<span class="font-bold text-sky-400 text-sm">{r.sharpe_ratio?.toFixed(2)}</span>
@@ -4475,7 +4507,7 @@
 									{/if}
 
 									<!-- Metrics & Deltas vs Baseline Grid -->
-									<div class="grid grid-cols-4 gap-2 text-center text-xs border-t border-slate-800/80 pt-2 font-mono">
+									<div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center text-xs border-t border-slate-800/80 pt-2 font-mono">
 										<div class="rounded bg-slate-900/50 p-1.5 border border-slate-800/50">
 											<span class="text-[10px] text-slate-500 block font-sans">Sharpe</span>
 											<span class="font-bold text-sky-400">{r.sharpe_ratio?.toFixed(2)}</span>
@@ -4638,13 +4670,13 @@
 							</div>
 
 							<!-- Manual Date Inputs (From / To) -->
-							<div class="flex items-center gap-1.5 bg-slate-900/90 border border-slate-800 rounded-lg px-2 py-0.5">
+							<div class="flex flex-wrap items-center gap-1.5 bg-slate-900/90 border border-slate-800 rounded-lg px-2 py-1 sm:py-0.5 w-full sm:w-auto">
 								<span class="text-[11px] text-slate-400">Von:</span>
 								<input
 									type="date"
 									bind:value={leaderboardStartDate}
 									onchange={handleCustomDateInput}
-									class="bg-transparent border-0 text-slate-200 text-xs p-0.5 focus:ring-0 focus:outline-none w-28 font-mono"
+									class="bg-transparent border-0 text-slate-200 text-xs p-0.5 focus:ring-0 focus:outline-none min-w-0 flex-1 sm:flex-initial sm:w-28 font-mono"
 								/>
 								<span class="text-[11px] text-slate-500">&rarr;</span>
 								<span class="text-[11px] text-slate-400">Bis:</span>
@@ -4652,7 +4684,7 @@
 									type="date"
 									bind:value={leaderboardEndDate}
 									onchange={handleCustomDateInput}
-									class="bg-transparent border-0 text-slate-200 text-xs p-0.5 focus:ring-0 focus:outline-none w-28 font-mono"
+									class="bg-transparent border-0 text-slate-200 text-xs p-0.5 focus:ring-0 focus:outline-none min-w-0 flex-1 sm:flex-initial sm:w-28 font-mono"
 								/>
 							</div>
 
@@ -4707,7 +4739,349 @@
 					</div>
 				</div>
 
-				<div class="overflow-x-auto rounded-xl border border-slate-800 bg-slate-900/80 p-4 shadow-xl">
+				{#snippet experimentDetailsDrawer(exp: any, expKey: any)}
+					<div class="space-y-4 rounded-xl border border-slate-800/90 bg-slate-900/90 p-3.5 sm:p-4 text-xs font-sans">
+						<!-- Drawer Header Bar -->
+						<div class="flex flex-wrap items-center justify-between gap-2.5 border-b border-slate-800 pb-2.5">
+							<div class="flex flex-wrap items-center gap-2">
+								<Sliders class="h-4 w-4 text-sky-400" />
+								<span class="font-bold text-slate-100">Vollständige Konfiguration & Parameter</span>
+								<span class="text-[11px] text-slate-400 font-mono">({exp.strategy_label || exp.strategy_type || 'Custom'})</span>
+							</div>
+							<div class="flex flex-wrap items-center gap-2 font-sans">
+								<button
+									type="button"
+									onclick={() => copyConfigJson(exp)}
+									class="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 sm:py-1 text-xs font-medium text-slate-200 hover:bg-slate-700 hover:text-white transition"
+								>
+									{#if copiedExpId === expKey}
+										<Check class="h-3.5 w-3.5 text-emerald-400" />
+										<span class="text-emerald-400">Kopiert!</span>
+									{:else}
+										<Copy class="h-3.5 w-3.5 text-slate-400" />
+										<span>JSON kopieren</span>
+									{/if}
+								</button>
+								<button
+									type="button"
+									onclick={() => loadExperimentIntoStudio(exp)}
+									class="flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 sm:py-1 text-xs font-semibold text-white hover:bg-sky-500 transition"
+								>
+									<Sliders class="h-3.5 w-3.5" />
+									<span>Im Studio laden</span>
+								</button>
+							</div>
+						</div>
+
+						<!-- 4-Card Responsive Parameter Grid -->
+						<div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+							<!-- Card 1: Setup & Legs -->
+							<div class="rounded-lg border border-slate-800 bg-slate-950/60 p-3 space-y-2">
+								<div class="font-bold text-sky-400 flex items-center gap-1.5 text-[11px] uppercase tracking-wider">
+									<Layers class="h-3.5 w-3.5" />
+									<span>Setup & Legs</span>
+								</div>
+								{#if exp.config?.legs && exp.config.legs.length > 0}
+									<div class="space-y-1.5 font-mono text-[11px]">
+										{#each exp.config.legs as leg}
+											<div class="rounded bg-slate-900 border border-slate-800/80 p-1.5 flex items-center justify-between gap-2">
+												<div class="flex items-center gap-1.5">
+													<span class="font-bold {leg.action === 'SELL' ? 'text-rose-400' : 'text-emerald-400'}">
+														{leg.action}
+													</span>
+													<span class="text-slate-200">{leg.option_type === 'P' ? 'PUT' : 'CALL'}</span>
+													<span class="text-slate-400">({leg.contracts || 1}x)</span>
+												</div>
+												<div class="text-right text-[10px] text-slate-300">
+													{#if leg.strike_offset !== undefined && leg.strike_offset !== null}
+														<span>Offset: {leg.strike_offset > 0 ? `+${leg.strike_offset}` : leg.strike_offset}</span>
+													{:else if leg.target_delta}
+														<span>Delta: {leg.target_delta}</span>
+													{/if}
+													<span class="text-slate-500 ml-1">&bull; {leg.target_dte} DTE</span>
+												</div>
+											</div>
+										{/each}
+									</div>
+								{:else}
+									<div class="text-slate-500 italic text-[11px]">Keine Legs definiert</div>
+								{/if}
+							</div>
+
+							<!-- Card 2: Entry-Regeln & Filter -->
+							<div class="rounded-lg border border-slate-800 bg-slate-950/60 p-3 space-y-2">
+								<div class="font-bold text-amber-400 flex items-center gap-1.5 text-[11px] uppercase tracking-wider">
+									<Filter class="h-3.5 w-3.5" />
+									<span>Entry & Filter</span>
+								</div>
+								<div class="space-y-1 text-[11px]">
+									<div>
+										<span class="text-slate-400">Tage:</span>
+										<span class="text-slate-200 ml-1 font-mono">
+											{#if exp.config?.entry_filters?.weekdays && exp.config.entry_filters.weekdays.length > 0}
+												{exp.config.entry_filters.weekdays.map((d: number) => ['Mo','Di','Mi','Do','Fr','Sa','So'][d]).join(', ')}
+											{:else}
+												Alle Tage
+											{/if}
+										</span>
+									</div>
+									{#if exp.config?.entry_filters?.min_underlying_price}
+										<div>
+											<span class="text-slate-400">Min. Kurs:</span>
+											<span class="text-slate-200 ml-1 font-mono">${exp.config.entry_filters.min_underlying_price}</span>
+										</div>
+									{/if}
+									{#if exp.config?.entry_filters?.min_entry_premium}
+										<div>
+											<span class="text-slate-400">Min. Prämie:</span>
+											<span class="text-slate-200 ml-1 font-mono">${exp.config.entry_filters.min_entry_premium}</span>
+										</div>
+									{/if}
+									{#if exp.config?.entry_filters?.distance_to_sma_atr_min !== undefined && exp.config?.entry_filters?.distance_to_sma_atr_min !== null}
+										<div>
+											<span class="text-slate-400">SMA/ATR:</span>
+											<span class="text-slate-200 ml-1 font-mono">SMA({exp.config.entry_filters.sma_period || 50}) / ATR({exp.config.entry_filters.atr_period || 14})</span>
+										</div>
+									{/if}
+									{#if exp.config?.entry_filters?.custom_entry_rules && exp.config.entry_filters.custom_entry_rules.length > 0}
+										<div class="pt-1">
+											<span class="text-slate-400 block mb-0.5">Custom Entry Rules:</span>
+											<div class="space-y-1">
+												{#each exp.config.entry_filters.custom_entry_rules as r}
+													<span class="block rounded bg-slate-900 border border-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">{r}</span>
+												{/each}
+											</div>
+										</div>
+									{/if}
+								</div>
+							</div>
+
+							<!-- Card 3: Exit- & Roll-Regeln -->
+							<div class="rounded-lg border border-slate-800 bg-slate-950/60 p-3 space-y-2">
+								<div class="font-bold text-emerald-400 flex items-center gap-1.5 text-[11px] uppercase tracking-wider">
+									<ShieldCheck class="h-3.5 w-3.5" />
+									<span>Exit & Rolling</span>
+								</div>
+								<div class="space-y-1 text-[11px]">
+									<div>
+										<span class="text-slate-400">Take Profit:</span>
+										<span class="text-emerald-400 ml-1 font-mono">
+											{exp.config?.exit_rules?.profit_target_pct !== undefined && exp.config?.exit_rules?.profit_target_pct !== null ? `${(exp.config.exit_rules.profit_target_pct * 100).toFixed(0)}%` : '-'}
+										</span>
+									</div>
+									<div>
+										<span class="text-slate-400">Stop Loss:</span>
+										<span class="text-rose-400 ml-1 font-mono">
+											{exp.config?.exit_rules?.stop_loss_pct !== undefined && exp.config?.exit_rules?.stop_loss_pct !== null ? `${(exp.config.exit_rules.stop_loss_pct * 100).toFixed(0)}%` : '-'}
+										</span>
+									</div>
+									<div>
+										<span class="text-slate-400">DTE Exit:</span>
+										<span class="text-slate-200 ml-1 font-mono">
+											{exp.config?.exit_rules?.dte_limit !== undefined && exp.config?.exit_rules?.dte_limit !== null ? `${exp.config.exit_rules.dte_limit} DTE` : '-'}
+										</span>
+									</div>
+									{#if exp.config?.roll_rules && exp.config.roll_rules.length > 0}
+										<div class="pt-1">
+											<span class="text-slate-400 block mb-0.5">Roll-Regeln ({exp.config.roll_rules.length}):</span>
+											<div class="space-y-1">
+												{#each exp.config.roll_rules as rr}
+													<div class="rounded bg-slate-900 border border-slate-800 p-1 font-mono text-[10px] text-purple-300">
+														{rr.trigger_event}{rr.trigger_value !== undefined && rr.trigger_value !== null ? ` ${rr.trigger_value}` : ''} &rarr; {rr.roll_action}
+													</div>
+												{/each}
+											</div>
+										</div>
+									{/if}
+								</div>
+							</div>
+
+							<!-- Card 4: Kapital & Portfolio -->
+							<div class="rounded-lg border border-slate-800 bg-slate-950/60 p-3 space-y-2">
+								<div class="font-bold text-sky-400 flex items-center gap-1.5 text-[11px] uppercase tracking-wider">
+									<DollarSign class="h-3.5 w-3.5" />
+									<span>Kapital & Sizing</span>
+								</div>
+								<div class="space-y-1 text-[11px]">
+									<div>
+										<span class="text-slate-400">Startkapital:</span>
+										<span class="text-slate-200 ml-1 font-mono">${(exp.config?.initial_capital || 100000).toLocaleString()}</span>
+									</div>
+									<div>
+										<span class="text-slate-400">Sizing:</span>
+										<span class="text-slate-200 ml-1 font-mono">
+											{#if exp.config?.sizing_mode === 'RISK_PCT'}
+												Risk {((exp.config.risk_pct || 0.02) * 100).toFixed(1)}%
+											{:else if exp.config?.sizing_mode === 'FIXED_CONTRACTS'}
+												{exp.config.fixed_contracts || 1} Kontrakt(e)
+											{:else}
+												{exp.config?.sizing_mode || 'Risk 2%'}
+											{/if}
+										</span>
+									</div>
+									<div>
+										<span class="text-slate-400">Margin:</span>
+										<span class="text-slate-200 ml-1 font-mono">
+											{exp.config?.margin_mode || 'PORTFOLIO'} (Max {((exp.config?.max_margin_usage_pct || 0.70) * 100).toFixed(0)}%)
+										</span>
+									</div>
+									<div>
+										<span class="text-slate-400">Slippage:</span>
+										<span class="text-slate-200 ml-1 font-mono">${exp.config?.slippage ?? 0.05} / Leg</span>
+									</div>
+								</div>
+							</div>
+						</div>
+
+						<!-- Policy Code if custom -->
+						{#if exp.policy_code || exp.config?.policy_code}
+							<div class="rounded-lg border border-slate-800 bg-slate-950/80 p-3 space-y-1.5">
+								<div class="flex items-center justify-between text-[11px]">
+									<span class="font-bold text-purple-400 flex items-center gap-1.5 uppercase tracking-wider">
+										<Terminal class="h-3.5 w-3.5" />
+										<span>Synthetisierter Policy Code</span>
+									</span>
+								</div>
+								<pre class="max-h-48 overflow-y-auto rounded bg-slate-900/90 p-2 font-mono text-[10px] text-slate-300 border border-slate-800">{exp.policy_code || exp.config?.policy_code}</pre>
+							</div>
+						{/if}
+					</div>
+				{/snippet}
+
+				<!-- Mobile Card View (< md) -->
+				<div class="md:hidden space-y-3">
+					{#each topExperiments as exp}
+						{@const expKey = exp.run_id ?? exp.id ?? exp.hypothesis_id}
+						{@const isExpanded = expandedExpId === expKey}
+						{@const pills = getCoreParamPills(exp)}
+						{@const periodStart = exp.start_date || exp.config?.start_date}
+						{@const periodEnd = exp.end_date || exp.config?.end_date}
+						<div class="rounded-xl border border-slate-800 bg-slate-900/85 p-3.5 shadow-lg space-y-3">
+							<!-- Top Badges -->
+							<div class="flex flex-wrap items-center justify-between gap-2">
+								<div class="flex flex-wrap items-center gap-1.5">
+									{#if exp.source === 'LAB' || (exp.session_id && exp.session_id !== 'studio_manual')}
+										<span class="inline-flex items-center gap-1 rounded bg-purple-500/20 px-2 py-0.5 text-[10px] font-bold text-purple-300 border border-purple-500/30">
+											<Sparkles class="h-2.5 w-2.5 text-purple-400" />
+											<span>Labor Gen {exp.generation}</span>
+										</span>
+										{#if exp.is_best_in_session}
+											<span class="inline-flex items-center gap-1 text-[10px] font-bold text-amber-400">
+												<Trophy class="h-2.5 w-2.5" />
+												<span>Bester</span>
+											</span>
+										{/if}
+									{:else}
+										<span class="inline-flex items-center gap-1 rounded bg-slate-800 px-2 py-0.5 text-[10px] font-semibold text-slate-300 border border-slate-700">
+											<Sliders class="h-2.5 w-2.5 text-slate-400" />
+											<span>Studio</span>
+										</span>
+									{/if}
+									<button
+										type="button"
+										onclick={() => { leaderboardStrategy = exp.strategy_type || 'custom'; loadTopExperiments(); }}
+										class="rounded bg-sky-500/10 border border-sky-500/30 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300"
+									>
+										{exp.strategy_label || exp.strategy_type || 'Custom'}
+									</button>
+									{#if exp.kb_hypothesis_id}
+										<button
+											type="button"
+											onclick={() => openKnowledgeEntry(exp.kb_hypothesis_id)}
+											class="rounded bg-emerald-500/10 border border-emerald-500/30 px-1.5 py-0.5 text-[10px] font-bold text-emerald-300"
+										>
+											Wiki: {exp.kb_hypothesis_id}
+										</button>
+									{/if}
+								</div>
+							</div>
+
+							<!-- Title & Rationale -->
+							<div>
+								<div class="text-xs font-semibold text-slate-100 leading-snug">{exp.hypothesis_text}</div>
+								{#if exp.session_goal && exp.session_id !== 'studio_manual'}
+									<div class="text-[10px] text-slate-400 italic mt-0.5">Ziel: "{exp.session_goal}"</div>
+								{:else if exp.economic_rationale}
+									<div class="text-[10px] text-slate-400 italic mt-0.5">{exp.economic_rationale}</div>
+								{/if}
+								{#if pills.length > 0}
+									<div class="mt-2 flex flex-wrap items-center gap-1 font-mono text-[10px]">
+										{#each pills as pill}
+											<span class="rounded border px-1.5 py-0.5 font-semibold {pill.cls}">
+												{pill.label}
+											</span>
+										{/each}
+									</div>
+								{/if}
+							</div>
+
+							<!-- 4-Column KPI Grid -->
+							<div class="grid grid-cols-4 gap-1.5 rounded-lg border border-slate-800/90 bg-slate-950/70 p-2 text-center font-mono text-xs">
+								<div>
+									<span class="block font-sans text-[9px] uppercase text-slate-500">Sharpe</span>
+									<span class="font-bold text-sky-400">{exp.sharpe_ratio?.toFixed(2)}</span>
+								</div>
+								<div>
+									<span class="block font-sans text-[9px] uppercase text-slate-500">CAGR</span>
+									<span class="font-bold text-emerald-400">{exp.cagr?.toFixed(1)}%</span>
+								</div>
+								<div>
+									<span class="block font-sans text-[9px] uppercase text-slate-500">Max DD</span>
+									<span class="font-bold text-rose-400">{exp.max_drawdown_pct?.toFixed(1)}%</span>
+								</div>
+								<div>
+									<span class="block font-sans text-[9px] uppercase text-slate-500">Win</span>
+									<span class="font-bold text-amber-400">{((exp.win_rate !== undefined && exp.win_rate !== null ? (exp.win_rate > 1 ? exp.win_rate : exp.win_rate * 100) : 0)).toFixed(0)}%</span>
+								</div>
+							</div>
+
+							<!-- Footer: Meta & Actions -->
+							<div class="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-800/80">
+								<div class="flex items-center gap-3 font-mono text-[10px] text-slate-400">
+									<span>Trades: <strong class="text-slate-200">{exp.total_trades ?? '-'}</strong></span>
+									{#if periodStart && periodEnd}
+										<div class="flex flex-col leading-tight">
+											<span>{periodStart}</span>
+											<span class="text-slate-500">&rarr; {periodEnd}</span>
+										</div>
+									{/if}
+								</div>
+
+								<div class="flex items-center gap-1.5 ml-auto">
+									<button
+										type="button"
+										onclick={() => loadExperimentIntoStudio(exp)}
+										class="rounded-lg bg-sky-600/30 px-2.5 py-1.5 text-[11px] font-semibold text-sky-300 hover:bg-sky-600 hover:text-white transition"
+									>
+										Im Studio öffnen
+									</button>
+									<button
+										type="button"
+										onclick={() => toggleExpandRow(expKey)}
+										class="rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-[11px] font-medium text-slate-300 hover:bg-slate-700 hover:text-white transition"
+									>
+										{isExpanded ? 'Schließen' : 'Details'}
+									</button>
+								</div>
+							</div>
+
+							{#if isExpanded}
+								<div class="pt-1">
+									{@render experimentDetailsDrawer(exp, expKey)}
+								</div>
+							{/if}
+						</div>
+					{/each}
+
+					{#if topExperiments.length === 0}
+						<div class="rounded-xl border border-slate-800 bg-slate-900/80 p-8 text-center text-slate-500 italic text-xs">
+							Keine Experimente für diesen Filter gefunden. Starte einen Lauf im Studio oder führe eine Forschung im Labor durch!
+						</div>
+					{/if}
+				</div>
+
+				<!-- Desktop Table View (>= md) -->
+				<div class="hidden md:block overflow-x-auto rounded-xl border border-slate-800 bg-slate-900/80 p-4 shadow-xl">
 					<table class="w-full text-left text-xs">
 						<thead class="sticky top-0 bg-slate-900 text-[10px] uppercase text-slate-400 border-b border-slate-800">
 							<tr>
@@ -4856,212 +5230,7 @@
 								{#if isExpanded}
 									<tr class="bg-slate-950/70 border-b border-slate-800">
 										<td colspan="10" class="p-4 font-sans">
-											<div class="space-y-4 rounded-xl border border-slate-800/90 bg-slate-900/90 p-4 text-xs">
-												<!-- Drawer Header Bar -->
-												<div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-2.5">
-													<div class="flex items-center gap-2">
-														<Sliders class="h-4 w-4 text-sky-400" />
-														<span class="font-bold text-slate-100">Vollständige Konfiguration & Parameter</span>
-														<span class="text-[11px] text-slate-400 font-mono">({exp.strategy_label || exp.strategy_type || 'Custom'})</span>
-													</div>
-													<div class="flex items-center gap-2 font-sans">
-														<button
-															type="button"
-															onclick={() => copyConfigJson(exp)}
-															class="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-700 hover:text-white transition"
-														>
-															{#if copiedExpId === expKey}
-																<Check class="h-3.5 w-3.5 text-emerald-400" />
-																<span class="text-emerald-400">Kopiert!</span>
-															{:else}
-																<Copy class="h-3.5 w-3.5 text-slate-400" />
-																<span>JSON kopieren</span>
-															{/if}
-														</button>
-														<button
-															type="button"
-															onclick={() => loadExperimentIntoStudio(exp)}
-															class="flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1 text-xs font-semibold text-white hover:bg-sky-500 transition"
-														>
-															<Sliders class="h-3.5 w-3.5" />
-															<span>Im Studio laden</span>
-														</button>
-													</div>
-												</div>
-
-												<!-- 4-Card Responsive Parameter Grid -->
-												<div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
-													<!-- Card 1: Setup & Legs -->
-													<div class="rounded-lg border border-slate-800 bg-slate-950/60 p-3 space-y-2">
-														<div class="font-bold text-sky-400 flex items-center gap-1.5 text-[11px] uppercase tracking-wider">
-															<Layers class="h-3.5 w-3.5" />
-															<span>Setup & Legs</span>
-														</div>
-														{#if exp.config?.legs && exp.config.legs.length > 0}
-															<div class="space-y-1.5 font-mono text-[11px]">
-																{#each exp.config.legs as leg}
-																	<div class="rounded bg-slate-900 border border-slate-800/80 p-1.5 flex items-center justify-between">
-																		<div class="flex items-center gap-1.5">
-																			<span class="font-bold {leg.action === 'SELL' ? 'text-rose-400' : 'text-emerald-400'}">
-																				{leg.action}
-																			</span>
-																			<span class="text-slate-200">{leg.option_type === 'P' ? 'PUT' : 'CALL'}</span>
-																			<span class="text-slate-400">({leg.contracts || 1}x)</span>
-																		</div>
-																		<div class="text-right text-[10px] text-slate-300">
-																			{#if leg.strike_offset !== undefined && leg.strike_offset !== null}
-																				<span>Offset: {leg.strike_offset > 0 ? `+${leg.strike_offset}` : leg.strike_offset}</span>
-																			{:else if leg.target_delta}
-																				<span>Delta: {leg.target_delta}</span>
-																			{/if}
-																			<span class="text-slate-500 ml-1">&bull; {leg.target_dte} DTE</span>
-																		</div>
-																	</div>
-																{/each}
-															</div>
-														{:else}
-															<div class="text-slate-500 italic text-[11px]">Keine Legs definiert</div>
-														{/if}
-													</div>
-
-													<!-- Card 2: Entry-Regeln & Filter -->
-													<div class="rounded-lg border border-slate-800 bg-slate-950/60 p-3 space-y-2">
-														<div class="font-bold text-amber-400 flex items-center gap-1.5 text-[11px] uppercase tracking-wider">
-															<Filter class="h-3.5 w-3.5" />
-															<span>Entry & Filter</span>
-														</div>
-														<div class="space-y-1 text-[11px]">
-															<div>
-																<span class="text-slate-400">Tage:</span>
-																<span class="text-slate-200 ml-1 font-mono">
-																	{#if exp.config?.entry_filters?.weekdays && exp.config.entry_filters.weekdays.length > 0}
-																		{exp.config.entry_filters.weekdays.map((d: number) => ['Mo','Di','Mi','Do','Fr','Sa','So'][d]).join(', ')}
-																	{:else}
-																		Alle Tage
-																	{/if}
-																</span>
-															</div>
-															{#if exp.config?.entry_filters?.min_underlying_price}
-																<div>
-																	<span class="text-slate-400">Min. Kurs:</span>
-																	<span class="text-slate-200 ml-1 font-mono">${exp.config.entry_filters.min_underlying_price}</span>
-																</div>
-															{/if}
-															{#if exp.config?.entry_filters?.min_entry_premium}
-																<div>
-																	<span class="text-slate-400">Min. Prämie:</span>
-																	<span class="text-slate-200 ml-1 font-mono">${exp.config.entry_filters.min_entry_premium}</span>
-																</div>
-															{/if}
-															{#if exp.config?.entry_filters?.distance_to_sma_atr_min !== undefined && exp.config?.entry_filters?.distance_to_sma_atr_min !== null}
-																<div>
-																	<span class="text-slate-400">SMA/ATR:</span>
-																	<span class="text-slate-200 ml-1 font-mono">SMA({exp.config.entry_filters.sma_period || 50}) / ATR({exp.config.entry_filters.atr_period || 14})</span>
-																</div>
-															{/if}
-															{#if exp.config?.entry_filters?.custom_entry_rules && exp.config.entry_filters.custom_entry_rules.length > 0}
-																<div class="pt-1">
-																	<span class="text-slate-400 block mb-0.5">Custom Entry Rules:</span>
-																	<div class="space-y-1">
-																		{#each exp.config.entry_filters.custom_entry_rules as r}
-																			<span class="block rounded bg-slate-900 border border-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">{r}</span>
-																		{/each}
-																	</div>
-																</div>
-															{/if}
-														</div>
-													</div>
-
-													<!-- Card 3: Exit- & Roll-Regeln -->
-													<div class="rounded-lg border border-slate-800 bg-slate-950/60 p-3 space-y-2">
-														<div class="font-bold text-emerald-400 flex items-center gap-1.5 text-[11px] uppercase tracking-wider">
-															<ShieldCheck class="h-3.5 w-3.5" />
-															<span>Exit & Rolling</span>
-														</div>
-														<div class="space-y-1 text-[11px]">
-															<div>
-																<span class="text-slate-400">Take Profit:</span>
-																<span class="text-emerald-400 ml-1 font-mono">
-																	{exp.config?.exit_rules?.profit_target_pct !== undefined && exp.config?.exit_rules?.profit_target_pct !== null ? `${(exp.config.exit_rules.profit_target_pct * 100).toFixed(0)}%` : '-'}
-																</span>
-															</div>
-															<div>
-																<span class="text-slate-400">Stop Loss:</span>
-																<span class="text-rose-400 ml-1 font-mono">
-																	{exp.config?.exit_rules?.stop_loss_pct !== undefined && exp.config?.exit_rules?.stop_loss_pct !== null ? `${(exp.config.exit_rules.stop_loss_pct * 100).toFixed(0)}%` : '-'}
-																</span>
-															</div>
-															<div>
-																<span class="text-slate-400">DTE Exit:</span>
-																<span class="text-slate-200 ml-1 font-mono">
-																	{exp.config?.exit_rules?.dte_limit !== undefined && exp.config?.exit_rules?.dte_limit !== null ? `${exp.config.exit_rules.dte_limit} DTE` : '-'}
-																</span>
-															</div>
-															{#if exp.config?.roll_rules && exp.config.roll_rules.length > 0}
-																<div class="pt-1">
-																	<span class="text-slate-400 block mb-0.5">Roll-Regeln ({exp.config.roll_rules.length}):</span>
-																	<div class="space-y-1">
-																		{#each exp.config.roll_rules as rr}
-																			<div class="rounded bg-slate-900 border border-slate-800 p-1 font-mono text-[10px] text-purple-300">
-																				{rr.trigger_event}{rr.trigger_value !== undefined && rr.trigger_value !== null ? ` ${rr.trigger_value}` : ''} &rarr; {rr.roll_action}
-																			</div>
-																		{/each}
-																	</div>
-																</div>
-															{/if}
-														</div>
-													</div>
-
-													<!-- Card 4: Kapital & Portfolio -->
-													<div class="rounded-lg border border-slate-800 bg-slate-950/60 p-3 space-y-2">
-														<div class="font-bold text-sky-400 flex items-center gap-1.5 text-[11px] uppercase tracking-wider">
-															<DollarSign class="h-3.5 w-3.5" />
-															<span>Kapital & Sizing</span>
-														</div>
-														<div class="space-y-1 text-[11px]">
-															<div>
-																<span class="text-slate-400">Startkapital:</span>
-																<span class="text-slate-200 ml-1 font-mono">${(exp.config?.initial_capital || 100000).toLocaleString()}</span>
-															</div>
-															<div>
-																<span class="text-slate-400">Sizing:</span>
-																<span class="text-slate-200 ml-1 font-mono">
-																	{#if exp.config?.sizing_mode === 'RISK_PCT'}
-																		Risk {((exp.config.risk_pct || 0.02) * 100).toFixed(1)}%
-																	{:else if exp.config?.sizing_mode === 'FIXED_CONTRACTS'}
-																		{exp.config.fixed_contracts || 1} Kontrakt(e)
-																	{:else}
-																		{exp.config?.sizing_mode || 'Risk 2%'}
-																	{/if}
-																</span>
-															</div>
-															<div>
-																<span class="text-slate-400">Margin:</span>
-																<span class="text-slate-200 ml-1 font-mono">
-																	{exp.config?.margin_mode || 'PORTFOLIO'} (Max {((exp.config?.max_margin_usage_pct || 0.70) * 100).toFixed(0)}%)
-																</span>
-															</div>
-															<div>
-																<span class="text-slate-400">Slippage:</span>
-																<span class="text-slate-200 ml-1 font-mono">${exp.config?.slippage ?? 0.05} / Leg</span>
-															</div>
-														</div>
-													</div>
-												</div>
-
-												<!-- Policy Code if custom -->
-												{#if exp.policy_code || exp.config?.policy_code}
-													<div class="rounded-lg border border-slate-800 bg-slate-950/80 p-3 space-y-1.5">
-														<div class="flex items-center justify-between text-[11px]">
-															<span class="font-bold text-purple-400 flex items-center gap-1.5 uppercase tracking-wider">
-																<Terminal class="h-3.5 w-3.5" />
-																<span>Synthetisierter Policy Code</span>
-															</span>
-														</div>
-														<pre class="max-h-48 overflow-y-auto rounded bg-slate-900/90 p-2 font-mono text-[10px] text-slate-300 border border-slate-800">{exp.policy_code || exp.config?.policy_code}</pre>
-													</div>
-												{/if}
-											</div>
+											{@render experimentDetailsDrawer(exp, expKey)}
 										</td>
 									</tr>
 								{/if}
@@ -5621,12 +5790,12 @@
 				<!-- Header Row -->
 				<div class="flex flex-wrap items-center justify-between gap-4">
 					<div>
-						<div class="flex items-center gap-2.5">
+						<div class="flex flex-wrap items-center gap-2.5">
 							<h2 class="text-xl font-bold tracking-tight text-white flex items-center gap-2">
 								<Database class="h-6 w-6 text-sky-400" />
 								Marktdaten & Parquet Speicher
 							</h2>
-							<span class="rounded-full bg-emerald-500/10 px-2.5 py-0.5 text-xs font-medium text-emerald-400 border border-emerald-500/20">
+							<span class="rounded-full bg-emerald-500/10 px-2.5 py-0.5 text-xs font-medium text-emerald-400 border border-emerald-500/20 whitespace-nowrap flex-shrink-0">
 								Polars Snappy DB
 							</span>
 						</div>
@@ -5636,13 +5805,13 @@
 					</div>
 
 					<!-- Symbol Selector & Quick Actions -->
-					<div class="flex items-center gap-3">
-						<div class="flex items-center gap-2 bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5">
+					<div class="flex flex-wrap items-center gap-2.5 sm:gap-3 w-full sm:w-auto">
+						<div class="flex items-center gap-2 bg-slate-900 border border-slate-800 rounded-lg px-3 py-2 sm:py-1.5 w-full sm:w-auto">
 							<span class="text-xs font-semibold text-slate-400">Symbol:</span>
 							<select
 								bind:value={dataSymbol}
 								onchange={(e) => onSymbolChange((e.target as HTMLSelectElement).value)}
-								class="bg-transparent text-xs font-bold text-sky-400 focus:outline-none"
+								class="flex-1 sm:flex-initial bg-transparent text-xs font-bold text-sky-400 focus:outline-none min-w-0"
 							>
 								<option value="SPX" class="bg-slate-900 text-white">SPX (S&P 500 Index)</option>
 								<option value="QQQ" class="bg-slate-900 text-white">QQQ (Nasdaq 100)</option>
@@ -5656,7 +5825,7 @@
 							onclick={downloadYahooIndex}
 							disabled={isDownloadingIndex || isDataLoading}
 							title="Historische OHLC-Daten (ab 2010) kostenlos via Yahoo Finance synchronisieren"
-							class="flex items-center gap-1.5 rounded-lg border border-sky-600/50 bg-sky-950/70 hover:bg-sky-900/80 px-3 py-1.5 text-xs font-semibold text-sky-300 hover:text-white transition shadow-sm disabled:opacity-50"
+							class="flex-1 sm:flex-initial flex items-center justify-center gap-1.5 rounded-lg border border-sky-600/50 bg-sky-950/70 hover:bg-sky-900/80 px-3 py-2 sm:py-1.5 text-xs font-semibold text-sky-300 hover:text-white transition shadow-sm disabled:opacity-50 whitespace-nowrap"
 						>
 							{#if isDownloadingIndex}
 								<RefreshCw class="h-3.5 w-3.5 animate-spin text-sky-400" />
@@ -5670,7 +5839,7 @@
 						<button
 							onclick={() => loadDataStatus()}
 							disabled={isDataLoading || isDownloadingIndex}
-							class="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 hover:text-white transition"
+							class="flex-1 sm:flex-initial flex items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 sm:py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 hover:text-white transition whitespace-nowrap"
 						>
 							<RefreshCw class="h-3.5 w-3.5 {isDataLoading ? 'animate-spin' : ''}" />
 							Aktualisieren
