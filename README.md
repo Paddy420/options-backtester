@@ -1,158 +1,165 @@
-# Vectorized EOD Options Backtester (MVP)
+# Options Backtester & Autonomous Research Lab (Studio v2)
 
-A high-performance, lightweight, pure-Python End-of-Day (EOD) options backtester. It avoids the heavy overhead of event-driven trading frameworks (like LEAN or Backtrader) by combining **Polars-vectorized signal generation** with a **custom hierarchical State Machine** for option trade routing and execution.
+A full-stack, End-of-Day (EOD) quantitative options backtesting and AI-assisted research platform. It combines a **Polars-vectorized EOD signal & option chain engine** with a **FastAPI backend**, a **SvelteKit 5 workbench (`Studio v2`)**, an **Autonomous Research Lab** powered by Gemini, and a **modular 8-domain Knowledge Base** stored in Git-friendly Markdown/YAML dossiers.
 
 ---
 
 ## 🎯 Vision & Core Philosophy
 
-1. **Lightweight & Fast**: Built for EOD historical research. A full-year SPX options backtest runs in under 3 seconds.
-2. **Minimal Dependencies**: Eliminates C-based technical analysis library bloat by using Polars native expressions for index filtering and indicators.
-3. **Decoupled API Boundary**: The backtest engine is completely separate from any future frontends (like FastAPI or Streamlit). It runs as a programmatic service taking a JSON-serializable config and returning fully serialized metrics and logs.
-4. **Reliable Accounting**: Avoids equity jumps at trade entries by properly separating portfolio cash flow (credits/debits) from net liquidation values (Mark-to-Market of open liabilities).
+1. **Fast EOD Vector Engine**: Built for multi-year options research without event-driven framework bloat. Monthly Parquet batch caching (`DataManager`) and vectorized Polars signal masks (`SignalEngine`) keep memory low while iterating fast across historical chains.
+2. **Accurate Accounting & Realism**: Separates portfolio cash flows from Mark-to-Market (`Cash + sum(Leg M2M)`), models premium slippage per leg, supports `REG_T` and `CASH_SECURED` margin models, `STATIC` (ratio-preserving) or `RISK_PCT` sizing, risk-free cash interest, and multi-rule option rolling (`roll_rules`).
+3. **Composable Policy Sandbox**: Supports custom Python entry filters, sizing policies, and trade adjustment hooks validated upfront by a strict AST `PreFlightValidator` (`backtester/policies/sandbox.py`).
+4. **Closed-Loop Research & Institutional Memory**: Every manual studio run and autonomous lab iteration is persisted in SQLite (`ExperimentStore`) with full config, metrics, crisis shock stress-tests (`StressTester`), AI critique, and parent-child mutation lineage—feeding distilled hypotheses and guardrails into the 8-domain Knowledge Base (`KnowledgeStore`).
 
 ---
 
 ## 🏗️ Architecture & Component Design
 
-The backtester is structured as a modular package:
-
 ```mermaid
-graph TD
-    Frontend[Frontend / CLI / API] -->|Config Dict / JSON| API[API Service: run_backtest_service]
-    API --> Config[Pydantic Config Validation]
-    Config --> Engine[Backtest Engine]
-    IndexFile[Underlying Index File] --> SignalEngine[Polars Signal Engine]
-    SignalEngine --> |Entry Mask| Engine
-    OptionsDb[Options Parquet DB] --> DataManager[Data Manager: Monthly Batch Cache]
-    DataManager --> |Day T Chain| Engine
-    Engine --> Portfolio[Portfolio State Machine]
-    Portfolio --> Trades[Trades & Legs]
-    Engine --> Metrics[Metrics Engine]
-    Metrics -->|JSON-serializable Output| API
-    API -->|BacktestResult| Frontend
+flowchart TD
+    UI["SvelteKit 5 Frontend (Studio v2 / Lab / Leaderboard / Wiki / Data)"] -->|"REST & WebSocket"| API["FastAPI Server (server/main.py)"]
+    API -->|"Config & Run"| Service["Backtest Service (backtester/api.py)"]
+    API -->|"Chat & Config Sync"| Copilot["Co-Pilot Orchestrator (backtester/agent/orchestrator.py)"]
+    API -->|"Autonomous Sweeps"| Lab["Sweep Runner (backtester/agent/sweep_runner.py)"]
+
+    Service --> Config["Pydantic Config (backtester/config.py)"]
+    Config --> Engine["Backtest Engine (backtester/engine.py)"]
+    Index["Index OHLCV Parquet"] --> Signal["Polars Signal Engine & Rule Parser"]
+    Signal -->|"Entry Mask"| Engine
+    Options["Yearly Options Parquet DB"] --> DM["Data Manager (Monthly Batch Cache)"]
+    DM -->|"Day T Chain"| Engine
+    Policies["Policy Sandbox (backtester/policies/)"] --> Engine
+    Engine --> Portfolio["Portfolio / Trade / Leg State Machine"]
+    Engine --> Metrics["Metrics Engine (Sharpe, CAGR, MaxDD)"]
+
+    Lab --> Service
+    Lab --> Stress["Crisis Shock Stress Tester"]
+    Lab --> Mutator["Config Mutator & Gemini Critique"]
+    Lab --> Curator["Knowledge Curator"]
+
+    API --> Store["SQLite Experiment Store (Lineage & Runs)"]
+    Curator --> KB["8-Domain Markdown/YAML Wiki (knowledge_base/)"]
+    API --> KB
+    DataSvc["Data Service & ThetaData Sync"] --> Index
+    DataSvc --> Options
 ```
 
-### 1. Configuration (`backtester/config.py`)
-Uses **Pydantic v2** models to validate and type-safe the strategy parameters:
-- `LegConfig`: Defines leg action (`BUY`/`SELL`), option type (`C`/`P`), target Delta, target DTE, and contract sizing.
-- `EntryFilters`: Day-of-week entry constraints and minimum index prices.
-- `ExitRules`: Combines Profit Target (% of net premium), Stop Loss (% of net premium), and DTE limits.
+### Core Modules
 
-### 2. Data Manager (`backtester/data_manager.py`)
-Handles memory-efficient options data loading:
-- Caches option chains in **monthly batches** (filtering yearly Parquet files into memory only for the active month). This keeps the active RAM footprint small (under 200MB) while maintaining fast sub-millisecond daily slices.
-- Automatically handles temporal type normalizations (`pl.Date`, `pl.Datetime`, and `YYYYMMDD` string/integer formats) and casts category columns (like `option_type`) to strings for compatibility.
-
-### 3. State Management (`backtester/portfolio.py`)
-Tracks positions and cash flows:
-- `Leg`: Kapselt options price adjustments, cash value at entry/exit (adjusted for premium slippage), and EOD Greeks.
-- `Trade`: Groups multiple legs to represent a strategy (e.g. Credit Spreads, Iron Condors). Supports independent expiration dates per leg (useful for calendars/diagonals).
-- `Portfolio`: Manages cash account adjustments and tracks active/closed trades. Calculates true daily liquidation value (`Cash + sum(Leg M2M)`).
-
-### 4. Signal Engine (`backtester/signal_engine.py`)
-A Polars-driven engine that processes the separate underlying index history file:
-- Sifts through the historical price series to compute technical indicators or weekdays.
-- Produces a binary `EntryMask` set of dates, ensuring we only query the heavy options database on signal-hit days.
-
-### 5. Backtest Engine (`backtester/engine.py`)
-The main EOD chronological event loop:
-- Iterates day-by-day over active trading days.
-- **Exits First**: Updates active trade prices and evaluates exits against `ExitRules`.
-- **Entries Second**: On signal days, resolves contract selection (minimizing distance to target Delta and DTE for each leg) and enters new positions.
-- **Metrics Third**: Records daily portfolio equity, cash, unrealized/realized PNL, and net Greeks path.
-
-### 6. API Service (`backtester/api.py`)
-Decouples the backtester runner. It takes a Python dictionary configuration, executes the backtest, and returns a structured `BacktestResult` containing typed Pydantic sub-models.
+- **Engine & Simulation (`backtester/`)**
+  - [`config.py`](backtester/config.py): Pydantic v2 schemas (`BacktestConfig`, `LegConfig`, `EntryFilters`, `ExitRules`, `RollRule`) covering multi-symbol setups, `DELTA`/`OFFSET` strike selection, custom rules, rolling, margin, and Sharpe frequency.
+  - [`data_manager.py`](backtester/data_manager.py) & [`data_service.py`](backtester/data_service.py): Monthly Parquet caching, Yahoo Finance OHLCV index download, TradingView CSV import, and ThetaData integration.
+  - [`signal_engine.py`](backtester/signal_engine.py) & [`rule_parser.py`](backtester/rule_parser.py): Polars-based indicator computation (`sma`, `ema`, `atr`, `vix`, `vix_rank` / `iv_rank`) and safe expression evaluation.
+  - [`portfolio.py`](backtester/portfolio.py) & [`engine.py`](backtester/engine.py): Chronological EOD loop (Exits & Rolls → Entries → MtM & Margin → Metrics) across multi-leg structures (Verticals, Condors, Strangles, Diagonals/LEAPs).
+  - [`metrics.py`](backtester/metrics.py) & [`stress_tester.py`](backtester/stress_tester.py): Equity/drawdown curves, `DAILY`/`WEEKLY`/`MONTHLY` Sharpe, trade stats, and historical crisis shock runs (e.g. Volmageddon, COVID-19, 2022 Bear).
+  - [`policies/`](backtester/policies/): Sandboxed Python policy hooks (`base.py`, `filters.py`, `sizing.py`, `adjustments.py`, `sandbox.py`).
+- **AI Co-Pilot & Autonomous Research Lab (`backtester/agent/`)**
+  - [`orchestrator.py`](backtester/agent/orchestrator.py) & [`gemini_client.py`](backtester/agent/gemini_client.py): Interactive Strategy Co-Pilot with bidirectional studio config suggestions.
+  - [`sweep_runner.py`](backtester/agent/sweep_runner.py), [`config_mutator.py`](backtester/agent/config_mutator.py), [`models.py`](backtester/agent/models.py): Hypothesis-driven parameter/rule sweeps streamed via WebSocket with per-iteration AI critique and shock checks.
+  - [`knowledge_curator.py`](backtester/agent/knowledge_curator.py) & [`context_builder.py`](backtester/agent/context_builder.py): Distills validated insights, guardrails, and dead-ends back into the wiki.
+- **Persistence & Web Layer**
+  - [`experiment_store.py`](backtester/experiment_store.py): SQLite storage for studio/lab runs, leaderboard queries, shock results, and hypothesis mutation lineage.
+  - [`knowledge_store.py`](backtester/knowledge_store.py): Reads/writes YAML-frontmatter Markdown files in [`knowledge_base/`](knowledge_base/) and deterministically regenerates `_index.md` files.
+  - [`server/main.py`](server/main.py) & [`server/auth.py`](server/auth.py): FastAPI REST/WebSocket API, Basic Auth middleware, and static serving of the built SvelteKit frontend.
+  - [`frontend/`](frontend/): SvelteKit 5 + Svelte 5 + Tailwind CSS v4 (`Studio v2`, `Research Lab`, `Leaderboard`, `Knowledge Base`, `Daten & Parquet`).
 
 ---
 
 ## 📂 Project Structure
 
-- [backtester/](file:///c:/Users/Paddy/git/option_backtester/backtester/)
-  - [config.py](file:///c:/Users/Paddy/git/option_backtester/backtester/config.py): Configuration models.
-  - [data_manager.py](file:///c:/Users/Paddy/git/option_backtester/backtester/data_manager.py): Monthly pre-caching options loader.
-  - [portfolio.py](file:///c:/Users/Paddy/git/option_backtester/backtester/portfolio.py): Position & portfolio state machine.
-  - [signal_engine.py](file:///c:/Users/Paddy/git/option_backtester/backtester/signal_engine.py): Vectorized signal engine.
-  - [engine.py](file:///c:/Users/Paddy/git/option_backtester/backtester/engine.py): Chronological event loop.
-  - [metrics.py](file:///c:/Users/Paddy/git/option_backtester/backtester/metrics.py): Drawdown, Sharpe, and trade stats calculators.
-  - [api.py](file:///c:/Users/Paddy/git/option_backtester/backtester/api.py): Decoupled programmatic service wrapper.
-- [scripts/](file:///c:/Users/Paddy/git/option_backtester/scripts/)
-  - [extract_underlying.py](file:///c:/Users/Paddy/git/option_backtester/scripts/extract_underlying.py): Underlying index price generator.
-- [tests/](file:///c:/Users/Paddy/git/option_backtester/tests/)
-  - [test_portfolio.py](file:///c:/Users/Paddy/git/option_backtester/tests/test_portfolio.py): Unit tests for state machine.
-  - [test_engine.py](file:///c:/Users/Paddy/git/option_backtester/tests/test_engine.py): EOD event loop integration tests with mock data.
-- [run_backtest.py](file:///c:/Users/Paddy/git/option_backtester/run_backtest.py): EOD options backtester simulation CLI tool.
+```text
+.
+├── backtester/
+│   ├── agent/               # Co-Pilot, Sweep Runner, Config Mutator, Critique & Knowledge Curator
+│   ├── policies/            # Composable Python policy base classes & AST PreFlightValidator
+│   ├── api.py               # Programmatic run_backtest_service wrapper
+│   ├── config.py            # Pydantic v2 configuration models
+│   ├── data_manager.py      # Monthly batch Parquet options loader
+│   ├── data_service.py      # Market data management, Yahoo/TradingView/ThetaData helpers
+│   ├── engine.py            # EOD simulation loop & roll execution
+│   ├── experiment_store.py  # SQLite persistence, leaderboard & lineage queries
+│   ├── knowledge_store.py   # 8-domain Markdown/YAML wiki store & index generator
+│   ├── metrics.py           # Return, drawdown, Sharpe & trade statistics
+│   ├── portfolio.py         # Leg, Trade & Portfolio state machine
+│   ├── rule_parser.py       # Safe indicator expression parser
+│   ├── strategy_classifier.py
+│   └── stress_tester.py     # Historical crisis shock stress-test runner
+├── server/
+│   ├── main.py              # FastAPI app, REST/WS endpoints & static frontend serving
+│   └── auth.py              # HTTP Basic Auth helper
+├── frontend/                # SvelteKit 5 + Tailwind v4 Web UI (Studio v2)
+├── knowledge_base/          # Modular 8-domain Markdown/YAML dossiers & _index.md files
+├── scripts/
+│   ├── download_index_data.py
+│   └── extract_underlying.py
+├── tests/                   # Pytest unit & integration test suite
+├── pull_thetadata.py        # ThetaData options EOD downloader
+├── saved_strategies.json    # Persisted studio strategy presets
+├── Dockerfile               # Multi-stage build (Node 22 frontend -> Python 3.12 FastAPI)
+└── docker-compose.yml       # Dokploy/Docker Compose service definition (`web` on port 3000)
+```
 
 ---
 
 ## 🚀 How to Run
 
-### 1. Underlying Index & OHLCV Historical Data (Yahoo Finance & TradingView)
+### 1. Local Development (Backend + Frontend)
 
-For accurate technical indicators (especially **ATR** using J. Welles Wilder's True Range formula: $TR = \max(High - Low, |High - Close_{prev}|, |Low - Close_{prev}|)$), the index dataset requires full daily **Open, High, Low, Close, Volume** bars.
-
-#### Option A: Automatic Download via Yahoo Finance API (Free back to 2010+)
-You can download and synchronize full OHLCV daily bars for `SPX` (`^GSPC`), `QQQ`, `SPY`, `VIX` (`^VIX`), and `RFR` (`^IRX`) using the built-in pure-Python utility:
 ```bash
-# Download SPX from 2010 to present
-python3 scripts/download_index_data.py --symbol SPX --start 2010-01-01
+# 1. Python Backend (FastAPI on port 3000)
+pip install -r requirements.txt
+export GEMINI_API_KEY="your-key"
+uvicorn server.main:app --host 0.0.0.0 --port 3000 --reload
 
-# Or download all major index tickers at once:
-python3 scripts/download_index_data.py --symbol ALL --start 2010-01-01
-```
-* **Via Web UI**: In the **Marktdaten & Parquet Speicher** tab, simply click the **"Yahoo OHLC laden"** button.
-* **Via REST API**: `POST /api/data/download-index?symbol=SPX&start_date=2010-01-01`
-* **Output Location**: Saved automatically to `historical_data/SPX/spx_index_history.parquet` and `.csv`.
-* **Schema**: `quote_date (Date), open (Float64), high (Float64), low (Float64), underlying_last (Float64), volume (Int64)`.
-
-#### Option B: Export from TradingView (Paid Plans: Essential / Plus / Premium)
-If you prefer TradingView's SPX data:
-1. Open the **SPX** chart in TradingView.
-2. Select the **1D (Daily)** timeframe.
-3. Jump back to `2010-01-01` (`Alt + G`) so TradingView buffers the historical daily bars.
-4. Click the top-left menu &rarr; **"Export chart data..."** (*Chart-Daten exportieren*).
-5. Select format `ISO (YYYY-MM-DD)` or Unix timestamp and export as CSV.
-6. In the Web UI **Marktdaten** tab, upload the CSV directly. The parser automatically detects `time`, `open`, `high`, `low`, `close` and merges it into the index parquet.
-
----
-
-### 2. Extract Underlying Index from Options Parquets (Fallback)
-If no external OHLC source is available, you can extract close prices directly from existing options parquets:
-```bash
-python scripts/extract_underlying.py --options-dir historical_data/SPX/parquet --output-file historical_data/SPX/spx_index_history.parquet
-```
-*Note: This extraction only contains `underlying_last`. If strategy rules use `atr(...)`, full OHLC data from Option A or B is required.*
-
----
-
-### 3. Run the Unit Tests
-Test state calculations, exits, and mock simulations:
-```bash
-python -m unittest discover tests/
+# 2. Frontend Dev Server (in a separate terminal)
+cd frontend
+npm ci
+npm run dev
 ```
 
-### 3. Run a Backtest Simulation
-Execute the default Bull Put Spread strategy over 2023 options data:
+Or build the static frontend so FastAPI serves everything from port `3000`:
+
 ```bash
-python run_backtest.py --start 2023-01-01 --end 2023-12-31
+cd frontend && npm run build
 ```
-Results (daily equity curves and trade logs) will be saved in `results/` as CSV files.
 
----
+### 2. Docker / Dokploy Production Build
 
-## 📈 Future Roadmap
+The [`Dockerfile`](Dockerfile) builds the SvelteKit frontend in Stage 1 (`node:22-alpine`) and runs FastAPI (`uvicorn server.main:app --host 0.0.0.0 --port 3000`) in Stage 2 (`python:3.12-slim`).
 
-### Ausbaustufe 1: Dynamisches Sizing & Custom Indikatoren
-- Normalizing index price distance to SMA as a multiple of Average True Range (ATR) inside `SignalEngine`.
-- Sizing contracts dynamically based on the ATR normalized indicator.
-- Margin-tracking (Portfolio margin models) to manage capital allocation and avoid margin calls.
+```bash
+docker compose up --build
+```
 
-### Ausbaustufe 2: Realitäts-Kalibrierung (Option-Omega-Parität)
-- Simulation of execution prices based on historical Bid/Ask spreads instead of mid-prices.
-- Broker commission models (fixed cost per contract).
-- Single Entry Multi Exit (SEME) to allow independent, asymmetric closing of multi-leg options structures.
+Key environment variables configured in [`docker-compose.yml`](docker-compose.yml):
+- `GEMINI_API_KEY` — enables the Co-Pilot and Autonomous Research Lab
+- `DB_PATH` — SQLite path (default `/app/data/experiments.db` in container)
+- `BASIC_AUTH_USER` / `BASIC_AUTH_PASSWORD` — optional UI/API authentication
+- `THETADATA_EMAIL` / `THETADATA_PASSWORD` — optional ThetaData sync credentials
 
-### Ausbaustufe 3: Skalierung & UI
-- Parallel parameter sweeps (Grid/Random search) for strategy optimization.
-- Streamlit web-based UI for strategy configuration and interactive equity/drawdown charting.
+### 3. Market Data Setup
+
+Full daily **OHLCV** bars are required for technical indicators such as Wilder's ATR (`sma`, `ema`, `atr`):
+
+- **Yahoo Finance OHLCV (2010+)**:
+  ```bash
+  python3 scripts/download_index_data.py --symbol SPX --start 2010-01-01
+  # Or all configured symbols:
+  python3 scripts/download_index_data.py --symbol ALL --start 2010-01-01
+  ```
+  Also available directly in the **Daten & Parquet** tab (*„Yahoo OHLC laden“*) or via `POST /api/data/download-index`.
+- **TradingView CSV Export**: Export daily `1D` chart data as CSV and upload it in the **Daten & Parquet** tab.
+- **Fallback from Options Parquets** (`underlying_last` only):
+  ```bash
+  python3 scripts/extract_underlying.py --options-dir historical_data/SPX/parquet --output-file historical_data/SPX/spx_index_history.parquet
+  ```
+
+### 4. Tests & Verification
+
+```bash
+# Backend test suite
+PYTHONPATH=. pytest -q tests
+
+# Frontend type-checking & production build
+cd frontend && npm run check && npm run build
+```
