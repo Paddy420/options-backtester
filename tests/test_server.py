@@ -169,6 +169,158 @@ class SimpleExit:
             studio_runs = [r for r in top_resp.json() if r["hypothesis_id"] == h_id1]
             self.assertEqual(len(studio_runs), 1)
 
+    def test_backtest_trade_leg_serialization(self):
+        from unittest.mock import patch
+        from datetime import date
+        from backtester.portfolio import Leg, Trade
+
+        leg_short = Leg("SELL", "P", 4400.0, date(2023, 2, 17), entry_price=4.50, contracts=2)
+        leg_short.exit_price = 2.00
+        leg_short.delta = -0.18
+        leg_short.implied_volatility = 0.195
+
+        leg_long = Leg("BUY", "P", 4350.0, date(2023, 2, 17), entry_price=2.10, contracts=2)
+        leg_long.exit_price = 0.90
+        leg_long.delta = -0.09
+        leg_long.implied_volatility = 0.21
+
+        trade = Trade("T_20230110_1", date(2023, 1, 10), [leg_short, leg_long], underlying_last=4520.0)
+        trade.exit_date = date(2023, 1, 25)
+        trade.exit_reason = "Profit Target (50%)"
+
+        mock_metrics = {
+            "start_date": "2023-01-01",
+            "end_date": "2023-01-31",
+            "initial_capital": 100000.0,
+            "ending_equity": 100260.0,
+            "total_return_pct": 0.26,
+            "cagr": 3.1,
+            "max_drawdown_pct": 0.0,
+            "sharpe_ratio": 1.8,
+            "sortino_ratio": 2.1,
+            "win_rate": 1.0,
+            "total_trades": 1,
+            "profit_factor": 99.0,
+            "execution_time_seconds": 0.05,
+        }
+        mock_records = [{"date": "2023-01-10", "equity": 100000.0}]
+
+        payload = {
+            "symbol": "SPX",
+            "start_date": "2023-01-01",
+            "end_date": "2023-01-31",
+            "initial_capital": 100000.0,
+            "index_file_path": "historical_data/SPX/spx_index_history.parquet",
+            "options_dir": "historical_data/SPX",
+            "legs": [
+                {"action": "SELL", "option_type": "P", "target_delta": 0.2, "target_dte": 38, "contracts": 2},
+                {"action": "BUY", "option_type": "P", "strike_offset": -50.0, "target_dte": 38, "contracts": 2},
+            ],
+        }
+
+        with patch("server.main.ensure_index_ohlc_synced"), \
+             patch("server.main.execute_backtest_with_metrics", return_value=(mock_records, [trade], mock_metrics)):
+            resp = self.auth_client.post("/api/backtest/run", json=payload)
+
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual(len(body["trades"]), 1)
+        t_out = body["trades"][0]
+        self.assertEqual(len(t_out["legs"]), 2)
+        self.assertEqual(t_out["legs"][0]["action"], "SELL")
+        self.assertEqual(t_out["legs"][0]["strike"], 4400.0)
+        self.assertEqual(t_out["legs"][0]["expire_date"], "2023-02-17")
+        self.assertEqual(t_out["legs"][0]["entry_price"], 4.5)
+        self.assertEqual(t_out["legs"][0]["exit_price"], 2.0)
+        self.assertEqual(t_out["legs"][0]["contracts"], 2)
+        self.assertEqual(t_out["legs"][0]["pnl"], 500.0)
+        self.assertEqual(t_out["legs"][1]["pnl"], -240.0)
+
+    def test_on_demand_stress_test_endpoint_persists_results(self):
+        from unittest.mock import patch, MagicMock
+        from datetime import date
+
+        mock_trade = MagicMock()
+        mock_trade.id = "T_STRESS_1"
+        mock_trade.entry_date = date(2023, 2, 1)
+        mock_trade.exit_date = date(2023, 2, 15)
+        mock_trade.realized_pnl = 120.0
+        mock_trade.return_pct = 12.0
+        mock_trade.exit_reason = "Profit Target"
+
+        mock_metrics = {
+            "start_date": "2023-02-01",
+            "end_date": "2023-02-28",
+            "initial_capital": 100000.0,
+            "ending_equity": 100120.0,
+            "total_return_pct": 0.12,
+            "cagr": 1.5,
+            "max_drawdown_pct": 0.1,
+            "sharpe_ratio": 1.2,
+            "sortino_ratio": 1.5,
+            "win_rate": 1.0,
+            "total_trades": 1,
+            "profit_factor": 2.0,
+            "execution_time_seconds": 0.04,
+        }
+        mock_records = [{"date": "2023-02-01", "equity": 100120.0}]
+        mock_stress = [
+            {
+                "shock_name": "Volmageddon 2018",
+                "start_date": "2018-01-26",
+                "end_date": "2018-03-02",
+                "max_drawdown_pct": -6.4,
+                "return_pct": -3.1,
+                "trades_count": 4,
+                "status": "COMPLETED",
+            },
+            {
+                "shock_name": "COVID-19 Crash 2020",
+                "start_date": "2020-02-19",
+                "end_date": "2020-04-30",
+                "max_drawdown_pct": -14.2,
+                "return_pct": -8.5,
+                "trades_count": 7,
+                "status": "COMPLETED",
+            },
+        ]
+
+        payload = {
+            "symbol": "SPX",
+            "start_date": "2023-02-01",
+            "end_date": "2023-02-28",
+            "initial_capital": 100000.0,
+            "index_file_path": "historical_data/SPX/spx_index_history.parquet",
+            "options_dir": "historical_data/SPX",
+            "legs": [
+                {"action": "SELL", "option_type": "P", "target_delta": 0.16, "target_dte": 45, "contracts": 1}
+            ],
+        }
+
+        with patch("server.main.ensure_index_ohlc_synced"), \
+             patch("server.main.execute_backtest_with_metrics", return_value=(mock_records, [mock_trade], mock_metrics)):
+            run_resp = self.auth_client.post("/api/backtest/run", json=payload)
+        self.assertEqual(run_resp.status_code, 200)
+        run_id = run_resp.json()["metrics"]["run_id"]
+
+        with patch("server.main.ensure_index_ohlc_synced"), \
+             patch("server.main.stress_tester.evaluate_strategy", return_value=mock_stress):
+            stress_resp = self.auth_client.post("/api/backtest/stress-test", json=payload)
+
+        self.assertEqual(stress_resp.status_code, 200)
+        s_body = stress_resp.json()
+        self.assertEqual(s_body["status"], "SUCCESS")
+        self.assertEqual(s_body["run_id"], run_id)
+        self.assertEqual(len(s_body["results"]), 2)
+        self.assertEqual(s_body["results"][0]["shock_name"], "Volmageddon 2018")
+
+        top_resp = self.auth_client.get("/api/experiments/top?source=studio")
+        self.assertEqual(top_resp.status_code, 200)
+        matching = [r for r in top_resp.json() if r["run_id"] == run_id]
+        self.assertEqual(len(matching), 1)
+        self.assertEqual(len(matching[0]["shock_results"]), 2)
+        self.assertEqual(matching[0]["shock_results"][1]["max_drawdown_pct"], -14.2)
+
 
 if __name__ == "__main__":
     unittest.main()

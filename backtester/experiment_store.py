@@ -471,20 +471,7 @@ class ExperimentStore:
 
             # 3. Save Shock Stress Results
             if shock_results:
-                for sr in shock_results:
-                    cursor.execute("""
-                        INSERT INTO shock_stress_results (
-                            run_id, shock_name, start_date, end_date, max_drawdown_pct, return_pct, trades_count
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """, (
-                        run_id,
-                        sr.get("shock_name"),
-                        sr.get("start_date"),
-                        sr.get("end_date"),
-                        sr.get("max_drawdown_pct", 0.0),
-                        sr.get("return_pct", 0.0),
-                        sr.get("trades_count", 0)
-                    ))
+                self._write_shock_stress_results(cursor, run_id, shock_results)
 
             # 4. Save Trade Summaries
             for trade in closed_trades:
@@ -603,21 +590,33 @@ class ExperimentStore:
 
             if shock_results is not None:
                 cursor.execute("DELETE FROM shock_stress_results WHERE run_id = ?", (run_id,))
-                for sr in shock_results:
-                    cursor.execute("""
-                        INSERT INTO shock_stress_results (
-                            run_id, shock_name, start_date, end_date, max_drawdown_pct, return_pct, trades_count
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """, (
-                        run_id,
-                        sr.get("shock_name"),
-                        sr.get("start_date"),
-                        sr.get("end_date"),
-                        sr.get("max_drawdown_pct", 0.0),
-                        sr.get("return_pct", 0.0),
-                        sr.get("trades_count", 0)
-                    ))
+                self._write_shock_stress_results(cursor, run_id, shock_results)
 
+            conn.commit()
+
+    def _write_shock_stress_results(self, cursor: sqlite3.Cursor, run_id: int, shock_results: List[dict]) -> None:
+        """Inserts stress-test period rows for a persisted run."""
+        for sr in shock_results:
+            cursor.execute("""
+                INSERT INTO shock_stress_results (
+                    run_id, shock_name, start_date, end_date, max_drawdown_pct, return_pct, trades_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, (
+                run_id,
+                sr.get("shock_name"),
+                sr.get("start_date"),
+                sr.get("end_date"),
+                sr.get("max_drawdown_pct", 0.0),
+                sr.get("return_pct", 0.0),
+                sr.get("trades_count", 0),
+            ))
+
+    def save_shock_stress_results(self, run_id: int, shock_results: List[dict]) -> None:
+        """Replaces stored shock stress-test rows for an existing run."""
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM shock_stress_results WHERE run_id = ?", (run_id,))
+            self._write_shock_stress_results(cursor, run_id, shock_results)
             conn.commit()
 
     def mark_best_run(self, session_id: str, run_id: int):

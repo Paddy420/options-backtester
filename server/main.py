@@ -119,39 +119,85 @@ def health():
         "agent_last_error": getattr(orchestrator, "last_api_error", None),
     }
 
+def _prepare_backtest_config(config: BacktestConfig) -> BacktestConfig:
+    """Resolves relative data paths against REPO_ROOT and ensures OHLC index history is synced."""
+    idx_path, opt_dir = resolve_relative_data_paths(
+        config.index_file_path,
+        config.options_dir,
+        repo_root=REPO_ROOT,
+    )
+    if idx_path != config.index_file_path or opt_dir != config.options_dir:
+        cfg_dict = config.model_dump()
+        cfg_dict["index_file_path"] = idx_path
+        cfg_dict["options_dir"] = opt_dir
+        config = BacktestConfig(**cfg_dict)
+
+    ensure_index_ohlc_synced(config, data_service=data_service)
+    return config
+
+
+def _safe_round(val: Any, digits: int = 2, default: Optional[float] = None) -> Optional[float]:
+    if val is None or not isinstance(val, (int, float)):
+        return default
+    return round(float(val), digits)
+
+
+def _serialize_leg_summary(leg: Any) -> Dict[str, Any]:
+    """Serializes a single option leg for Studio Trade Log inspection."""
+    entry_px = _safe_round(getattr(leg, "entry_price", None), 2, 0.0) or 0.0
+    exit_raw = getattr(leg, "exit_price", None)
+    exit_px = _safe_round(exit_raw, 2, None)
+    contracts = getattr(leg, "contracts", 1)
+    contracts_int = int(contracts) if isinstance(contracts, (int, float)) else 1
+    action = str(getattr(leg, "action", ""))
+    leg_pnl = 0.0
+    if exit_px is not None:
+        mult = 100.0 * contracts_int
+        leg_pnl = ((exit_px - entry_px) if action == "BUY" else (entry_px - exit_px)) * mult
+
+    return {
+        "action": action,
+        "option_type": str(getattr(leg, "option_type", "")),
+        "strike": _safe_round(getattr(leg, "strike", None), 2, 0.0) or 0.0,
+        "expire_date": str(getattr(leg, "expire_date", "")),
+        "entry_price": entry_px,
+        "exit_price": exit_px,
+        "contracts": contracts_int,
+        "pnl": round(leg_pnl, 2),
+        "delta": _safe_round(getattr(leg, "delta", None), 3, 0.0) or 0.0,
+        "implied_volatility": _safe_round(getattr(leg, "implied_volatility", None), 4, 0.0) or 0.0,
+    }
+
+
+def _serialize_trade_summary(trade: Any) -> Dict[str, Any]:
+    """Serializes a closed trade with leg-level details for the Studio Trade Log."""
+    raw_legs = getattr(trade, "legs", None)
+    legs_summary = [_serialize_leg_summary(l) for l in raw_legs] if isinstance(raw_legs, list) else []
+    init_prem = _safe_round(getattr(trade, "initial_net_premium", None), 2, None)
+    return {
+        "id": getattr(trade, "id", ""),
+        "entry_date": str(getattr(trade, "entry_date", "")),
+        "exit_date": str(getattr(trade, "exit_date", "")),
+        "pnl": round(extract_trade_pnl(trade), 2),
+        "return_pct": round(extract_trade_return_pct(trade), 2),
+        "initial_net_premium": init_prem,
+        "exit_reason": getattr(trade, "exit_reason", ""),
+        "rolled_from": getattr(trade, "rolled_from", None),
+        "rolled_to": getattr(trade, "rolled_to", None),
+        "legs": legs_summary,
+    }
+
+
 @app.post("/api/backtest/run")
 def run_backtest(config: BacktestConfig):
     try:
-        idx_path, opt_dir = resolve_relative_data_paths(
-            config.index_file_path,
-            config.options_dir,
-            repo_root=REPO_ROOT,
-        )
-        if idx_path != config.index_file_path or opt_dir != config.options_dir:
-            cfg_dict = config.model_dump()
-            cfg_dict["index_file_path"] = idx_path
-            cfg_dict["options_dir"] = opt_dir
-            config = BacktestConfig(**cfg_dict)
-
-        ensure_index_ohlc_synced(config, data_service=data_service)
+        config = _prepare_backtest_config(config)
 
         daily_records, closed_trades, metrics = execute_backtest_with_metrics(config)
         if not daily_records:
             return {"status": "EMPTY", "message": "No trading days found", "metrics": {}}
 
-        trades_summary = [
-            {
-                "id": getattr(t, "id", ""),
-                "entry_date": str(getattr(t, "entry_date", "")),
-                "exit_date": str(getattr(t, "exit_date", "")),
-                "pnl": round(extract_trade_pnl(t), 2),
-                "return_pct": round(extract_trade_return_pct(t), 2),
-                "exit_reason": getattr(t, "exit_reason", ""),
-                "rolled_from": getattr(t, "rolled_from", None),
-                "rolled_to": getattr(t, "rolled_to", None),
-            }
-            for t in closed_trades
-        ]
+        trades_summary = [_serialize_trade_summary(t) for t in closed_trades]
 
         # Track manual run in ExperimentStore so it permanently appears in the Leaderboard without duplicate entries
         try:
@@ -236,6 +282,33 @@ def run_backtest(config: BacktestConfig):
             "metrics": metrics,
             "daily_records": daily_records,
             "trades": trades_summary
+        }
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/backtest/stress-test")
+def run_backtest_stress_test(config: BacktestConfig):
+    """Runs ShockStressTester (2018 Volmageddon, 2020 COVID, 2022 Bear Market) on demand."""
+    try:
+        config = _prepare_backtest_config(config)
+        results = stress_tester.evaluate_strategy(config)
+
+        cfg_hash = compute_config_hash(config.model_dump())
+        matched_run_id = None
+        try:
+            existing_run = store.find_run_by_config_hash(cfg_hash)
+            if existing_run and existing_run.get("run_id"):
+                matched_run_id = existing_run["run_id"]
+                store.save_shock_stress_results(matched_run_id, results)
+        except Exception as e:
+            logger.warning(f"Could not persist on-demand stress test results: {e}")
+
+        return {
+            "status": "SUCCESS",
+            "config_hash": cfg_hash,
+            "run_id": matched_run_id,
+            "results": results,
         }
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))

@@ -768,6 +768,10 @@
 	let elapsedSeconds = $state(0);
 	let timerInterval: any = null;
 	let showBenchmark = $state(true);
+	let isRunningStressTest = $state(false);
+	let stressTestResults = $state<any[] | null>(null);
+	let stressTestError = $state<string | null>(null);
+	let expandedTradeIds = $state<Record<string, boolean>>({});
 	let equityCurve = $state<
 		Array<{
 			quote_date: string;
@@ -785,6 +789,13 @@
 			return true;
 		})
 	);
+
+	function toggleTradeRow(tradeId: string) {
+		expandedTradeIds = {
+			...expandedTradeIds,
+			[tradeId]: !expandedTradeIds[tradeId]
+		};
+	}
 
 	// Interactive SVG Chart Tooltip
 	let hoveredIndex = $state<number | null>(null);
@@ -844,56 +855,143 @@
 		svgHeight - ((initialCapital - minEq) / eqRange) * (svgHeight - 30) - 15
 	);
 
+	const ddSvgHeight = 105;
+	let drawdownSeries = $derived.by(() => {
+		let stratPeak = 0;
+		let bnhPeak = 0;
+		return equityCurve.map((d) => {
+			const eq = d.total_equity;
+			if (eq > stratPeak) stratPeak = eq;
+			const stratDd = stratPeak > 0 ? ((eq - stratPeak) / stratPeak) * 100 : 0;
+
+			let bnhDd: number | null = null;
+			if (d.underlying_equity !== null && d.underlying_equity !== undefined) {
+				if (d.underlying_equity > bnhPeak) bnhPeak = d.underlying_equity;
+				bnhDd = bnhPeak > 0 ? ((d.underlying_equity - bnhPeak) / bnhPeak) * 100 : 0;
+			}
+			return { quote_date: d.quote_date, stratDd, bnhDd };
+		});
+	});
+	let minDrawdownPct = $derived.by(() => {
+		const vals = drawdownSeries.flatMap((d) => {
+			const arr = [d.stratDd];
+			if (showBenchmark && d.bnhDd !== null) arr.push(d.bnhDd);
+			return arr;
+		});
+		const minVal = vals.length ? Math.min(...vals, 0) : 0;
+		return Math.min(-1, minVal * 1.12);
+	});
+	let drawdownPoints = $derived(
+		drawdownSeries.map((d, i) => {
+			const x = drawdownSeries.length > 1 ? (i / (drawdownSeries.length - 1)) * svgWidth : 0;
+			const span = Math.abs(minDrawdownPct) || 1;
+			const plotH = ddSvgHeight - 20;
+			const y = 8 + (Math.abs(d.stratDd) / span) * plotH;
+			const bnhY = d.bnhDd !== null ? 8 + (Math.abs(d.bnhDd) / span) * plotH : null;
+			return { x, y, bnhY, ...d };
+		})
+	);
+	let ddPathString = $derived(
+		drawdownPoints.reduce((acc, p, i) => `${acc} ${i === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`, '')
+	);
+	let ddAreaString = $derived(
+		ddPathString ? `${ddPathString} L ${svgWidth} 8 L 0 8 Z` : ''
+	);
+	let bnhDdPathString = $derived(
+		showBenchmark
+			? drawdownPoints
+					.filter((p) => p.bnhY !== null)
+					.reduce(
+						(acc, p, i) =>
+							`${acc} ${i === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${(p.bnhY as number).toFixed(1)}`,
+						''
+					)
+			: ''
+	);
+
+	function buildStudioBacktestPayload() {
+		const currentSymbol = dataSymbol || 'SPX';
+		return {
+			symbol: currentSymbol,
+			start_date: startDate,
+			end_date: endDate,
+			initial_capital: initialCapital,
+			slippage: slippage,
+			index_file_path: `historical_data/${currentSymbol}/${currentSymbol.toLowerCase()}_index_history.parquet`,
+			options_dir: `historical_data/${currentSymbol}/parquet`,
+			legs: legs.map((leg, idx) => {
+				const obj: any = {
+					action: leg.action,
+					option_type: leg.option_type,
+					target_dte: leg.target_dte,
+					contracts: sizingMode === 'STATIC' ? fixedContracts : leg.contracts
+				};
+				if (idx === 0 || leg.mode === 'DELTA' || leg.strike_offset === undefined || leg.strike_offset === null) {
+					obj.target_delta = leg.target_delta ?? 0.20;
+				} else {
+					obj.strike_offset = leg.strike_offset;
+				}
+				return obj;
+			}),
+			entry_filters: {
+				weekdays: weekdays,
+				custom_entry_rules: customEntryRulesText.split('\n').map((s) => s.trim()).filter(Boolean)
+			},
+			exit_rules: {
+				profit_target_pct: profitTargetPct,
+				stop_loss_pct: stopLossPct,
+				dte_limit: dteLimit,
+				custom_exit_rules: customExitRulesText.split('\n').map((s) => s.trim()).filter(Boolean)
+			},
+			roll_rules: buildRollRules(),
+			sizing_mode: sizingMode,
+			risk_pct: riskPct,
+			margin_mode: marginMode,
+			max_margin_usage_pct: maxMarginUsagePct,
+			earn_interest: earnInterest,
+			policy_code: policyCode.trim() ? policyCode.trim() : undefined
+		};
+	}
+
+	async function runStudioStressTest() {
+		if (isRunningStressTest) return;
+		isRunningStressTest = true;
+		stressTestError = null;
+		try {
+			const payload = buildStudioBacktestPayload();
+			const res = await fetch('/api/backtest/stress-test', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify(payload)
+			});
+			if (res.ok) {
+				const data = await res.json();
+				stressTestResults = data.results || [];
+				loadTopExperiments();
+			} else {
+				const err = await res.json().catch(() => null);
+				stressTestError = err?.detail || `${res.status} ${res.statusText}`;
+			}
+		} catch (e) {
+			stressTestError = `Verbindungsfehler beim Stresstest: ${e}`;
+		} finally {
+			isRunningStressTest = false;
+		}
+	}
+
 	async function runActiveBacktest() {
 		isRunningBacktest = true;
 		backtestDuration = null;
+		stressTestResults = null;
+		stressTestError = null;
+		expandedTradeIds = {};
 		elapsedSeconds = 0;
 		if (timerInterval) clearInterval(timerInterval);
 		timerInterval = setInterval(() => {
 			elapsedSeconds = Number((elapsedSeconds + 0.1).toFixed(1));
 		}, 100);
 		try {
-			const currentSymbol = dataSymbol || 'SPX';
-			const payload = {
-				symbol: currentSymbol,
-				start_date: startDate,
-				end_date: endDate,
-				initial_capital: initialCapital,
-				slippage: slippage,
-				index_file_path: `historical_data/${currentSymbol}/${currentSymbol.toLowerCase()}_index_history.parquet`,
-				options_dir: `historical_data/${currentSymbol}/parquet`,
-				legs: legs.map((leg, idx) => {
-					const obj: any = {
-						action: leg.action,
-						option_type: leg.option_type,
-						target_dte: leg.target_dte,
-						contracts: sizingMode === 'STATIC' ? fixedContracts : leg.contracts
-					};
-					if (idx === 0 || leg.mode === 'DELTA' || leg.strike_offset === undefined || leg.strike_offset === null) {
-						obj.target_delta = leg.target_delta ?? 0.20;
-					} else {
-						obj.strike_offset = leg.strike_offset;
-					}
-					return obj;
-				}),
-				entry_filters: {
-					weekdays: weekdays,
-					custom_entry_rules: customEntryRulesText.split('\n').map((s) => s.trim()).filter(Boolean)
-				},
-				exit_rules: {
-					profit_target_pct: profitTargetPct,
-					stop_loss_pct: stopLossPct,
-					dte_limit: dteLimit,
-					custom_exit_rules: customExitRulesText.split('\n').map((s) => s.trim()).filter(Boolean)
-				},
-				roll_rules: buildRollRules(),
-				sizing_mode: sizingMode,
-				risk_pct: riskPct,
-				margin_mode: marginMode,
-				max_margin_usage_pct: maxMarginUsagePct,
-				earn_interest: earnInterest,
-				policy_code: policyCode.trim() ? policyCode.trim() : undefined
-			};
+			const payload = buildStudioBacktestPayload();
 
 			const res = await fetch('/api/backtest/run', {
 				method: 'POST',
@@ -2489,8 +2587,23 @@
 
 						<div class="flex items-center gap-2 w-full sm:w-auto">
 							<button
+								onclick={runStudioStressTest}
+								disabled={isRunningStressTest || isRunningBacktest}
+								title="Testet die aktuelle Konfiguration auf historischen Marktschocks (Volmageddon 2018, COVID-19 2020, Bear Market 2022)"
+								class="flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-950/40 px-3 py-2 text-xs font-semibold text-amber-300 shadow-sm hover:bg-amber-600 hover:text-white active:scale-95 disabled:opacity-50 transition"
+							>
+								{#if isRunningStressTest}
+									<RefreshCw class="h-3.5 w-3.5 animate-spin" />
+									<span>Stresstest...</span>
+								{:else}
+									<Flame class="h-3.5 w-3.5" />
+									<span>Stresstest</span>
+								{/if}
+							</button>
+
+							<button
 								onclick={runActiveBacktest}
-								disabled={isRunningBacktest}
+								disabled={isRunningBacktest || isRunningStressTest}
 								class="flex-1 sm:flex-initial flex items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-bold text-white shadow-md hover:bg-emerald-500 active:scale-95 disabled:opacity-50 transition"
 							>
 								{#if isRunningBacktest}
@@ -3626,6 +3739,94 @@
 						{/if}
 					{/if}
 
+					<!-- Section 4c: On-Demand Historical Shock Stress Test -->
+					{#if stressTestError}
+						<div class="rounded-xl border border-rose-500/40 bg-rose-950/30 p-3.5 text-xs text-rose-300 flex items-center justify-between">
+							<div class="flex items-center gap-2">
+								<CircleAlert class="h-4 w-4 text-rose-400 shrink-0" />
+								<span><strong>Stresstest Fehler:</strong> {stressTestError}</span>
+							</div>
+							<button onclick={() => (stressTestError = null)} class="text-slate-400 hover:text-white">
+								<X class="h-4 w-4" />
+							</button>
+						</div>
+					{/if}
+
+					{#if stressTestResults && stressTestResults.length > 0}
+						<div class="rounded-xl border border-amber-500/30 bg-slate-900/90 p-4 shadow-xl">
+							<div class="mb-3 flex items-start justify-between gap-2 border-b border-slate-800 pb-2.5">
+								<div class="flex items-start gap-2 min-w-0">
+									<div class="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-amber-500/10 text-amber-400 border border-amber-500/20">
+										<Flame class="h-4 w-4" />
+									</div>
+									<div class="min-w-0">
+										<h3 class="text-xs font-bold uppercase tracking-wider text-slate-200">
+											Historischer Schock-Stresstest (Gauntlet)
+										</h3>
+										<p class="text-[11px] text-slate-400">
+											Tail-Risk-Prüfung über 3 Krisenregime unabhängig vom gewählten Backtest-Zeitraum
+										</p>
+									</div>
+								</div>
+								<button
+									type="button"
+									onclick={() => (stressTestResults = null)}
+									class="shrink-0 rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white transition"
+									title="Stresstest-Ergebnisse ausblenden"
+								>
+									<X class="h-4 w-4" />
+								</button>
+							</div>
+
+							<div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+								{#each stressTestResults as sr}
+									{@const hasError = typeof sr.status === 'string' && sr.status.startsWith('ERROR')}
+									{@const noTrades = !hasError && (sr.status === 'NO_DATA' || (sr.trades_count || 0) === 0)}
+									<div class="rounded-lg border border-slate-800 bg-slate-950/70 p-3 flex flex-col justify-between">
+										<div>
+											<div class="flex items-center justify-between gap-2 mb-1">
+												<span class="text-xs font-bold text-white">{sr.shock_name}</span>
+												{#if hasError}
+													<span class="rounded bg-rose-500/20 px-1.5 py-0.5 text-[9px] font-bold text-rose-300 border border-rose-500/30">ERROR</span>
+												{:else if noTrades}
+													<span class="rounded bg-slate-800 px-1.5 py-0.5 text-[9px] font-semibold text-slate-400 border border-slate-700">0 Trades</span>
+												{:else}
+													<span class="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[9px] font-bold text-emerald-300 border border-emerald-500/30">{sr.trades_count} Trades</span>
+												{/if}
+											</div>
+											<div class="text-[10px] font-mono text-slate-500 mb-2.5">
+												{sr.start_date} &rarr; {sr.end_date}
+											</div>
+										</div>
+
+										{#if hasError}
+											<div class="text-[11px] text-rose-300 break-words">{sr.status}</div>
+										{:else if noTrades}
+											<div class="text-[11px] text-slate-500 italic">
+												Keine Trades ausgeführt (fehlende Optionsdaten für dieses Jahr oder Filter zu strikt).
+											</div>
+										{:else}
+											<div class="grid grid-cols-2 gap-2 font-mono text-xs border-t border-slate-800/80 pt-2">
+												<div>
+													<span class="block font-sans text-[10px] text-slate-400">Return</span>
+													<span class="font-bold {sr.return_pct >= 0 ? 'text-emerald-400' : 'text-rose-400'}">
+														{sr.return_pct >= 0 ? '+' : ''}{Number(sr.return_pct).toFixed(2)}%
+													</span>
+												</div>
+												<div>
+													<span class="block font-sans text-[10px] text-slate-400">Max Drawdown</span>
+													<span class="font-bold text-rose-400">
+														{Number(sr.max_drawdown_pct).toFixed(2)}%
+													</span>
+												</div>
+											</div>
+										{/if}
+									</div>
+								{/each}
+							</div>
+						</div>
+					{/if}
+
 					<!-- Section 5: Interactive Equity Curve Chart -->
 					{#if equityCurve.length > 1}
 						<div class="rounded-xl border border-slate-800 bg-slate-900/80 p-4 shadow-xl">
@@ -3661,14 +3862,23 @@
 
 								{#if hoveredIndex !== null && equityCurve[hoveredIndex]}
 									{@const hPoint = equityCurve[hoveredIndex]}
+									{@const hDd = drawdownPoints[hoveredIndex]}
 									<div class="flex flex-wrap items-center gap-3 font-mono text-xs">
 										<span class="text-slate-400">{hPoint.quote_date}:</span>
 										<span class="font-bold text-emerald-400">
 											Strategie: ${hPoint.total_equity.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
 										</span>
+										{#if hDd}
+											<span class="font-bold text-rose-400">
+												DD: {hDd.stratDd.toFixed(2)}%
+											</span>
+										{/if}
 										{#if showBenchmark && hPoint.underlying_equity !== null && hPoint.underlying_equity !== undefined}
 											<span class="font-bold text-indigo-400">
 												B&H: ${hPoint.underlying_equity.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+												{#if hDd && hDd.bnhDd !== null}
+													({hDd.bnhDd.toFixed(1)}% DD)
+												{/if}
 											</span>
 											{@const diff = hPoint.total_equity - hPoint.underlying_equity}
 											<span class="font-bold {diff >= 0 ? 'text-emerald-400' : 'text-rose-400'}">
@@ -3773,6 +3983,103 @@
 									{/each}
 								</svg>
 							</div>
+
+							<!-- Synchronized Underwater / Drawdown Curve -->
+							{#if drawdownPoints.length > 1}
+								<div class="mt-3 border-t border-slate-800/80 pt-2.5">
+									<div class="mb-1.5 flex items-center justify-between text-[10px]">
+										<span class="font-bold uppercase tracking-wider text-rose-400">
+											Drawdown / Underwater-Kurve (%)
+										</span>
+										<span class="font-mono text-slate-400">
+											Min: <strong class="text-rose-400">{Math.min(...drawdownSeries.map((d) => d.stratDd), 0).toFixed(2)}%</strong>
+										</span>
+									</div>
+									<div class="relative w-full overflow-hidden">
+										<svg
+											viewBox="0 0 {svgWidth} {ddSvgHeight}"
+											class="w-full h-24 overflow-visible"
+											role="img"
+											aria-label="Portfolio Drawdown Underwater Chart"
+											onmouseleave={() => (hoveredIndex = null)}
+										>
+											<defs>
+												<linearGradient id="drawdownGrad" x1="0" y1="0" x2="0" y2="1">
+													<stop offset="0%" stop-color="#f43f5e" stop-opacity="0.05" />
+													<stop offset="100%" stop-color="#f43f5e" stop-opacity="0.32" />
+												</linearGradient>
+											</defs>
+
+											<!-- 0% High-Water-Mark Baseline -->
+											<line
+												x1="0"
+												y1="8"
+												x2={svgWidth}
+												y2="8"
+												stroke="#475569"
+												stroke-dasharray="4 4"
+												stroke-width="1"
+											/>
+
+											<!-- Strategy Drawdown Area & Line -->
+											<path d={ddAreaString} fill="url(#drawdownGrad)" />
+											{#if bnhDdPathString}
+												<path
+													d={bnhDdPathString}
+													fill="none"
+													stroke="#818cf8"
+													stroke-width="1.5"
+													stroke-dasharray="4 3"
+													stroke-linecap="round"
+												/>
+											{/if}
+											<path d={ddPathString} fill="none" stroke="#f43f5e" stroke-width="1.75" stroke-linecap="round" />
+
+											{#if hoveredIndex !== null && drawdownPoints[hoveredIndex]}
+												<line
+													x1={drawdownPoints[hoveredIndex].x}
+													y1="0"
+													x2={drawdownPoints[hoveredIndex].x}
+													y2={ddSvgHeight}
+													stroke="#38bdf8"
+													stroke-width="1"
+													stroke-dasharray="2 2"
+												/>
+												{#if showBenchmark && drawdownPoints[hoveredIndex].bnhY !== null}
+													<circle
+														cx={drawdownPoints[hoveredIndex].x}
+														cy={drawdownPoints[hoveredIndex].bnhY}
+														r="3.5"
+														fill="#818cf8"
+														stroke="#0f172a"
+														stroke-width="1.5"
+													/>
+												{/if}
+												<circle
+													cx={drawdownPoints[hoveredIndex].x}
+													cy={drawdownPoints[hoveredIndex].y}
+													r="3.5"
+													fill="#f43f5e"
+													stroke="#0f172a"
+													stroke-width="1.5"
+												/>
+											{/if}
+
+											{#each drawdownPoints as p, i}
+												<rect
+													x={Math.max(0, p.x - svgWidth / drawdownPoints.length / 2)}
+													y="0"
+													width={svgWidth / drawdownPoints.length}
+													height={ddSvgHeight}
+													fill="transparent"
+													role="presentation"
+													onmouseenter={() => (hoveredIndex = i)}
+												/>
+											{/each}
+										</svg>
+									</div>
+								</div>
+							{/if}
 						</div>
 					{/if}
 
@@ -3817,7 +4124,7 @@
 							</div>
 						</div>
 
-						<div class="max-h-60 overflow-y-auto">
+						<div class="max-h-96 overflow-auto">
 							<table class="w-full text-left text-xs">
 								<thead class="sticky top-0 bg-slate-900 text-[10px] uppercase text-slate-400 border-b border-slate-800">
 									<tr>
@@ -3831,10 +4138,29 @@
 								</thead>
 								<tbody class="divide-y divide-slate-800/60 font-mono text-[11px]">
 									{#each filteredTrades as t}
-										<tr class="hover:bg-slate-800/40">
+										{@const hasLegs = Array.isArray(t.legs) && t.legs.length > 0}
+										{@const isExpanded = !!expandedTradeIds[t.id]}
+										<tr
+											onclick={() => hasLegs && toggleTradeRow(t.id)}
+											class="hover:bg-slate-800/40 {hasLegs ? 'cursor-pointer' : ''} {isExpanded ? 'bg-slate-800/30' : ''}"
+										>
 											<td class="p-2 text-slate-300 font-sans">
 												<div class="flex items-center gap-1.5 flex-wrap">
+													{#if hasLegs}
+														<span class="text-slate-400">
+															{#if isExpanded}
+																<ChevronUp class="h-3.5 w-3.5 text-sky-400" />
+															{:else}
+																<ChevronDown class="h-3.5 w-3.5" />
+															{/if}
+														</span>
+													{/if}
 													<span>{t.id}</span>
+													{#if hasLegs}
+														<span class="rounded bg-slate-800 px-1.5 py-0.5 text-[9px] font-mono text-slate-400 border border-slate-700">
+															{t.legs.length} {t.legs.length === 1 ? 'Leg' : 'Legs'}
+														</span>
+													{/if}
 													{#if t.rolled_from}
 														<span class="rounded bg-amber-500/15 px-1 py-0.5 text-[9px] font-mono text-amber-300 border border-amber-500/30" title={`Gerollt von Trade ${t.rolled_from}`}>
 															&larr; {t.rolled_from}
@@ -3864,6 +4190,71 @@
 												</div>
 											</td>
 										</tr>
+										{#if isExpanded && hasLegs}
+											<tr class="bg-slate-950/80">
+												<td colspan="6" class="px-3 py-2.5 font-sans">
+													<div class="rounded-lg border border-slate-800 bg-slate-900/80 p-2.5 space-y-2">
+														<div class="flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-400">
+															<span class="font-bold uppercase tracking-wider text-sky-400">
+																Ausgeführte Options-Legs ({t.id})
+															</span>
+															{#if t.initial_net_premium !== null && t.initial_net_premium !== undefined}
+																<span class="font-mono">
+																	Initial Net Premium:
+																	<strong class="{t.initial_net_premium >= 0 ? 'text-emerald-400' : 'text-amber-300'}">
+																		{t.initial_net_premium >= 0 ? `+$${Number(t.initial_net_premium).toFixed(2)}` : `-$${Math.abs(Number(t.initial_net_premium)).toFixed(2)}`}
+																	</strong>
+																</span>
+															{/if}
+														</div>
+														<div class="overflow-x-auto">
+															<table class="w-full text-left font-mono text-[10px]">
+																<thead class="text-[9px] uppercase text-slate-500 border-b border-slate-800">
+																	<tr>
+																		<th class="py-1 pr-2">Aktion</th>
+																		<th class="py-1 pr-2">Typ</th>
+																		<th class="py-1 pr-2">Strike</th>
+																		<th class="py-1 pr-2">Verfall</th>
+																		<th class="py-1 pr-2">Anz.</th>
+																		<th class="py-1 pr-2">Entry</th>
+																		<th class="py-1 pr-2">Exit</th>
+																		<th class="py-1 pr-2">Leg PnL</th>
+																		<th class="py-1 pr-2">Delta</th>
+																		<th class="py-1">IV</th>
+																	</tr>
+																</thead>
+																<tbody class="divide-y divide-slate-800/50 text-slate-300">
+																	{#each t.legs as leg}
+																		<tr>
+																			<td class="py-1 pr-2 font-bold {leg.action === 'SELL' ? 'text-amber-400' : 'text-sky-400'}">
+																				{leg.action}
+																			</td>
+																			<td class="py-1 pr-2">
+																				<span class="rounded px-1 py-0.5 text-[9px] font-semibold {leg.option_type === 'P' ? 'bg-rose-500/15 text-rose-300' : 'bg-emerald-500/15 text-emerald-300'}">
+																					{leg.option_type === 'P' ? 'PUT' : 'CALL'}
+																				</span>
+																			</td>
+																			<td class="py-1 pr-2 font-semibold text-white">{Number(leg.strike).toFixed(0)}</td>
+																			<td class="py-1 pr-2 text-slate-400">{leg.expire_date}</td>
+																			<td class="py-1 pr-2">{leg.contracts}x</td>
+																			<td class="py-1 pr-2">${Number(leg.entry_price).toFixed(2)}</td>
+																			<td class="py-1 pr-2">
+																				{leg.exit_price !== null && leg.exit_price !== undefined ? `$${Number(leg.exit_price).toFixed(2)}` : '-'}
+																			</td>
+																			<td class="py-1 pr-2 font-semibold {leg.pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}">
+																				{leg.pnl >= 0 ? `+$${Number(leg.pnl).toFixed(2)}` : `-$${Math.abs(Number(leg.pnl)).toFixed(2)}`}
+																			</td>
+																			<td class="py-1 pr-2 text-slate-400">{Number(leg.delta || 0).toFixed(2)}</td>
+																			<td class="py-1 text-slate-400">{((Number(leg.implied_volatility || 0)) * 100).toFixed(1)}%</td>
+																		</tr>
+																	{/each}
+																</tbody>
+															</table>
+														</div>
+													</div>
+												</td>
+											</tr>
+										{/if}
 									{/each}
 									{#if filteredTrades.length === 0}
 										<tr>
