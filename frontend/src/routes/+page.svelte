@@ -2110,13 +2110,15 @@
 			for (const k of Object.keys(newVal)) {
 				const nextPath = path ? `${path}.${k}` : k;
 				if (!(k in oldVal)) {
-					out.push({ path: nextPath, newVal: newVal[k] });
+					if (newVal[k] !== null && newVal[k] !== undefined) {
+						out.push({ path: nextPath, newVal: newVal[k] });
+					}
 				} else if (!deepEqualValues(oldVal[k], newVal[k])) {
 					collectMinimalDiffs(oldVal[k], newVal[k], nextPath, out);
 				}
 			}
 			for (const k of Object.keys(oldVal)) {
-				if (!(k in newVal)) {
+				if (!(k in newVal) && oldVal[k] !== null && oldVal[k] !== undefined) {
 					const nextPath = path ? `${path}.${k}` : k;
 					out.push({ path: nextPath, oldVal: oldVal[k], newVal: undefined, removed: true });
 				}
@@ -2141,22 +2143,21 @@
 	}
 
 	function getDisplayMutations(r: any): MutationDiffEntry[] {
-		if (!r?.mutations || typeof r.mutations !== 'object') return [];
-		const entries = Object.entries(r.mutations);
-		if (entries.length === 0) return [];
-
-		const parentRun = r.parent_run_id !== null && r.parent_run_id !== undefined
+		const parentRun = r?.parent_run_id !== null && r?.parent_run_id !== undefined
 			? sweepResults.find((item) => item?.run_id !== undefined && item?.run_id !== null && Number(item.run_id) === Number(r.parent_run_id))
 			: null;
 		const parentCfg = parentRun?.config && typeof parentRun.config === 'object' ? parentRun.config : null;
+		const currentCfg = r?.config && typeof r.config === 'object' ? r.config : null;
 
 		const out: MutationDiffEntry[] = [];
-		for (const [key, val] of entries) {
-			if (parentCfg) {
-				collectMinimalDiffs(parentCfg[key], val, key, out);
-			} else {
-				out.push({ path: key, newVal: val });
-			}
+		if (parentCfg && currentCfg) {
+			collectMinimalDiffs(parentCfg, currentCfg, '', out);
+			return out;
+		}
+
+		if (!r?.mutations || typeof r.mutations !== 'object') return [];
+		for (const [key, val] of Object.entries(r.mutations)) {
+			out.push({ path: key, newVal: val });
 		}
 		return out;
 	}
@@ -6549,6 +6550,7 @@
 								</div>
 							{:else}
 								{@const parentRunLabel = getParentRunLabel(r.parent_run_id)}
+								{@const displayMutations = getDisplayMutations(r)}
 								<!-- Mutations Gen 1..N Card -->
 								<div class="rounded-xl border border-slate-800 bg-slate-950/80 p-4 transition hover:border-slate-700">
 									<div class="flex flex-wrap items-center justify-between gap-2 mb-2">
@@ -6640,37 +6642,36 @@
 										</div>
 									{/if}
 
-									<!-- Mutated Parameters Pill Tags & Pretty-Printed JSON (Minimal Diff) -->
-									{#if r.mutations && Object.keys(r.mutations).length > 0}
-										{@const displayMutations = getDisplayMutations(r)}
-										{#if displayMutations.length > 0}
-											<div class="mb-3 bg-slate-900/60 p-2.5 rounded-lg border border-slate-800/80 space-y-2">
-												<span class="block text-[10px] text-slate-500 font-semibold uppercase tracking-wider">Mutationen:</span>
-												<div class="flex flex-wrap items-start gap-1.5">
-													{#each displayMutations as diff}
-														{@const formatted = formatMutationValue(diff.newVal)}
-														{#if diff.removed}
-															<span class="rounded bg-rose-950/60 border border-rose-800/60 px-2 py-0.5 text-[10px] font-mono text-rose-300">
-																<strong>{diff.path}:</strong> <span class="line-through text-rose-400/80">{formatMutationValue(diff.oldVal).text}</span> &rarr; (entfernt)
-															</span>
-														{:else if formatted.isJson}
-															<div class="w-full rounded bg-sky-950/60 border border-sky-800/60 p-2 text-[10px] font-mono text-sky-300">
-																<strong class="block mb-1 text-sky-200">{diff.path}:</strong>
-																<pre class="max-h-64 overflow-auto rounded bg-slate-950/90 p-2 text-[10px] leading-relaxed font-mono text-sky-200 border border-sky-900/50 whitespace-pre-wrap break-words">{formatted.text}</pre>
-															</div>
-														{:else}
-															<span class="rounded bg-sky-950/80 border border-sky-800/60 px-2 py-0.5 text-[10px] font-mono text-sky-300">
-																<strong>{diff.path}:</strong>
-																{#if diff.oldVal !== undefined && !isPlainObject(diff.oldVal) && !Array.isArray(diff.oldVal)}
-																	<span class="text-slate-400">{String(diff.oldVal)} &rarr;</span>
-																{/if}
-																<span class="text-sky-200 font-semibold">{formatted.text}</span>
-															</span>
-														{/if}
-													{/each}
-												</div>
+									<!-- Mutated Parameters Pill Tags & Pretty-Printed JSON (Minimal Diff vs Parent Run) -->
+									{#if displayMutations.length > 0}
+										<div class="mb-3 bg-slate-900/60 p-2.5 rounded-lg border border-slate-800/80 space-y-2">
+											<span class="block text-[10px] text-slate-500 font-semibold uppercase tracking-wider">
+												Mutationen{parentRunLabel ? ` (Delta zu ${parentRunLabel})` : ''}:
+											</span>
+											<div class="flex flex-wrap items-start gap-1.5">
+												{#each displayMutations as diff}
+													{@const formatted = formatMutationValue(diff.newVal)}
+													{#if diff.removed}
+														<span class="rounded bg-rose-950/60 border border-rose-800/60 px-2 py-0.5 text-[10px] font-mono text-rose-300">
+															<strong>{diff.path}:</strong> <span class="line-through text-rose-400/80">{formatMutationValue(diff.oldVal).text}</span> &rarr; (entfernt)
+														</span>
+													{:else if formatted.isJson}
+														<div class="w-full rounded bg-sky-950/60 border border-sky-800/60 p-2 text-[10px] font-mono text-sky-300">
+															<strong class="block mb-1 text-sky-200">{diff.path}:</strong>
+															<pre class="max-h-64 overflow-auto rounded bg-slate-950/90 p-2 text-[10px] leading-relaxed font-mono text-sky-200 border border-sky-900/50 whitespace-pre-wrap break-words">{formatted.text}</pre>
+														</div>
+													{:else}
+														<span class="rounded bg-sky-950/80 border border-sky-800/60 px-2 py-0.5 text-[10px] font-mono text-sky-300">
+															<strong>{diff.path}:</strong>
+															{#if diff.oldVal !== undefined && !isPlainObject(diff.oldVal) && !Array.isArray(diff.oldVal)}
+																<span class="text-slate-400">{String(diff.oldVal)} &rarr;</span>
+															{/if}
+															<span class="text-sky-200 font-semibold">{formatted.text}</span>
+														</span>
+													{/if}
+												{/each}
 											</div>
-										{/if}
+										</div>
 									{/if}
 
 									{#if r.sub_strategy_metrics && Object.keys(r.sub_strategy_metrics).length > 1}

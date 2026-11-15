@@ -1177,9 +1177,12 @@ class ExperimentStore:
                                 diff_obj: Dict[str, Any] = {}
                                 for k, v in new_v.items():
                                     if k not in old_v:
-                                        diff_obj[k] = v
+                                        if v is not None:
+                                            diff_obj[k] = v
                                     elif old_v[k] != v:
-                                        diff_obj[k] = _compute_nested_diff(old_v[k], v)
+                                        sub = _compute_nested_diff(old_v[k], v)
+                                        if sub != {}:
+                                            diff_obj[k] = sub
                                 return diff_obj
                             if isinstance(old_v, list) and isinstance(new_v, list) and len(old_v) == len(new_v):
                                 diff_list: Dict[str, Any] = {}
