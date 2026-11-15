@@ -1160,8 +1160,26 @@ class ExperimentStore:
                             except Exception:
                                 parent_cfg = None
                     if isinstance(parent_cfg, dict):
+                        def _compute_nested_diff(old_v: Any, new_v: Any) -> Any:
+                            if isinstance(old_v, dict) and isinstance(new_v, dict):
+                                diff_obj: Dict[str, Any] = {}
+                                for k, v in new_v.items():
+                                    if k not in old_v:
+                                        diff_obj[k] = v
+                                    elif old_v[k] != v:
+                                        diff_obj[k] = _compute_nested_diff(old_v[k], v)
+                                return diff_obj
+                            if isinstance(old_v, list) and isinstance(new_v, list) and len(old_v) == len(new_v):
+                                diff_list: Dict[str, Any] = {}
+                                for idx, (ov, nv) in enumerate(zip(old_v, new_v)):
+                                    if ov != nv:
+                                        diff_list[f"[{idx}]"] = _compute_nested_diff(ov, nv)
+                                return diff_list
+                            return new_v
+
                         mutations_dict = {
-                            k: v for k, v in cfg_dict.items()
+                            k: _compute_nested_diff(parent_cfg.get(k), v)
+                            for k, v in cfg_dict.items()
                             if parent_cfg.get(k) != v
                         }
 

@@ -602,21 +602,21 @@ class TestExperimentStoreAndStress(unittest.TestCase):
 
         # Gen 1: explicit mutations persisted
         h1 = self.store.save_hypothesis(s_id, "Explicit Mutations", parent_id=h0, generation=1)
-        explicit_muts = {"risk_pct": 0.08, "entry_filters": {"min_vix": 15}}
+        explicit_muts = {"risk_pct": 0.08, "entry_filters": {"min_vix": 15, "max_vix": 40}}
         self.store.save_run_result(
             hypothesis_id=h1,
-            config_dict={"symbol": "SPX", "risk_pct": 0.08, "entry_filters": {"min_vix": 15}},
+            config_dict={"symbol": "SPX", "risk_pct": 0.08, "entry_filters": {"min_vix": 15, "max_vix": 40}},
             policy_code=None,
             metrics={"sharpe_ratio": 1.4, "total_trades": 22},
             closed_trades=[],
             mutations=explicit_muts,
         )
 
-        # Gen 2: legacy run without mutations_json -> reconstructed from parent diff
+        # Gen 2: legacy run without mutations_json -> reconstructed minimal nested diff from parent
         h2 = self.store.save_hypothesis(s_id, "Legacy Diff Mutations", parent_id=h1, generation=2)
         self.store.save_run_result(
             hypothesis_id=h2,
-            config_dict={"symbol": "SPX", "risk_pct": 0.10, "entry_filters": {"min_vix": 15}},
+            config_dict={"symbol": "SPX", "risk_pct": 0.10, "entry_filters": {"min_vix": 18, "max_vix": 40}},
             policy_code=None,
             metrics={"sharpe_ratio": 1.5, "total_trades": 24},
             closed_trades=[],
@@ -628,7 +628,7 @@ class TestExperimentStoreAndStress(unittest.TestCase):
         self.assertEqual(len(results), 3)
         self.assertEqual(results[0]["mutations"], {})
         self.assertEqual(results[1]["mutations"], explicit_muts)
-        self.assertEqual(results[2]["mutations"], {"risk_pct": 0.10})
+        self.assertEqual(results[2]["mutations"], {"risk_pct": 0.10, "entry_filters": {"min_vix": 18}})
 
 if __name__ == "__main__":
     unittest.main()
