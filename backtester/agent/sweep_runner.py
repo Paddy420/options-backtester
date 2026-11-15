@@ -62,12 +62,15 @@ def run_baseline_benchmark(
     exp_store: ExperimentStore,
     progress_callback: Optional[Callable[[Dict[str, Any]], None]],
     execute_backtest_fn: Callable[[BacktestConfig], Any] = execute_backtest_with_metrics,
+    stress_tester: Optional[Any] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any], int]:
     """Executes and persists the optional Iteration 0 baseline benchmark run."""
     strat_name = base_config_dict.get("strategy_name") or base_strat_label or "Ausgangs-Strategie"
     if progress_callback:
         progress_callback({"iteration": 0, "status": "BASELINE_RUN", "hypothesis": f"Ausgangsbasis: {strat_name}"})
 
+    base_cfg = None
+    baseline_shocks: List[Dict[str, Any]] = []
     try:
         clean_base_dict = agent._prepare_clean_config(base_config_dict, valid_keys)
         base_cfg = BacktestConfig(**clean_base_dict)
@@ -84,6 +87,12 @@ def run_baseline_benchmark(
         }
         closed_trades = []
 
+    if stress_tester is not None and base_cfg is not None and "error" not in baseline_metrics:
+        try:
+            baseline_shocks = stress_tester.evaluate_strategy(base_cfg)
+        except Exception as e:
+            logger.warning(f"Baseline stress test failed: {e}")
+
     baseline_hypo_id = exp_store.save_hypothesis(
         session_id=session_id,
         hypothesis_text=f"Ausgangsbasis: {strat_name}",
@@ -97,7 +106,7 @@ def run_baseline_benchmark(
         policy_code=base_config_dict.get("policy_code"),
         metrics=baseline_metrics,
         closed_trades=closed_trades,
-        shock_results=[],
+        shock_results=baseline_shocks,
         config_hash=compute_config_hash(base_config_dict),
     )
 
@@ -122,7 +131,7 @@ def run_baseline_benchmark(
         "config": base_config_dict,
         "policy_code": base_config_dict.get("policy_code"),
         "mutations": {},
-        "shock_results": [],
+        "shock_results": baseline_shocks,
         "critique": None,
         "delta_vs_baseline": None,
     }
@@ -417,6 +426,7 @@ def run_autonomous_sweep(
         selected_entries=selected_entries,
     )
 
+    session_initial_capital = float(base_config_dict.get("initial_capital") or 100000.0)
     session_title_to_kb: Dict[Tuple[str, str], str] = {}
     touched_kb_ids: List[str] = []
     run_id_to_record: Dict[int, Dict[str, Any]] = {}
@@ -438,14 +448,16 @@ def run_autonomous_sweep(
                 pr_cfg = pr.get("config")
                 pr_hash = pr.get("config_hash")
                 if pr_id and isinstance(pr_cfg, dict) and pr_cfg:
+                    coupled_pr_cfg = copy.deepcopy(pr_cfg)
+                    coupled_pr_cfg["initial_capital"] = session_initial_capital
                     run_id_to_record[int(pr_id)] = {
-                        "config": copy.deepcopy(pr_cfg),
+                        "config": coupled_pr_cfg,
                         "hypothesis_id": pr.get("hypothesis_id"),
                         "run_id": int(pr_id),
                         "kb_hypothesis_id": pr.get("kb_hypothesis_id"),
                         "sharpe": float(pr.get("sharpe_ratio") or 0.0),
                     }
-                if pr_hash and pr_id:
+                if pr_hash and pr_id and isinstance(pr_cfg, dict) and round(float(pr_cfg.get("initial_capital") or 100000.0), 2) == round(session_initial_capital, 2):
                     seen_config_hashes[str(pr_hash)] = {
                         "run_id": int(pr_id),
                         "metrics": {
@@ -506,6 +518,7 @@ def run_autonomous_sweep(
 
         if best_existing and isinstance(best_existing.get("config"), dict) and best_existing["config"]:
             base_config_dict = copy.deepcopy(best_existing["config"])
+            session_initial_capital = float(base_config_dict.get("initial_capital") or session_initial_capital)
             current_parent_id = best_existing.get("hypothesis_id")
             current_parent_run_id = int(best_existing["run_id"]) if best_existing.get("run_id") else None
             current_parent_kb_id = best_existing.get("kb_hypothesis_id")
@@ -529,6 +542,7 @@ def run_autonomous_sweep(
             exp_store=exp_store,
             progress_callback=progress_callback,
             execute_backtest_fn=execute_backtest_fn,
+            stress_tester=stress_tester,
         )
         history_results.append(base_summary)
         last_metrics = baseline_metrics
@@ -543,7 +557,7 @@ def run_autonomous_sweep(
             seen_config_hashes[compute_config_hash(base_config_dict)] = {
                 "run_id": current_parent_run_id,
                 "metrics": copy.deepcopy(baseline_metrics),
-                "shock_results": [],
+                "shock_results": copy.deepcopy(base_summary.get("shock_results") or []),
             }
 
     parent_config_dict = copy.deepcopy(base_config_dict)
@@ -596,7 +610,8 @@ def run_autonomous_sweep(
         requested_parent_run_id = getattr(hypo, "parent_run_id", None)
         if requested_parent_run_id is not None and requested_parent_run_id in run_id_to_record:
             parent_rec = run_id_to_record[requested_parent_run_id]
-            effective_parent_cfg = parent_rec["config"]
+            effective_parent_cfg = copy.deepcopy(parent_rec["config"])
+            effective_parent_cfg["initial_capital"] = session_initial_capital
             effective_parent_hypo_id = parent_rec["hypothesis_id"]
             effective_parent_run_id = parent_rec["run_id"]
             effective_parent_kb_id = parent_rec.get("kb_hypothesis_id")
@@ -636,6 +651,7 @@ def run_autonomous_sweep(
             synthesis.config_overrides,
             synthesis.policy_code,
         )
+        active_cfg_dict["initial_capital"] = session_initial_capital
 
         run_strat_slug, run_strat_label = classify_strategy(active_cfg_dict)
         inferred_prim, inferred_sec = agent.infer_domains_from_changes(synthesis.config_overrides, synthesis.policy_code)
