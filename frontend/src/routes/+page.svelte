@@ -445,16 +445,105 @@
 		};
 	}
 
-	function normalizeSubStrategyObject(raw: any, idx: number): SubStrategySlot {
+	function defaultEntryFilters() {
+		return {
+			weekdays: [0, 1, 2, 3, 4],
+			min_underlying_price: null,
+			sma_period: 50,
+			atr_period: 14,
+			distance_to_sma_atr_min: null,
+			distance_to_sma_atr_max: null,
+			min_entry_premium: null,
+			custom_entry_rules: [],
+			min_days_between_entries: null,
+			max_entries_per_week: null,
+			max_entries_per_month: null,
+			cooldown_after_exit_days: null,
+			cooldown_after_loss_days: null,
+			require_signal_reset: false,
+			min_spot_move_pct_since_last_entry: null
+		};
+	}
+
+	function defaultExitRules() {
+		return {
+			profit_target_pct: 0.50,
+			stop_loss_pct: 2.00,
+			dte_limit: 2,
+			custom_exit_rules: []
+		};
+	}
+
+	function normalizeSubStrategyObject(raw: any, idx: number, parentCfg?: any): SubStrategySlot {
 		const actRules = Array.isArray(raw?.activation_rules)
 			? raw.activation_rules.join('\n')
 			: typeof raw?.activation_rules_text === 'string'
 				? raw.activation_rules_text
 				: '';
+		const srcRunId = raw?.source_run_id !== undefined && raw?.source_run_id !== null ? Number(raw.source_run_id) : null;
+		const srcExp =
+			srcRunId !== null && (!Array.isArray(raw?.legs) || raw.legs.length === 0)
+				? topExperiments.find((e) => Number(e.run_id) === srcRunId)?.config
+				: null;
+
+		const rawLegs =
+			Array.isArray(raw?.legs) && raw.legs.length > 0
+				? raw.legs
+				: Array.isArray(srcExp?.legs) && srcExp.legs.length > 0
+					? srcExp.legs
+					: Array.isArray(parentCfg?.legs) && parentCfg.legs.length > 0
+						? parentCfg.legs
+						: legs;
+
+		const rawEntryFilters =
+			raw?.entry_filters && typeof raw.entry_filters === 'object'
+				? raw.entry_filters
+				: srcExp?.entry_filters || parentCfg?.entry_filters || (parentCfg ? defaultEntryFilters() : serializeStudioEntryFilters());
+
+		const rawExitRules =
+			raw?.exit_rules && typeof raw.exit_rules === 'object'
+				? raw.exit_rules
+				: srcExp?.exit_rules || parentCfg?.exit_rules || (parentCfg ? defaultExitRules() : serializeStudioExitRules());
+
+		const rawRollRules = Array.isArray(raw?.roll_rules)
+			? raw.roll_rules
+			: Array.isArray(srcExp?.roll_rules)
+				? srcExp.roll_rules
+				: [];
+
+		const resolvedSizingMode =
+			raw?.sizing_mode === 'STATIC' || raw?.sizing_mode === 'RISK_PCT'
+				? raw.sizing_mode
+				: srcExp?.sizing_mode === 'STATIC' || srcExp?.sizing_mode === 'RISK_PCT'
+					? srcExp.sizing_mode
+					: parentCfg?.sizing_mode === 'STATIC' || parentCfg?.sizing_mode === 'RISK_PCT'
+						? parentCfg.sizing_mode
+						: sizingMode;
+
+		const resolvedRiskPct =
+			raw?.risk_pct !== undefined && raw?.risk_pct !== null
+				? Number(raw.risk_pct)
+				: srcExp?.risk_pct !== undefined && srcExp?.risk_pct !== null
+					? Number(srcExp.risk_pct)
+					: parentCfg?.risk_pct !== undefined && parentCfg?.risk_pct !== null
+						? Number(parentCfg.risk_pct)
+						: riskPct;
+
+		const resolvedFixedContracts =
+			raw?.fixed_contracts !== undefined && raw?.fixed_contracts !== null
+				? Number(raw.fixed_contracts)
+				: srcExp?.fixed_contracts !== undefined && srcExp?.fixed_contracts !== null
+					? Number(srcExp.fixed_contracts)
+					: parentCfg?.fixed_contracts !== undefined && parentCfg?.fixed_contracts !== null
+						? Number(parentCfg.fixed_contracts)
+						: rawLegs[0]?.contracts
+							? Number(rawLegs[0].contracts) || 1
+							: 1;
+
 		return {
 			id: String(raw?.id || `sub_${idx + 1}`),
 			name: String(raw?.name || `Strategie ${idx + 1}`),
-			source_run_id: raw?.source_run_id !== undefined && raw?.source_run_id !== null ? Number(raw.source_run_id) : null,
+			source_run_id: srcRunId,
 			allocation_pct: raw?.allocation_pct !== undefined && raw?.allocation_pct !== null ? Number(raw.allocation_pct) : 0.5,
 			max_margin_usage_pct:
 				raw?.max_margin_usage_pct !== undefined && raw?.max_margin_usage_pct !== null
@@ -462,14 +551,14 @@
 					: null,
 			activation_rules_text: actRules,
 			force_exit_on_deactivate: Boolean(raw?.force_exit_on_deactivate),
-			legs: serializeLegsForConfig(Array.isArray(raw?.legs) && raw.legs.length > 0 ? raw.legs : legs),
-			entry_filters: raw?.entry_filters || serializeStudioEntryFilters(),
-			exit_rules: raw?.exit_rules || serializeStudioExitRules(),
-			roll_rules: Array.isArray(raw?.roll_rules) ? raw.roll_rules : [],
-			sizing_mode: (raw?.sizing_mode === 'STATIC' || raw?.sizing_mode === 'RISK_PCT') ? raw.sizing_mode : sizingMode,
-			risk_pct: raw?.risk_pct !== undefined && raw?.risk_pct !== null ? Number(raw.risk_pct) : riskPct,
-			fixed_contracts: raw?.fixed_contracts !== undefined && raw?.fixed_contracts !== null ? Number(raw.fixed_contracts) : 1,
-			policy_code: raw?.policy_code || undefined
+			legs: serializeLegsForConfig(rawLegs),
+			entry_filters: { ...rawEntryFilters },
+			exit_rules: { ...rawExitRules },
+			roll_rules: rawRollRules.map((r: any) => ({ ...r })),
+			sizing_mode: resolvedSizingMode,
+			risk_pct: resolvedRiskPct,
+			fixed_contracts: resolvedFixedContracts,
+			policy_code: raw?.policy_code || srcExp?.policy_code || undefined
 		};
 	}
 
@@ -611,17 +700,19 @@
 			const exp = topExperiments.find((e) => String(e.run_id ?? e.id ?? e.hypothesis_id) === expId);
 			if (exp && exp.config) {
 				const c = exp.config;
+				const firstSub = Array.isArray(c.sub_strategies) && c.sub_strategies.length > 0 ? c.sub_strategies[0] : null;
+				const resolvedLegs = Array.isArray(c.legs) && c.legs.length > 0 ? c.legs : (firstSub?.legs || legs);
 				return {
 					name: (exp.hypothesis_text || `Run #${exp.run_id || exp.id}`).slice(0, 38),
 					source_run_id: exp.run_id ? Number(exp.run_id) : null,
-					legs: serializeLegsForConfig(c.legs || legs),
-					entry_filters: c.entry_filters || serializeStudioEntryFilters(),
-					exit_rules: c.exit_rules || serializeStudioExitRules(),
-					roll_rules: c.roll_rules || [],
-					sizing_mode: c.sizing_mode || sizingMode,
-					risk_pct: c.risk_pct ?? riskPct,
-					fixed_contracts: c.fixed_contracts ?? fixedContracts,
-					policy_code: exp.policy_code || c.policy_code || undefined
+					legs: serializeLegsForConfig(resolvedLegs),
+					entry_filters: (Array.isArray(c.legs) && c.legs.length > 0 ? c.entry_filters : firstSub?.entry_filters) || c.entry_filters || serializeStudioEntryFilters(),
+					exit_rules: (Array.isArray(c.legs) && c.legs.length > 0 ? c.exit_rules : firstSub?.exit_rules) || c.exit_rules || serializeStudioExitRules(),
+					roll_rules: (Array.isArray(c.legs) && c.legs.length > 0 ? c.roll_rules : firstSub?.roll_rules) || c.roll_rules || [],
+					sizing_mode: firstSub?.sizing_mode || c.sizing_mode || sizingMode,
+					risk_pct: firstSub?.risk_pct ?? c.risk_pct ?? riskPct,
+					fixed_contracts: firstSub?.fixed_contracts ?? c.fixed_contracts ?? fixedContracts,
+					policy_code: firstSub?.policy_code || exp.policy_code || c.policy_code || undefined
 				};
 			}
 		}
@@ -772,7 +863,7 @@
 
 		if (!options.preserveSubStrategies) {
 			if (Array.isArray(cfg.sub_strategies) && cfg.sub_strategies.length > 0) {
-				subStrategies = cfg.sub_strategies.map((s: any, idx: number) => normalizeSubStrategyObject(s, idx));
+				subStrategies = cfg.sub_strategies.map((s: any, idx: number) => normalizeSubStrategyObject(s, idx, cfg));
 				activeSubStrategyIndex = 0;
 				syncSlotInputBuffers(0);
 				const first = subStrategies[0];
@@ -831,7 +922,11 @@
 		}
 
 		const ef = cfg.entry_filters || {};
-		if (ef.weekdays) weekdays = [...ef.weekdays];
+		if (Array.isArray(ef.weekdays)) {
+			weekdays = [...ef.weekdays];
+		} else if (options.resetMissingAdvanced) {
+			weekdays = [0, 1, 2, 3, 4];
+		}
 		customEntryRulesText = Array.isArray(ef.custom_entry_rules) ? ef.custom_entry_rules.join('\n') : '';
 		minUnderlyingPrice = ef.min_underlying_price ?? (options.resetMissingAdvanced ? null : minUnderlyingPrice);
 		minEntryPremium = ef.min_entry_premium ?? (options.resetMissingAdvanced ? null : minEntryPremium);
@@ -848,9 +943,21 @@
 		minSpotMovePctSinceLastEntry = ef.min_spot_move_pct_since_last_entry ?? (options.resetMissingAdvanced ? null : minSpotMovePctSinceLastEntry);
 
 		const er = cfg.exit_rules || {};
-		if (er.profit_target_pct !== undefined) profitTargetPct = er.profit_target_pct;
-		if (er.stop_loss_pct !== undefined) stopLossPct = er.stop_loss_pct;
-		if (er.dte_limit !== undefined) dteLimit = er.dte_limit;
+		if (er.profit_target_pct !== undefined) {
+			profitTargetPct = er.profit_target_pct;
+		} else if (options.resetMissingAdvanced) {
+			profitTargetPct = 0.50;
+		}
+		if (er.stop_loss_pct !== undefined) {
+			stopLossPct = er.stop_loss_pct;
+		} else if (options.resetMissingAdvanced) {
+			stopLossPct = 2.00;
+		}
+		if (er.dte_limit !== undefined) {
+			dteLimit = er.dte_limit;
+		} else if (options.resetMissingAdvanced) {
+			dteLimit = 2;
+		}
 		customExitRulesText = Array.isArray(er.custom_exit_rules) ? er.custom_exit_rules.join('\n') : '';
 
 		applyRollRulesFromConfig(cfg.roll_rules);
@@ -954,6 +1061,21 @@
 		}
 	}
 
+	function applyLoadedPolicyCode(explicitPolicyCode?: string | null) {
+		const resolvedPolicy =
+			(subStrategies.length > 0 ? subStrategies[0]?.policy_code : undefined) ||
+			explicitPolicyCode ||
+			'';
+		if (resolvedPolicy) {
+			policyCode = resolvedPolicy;
+			showPolicyEditor = true;
+			validatePolicyCode();
+		} else {
+			policyCode = '';
+			policyValidationStatus = null;
+		}
+	}
+
 	function loadSavedStrategyIntoStudio(name: string) {
 		const strat = savedStrategies[name];
 		if (!strat) return;
@@ -961,15 +1083,7 @@
 		selectedPreset = 'CUSTOM';
 
 		applyConfigObjectToStudio(strat, { resetMissingAdvanced: true });
-
-		if (strat.policy_code) {
-			policyCode = strat.policy_code;
-			showPolicyEditor = true;
-			validatePolicyCode();
-		} else {
-			policyCode = '';
-			policyValidationStatus = null;
-		}
+		applyLoadedPolicyCode(strat.policy_code);
 
 		saveFeedbackMessage = `Strategie "${name}" geladen!`;
 		setTimeout(() => (saveFeedbackMessage = null), 3000);
@@ -1426,6 +1540,7 @@
 			...serializeStudioExitRules(),
 			sizing_mode: sizingMode,
 			risk_pct: riskPct,
+			fixed_contracts: sizingMode === 'STATIC' ? fixedContracts : null,
 			margin_mode: marginMode,
 			max_margin_usage_pct: maxMarginUsagePct,
 			earn_interest: earnInterest,
@@ -1654,6 +1769,7 @@
 			roll_rules: buildRollRules(),
 			sizing_mode: sizingMode,
 			risk_pct: riskPct,
+			fixed_contracts: sizingMode === 'STATIC' ? fixedContracts : null,
 			margin_mode: marginMode,
 			max_margin_usage_pct: maxMarginUsagePct,
 			earn_interest: earnInterest,
@@ -1713,15 +1829,7 @@
 			selectedSavedStrategy = '';
 			selectedPreset = 'CUSTOM';
 			applyConfigObjectToStudio(data.config, { resetMissingAdvanced: true });
-
-			if (data.config.policy_code) {
-				policyCode = data.config.policy_code;
-				showPolicyEditor = true;
-				validatePolicyCode();
-			} else {
-				policyCode = '';
-				policyValidationStatus = null;
-			}
+			applyLoadedPolicyCode(data.config.policy_code);
 
 			applyBacktestResultToStudio(data, null);
 		} catch (e) {
@@ -3261,15 +3369,7 @@
 		selectedSavedStrategy = '';
 		selectedPreset = 'CUSTOM';
 		applyConfigObjectToStudio(cfg, { resetMissingAdvanced: true });
-
-		if (exp.policy_code || cfg.policy_code) {
-			policyCode = exp.policy_code || cfg.policy_code;
-			showPolicyEditor = true;
-			validatePolicyCode();
-		} else {
-			policyCode = '';
-			policyValidationStatus = null;
-		}
+		applyLoadedPolicyCode(exp.policy_code || cfg.policy_code);
 
 		agentModifiedFields = {
 			'Geladene Strategie': {
