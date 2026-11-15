@@ -411,6 +411,82 @@ class SimpleExit:
                     self.assertEqual(len(msg3["results"]), 1)
                     self.assertEqual(msg3["results"][0]["iteration"], 0)
 
+    def test_latest_backtest_endpoint_persists_and_returns_last_run(self):
+        from unittest.mock import MagicMock
+        from datetime import date
+
+        mock_trade = MagicMock()
+        mock_trade.id = "T999"
+        mock_trade.entry_date = date(2023, 2, 1)
+        mock_trade.exit_date = date(2023, 2, 15)
+        mock_trade.realized_pnl = 240.0
+        mock_trade.return_pct = 24.0
+        mock_trade.exit_reason = "Profit Target"
+
+        mock_daily = [{"quote_date": "2023-02-01", "total_equity": 100240.0}]
+        mock_metrics = {
+            "start_date": "2023-02-01",
+            "end_date": "2023-02-28",
+            "initial_capital": 100000.0,
+            "ending_equity": 100240.0,
+            "total_return_pct": 0.24,
+            "cagr": 3.0,
+            "max_drawdown_pct": 0.1,
+            "sharpe_ratio": 1.8,
+            "sortino_ratio": 2.4,
+            "win_rate_pct": 100.0,
+            "total_trades": 1,
+            "profit_factor": 99.0,
+            "execution_time_seconds": 0.42,
+        }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_store = ExperimentStore(db_path=os.path.join(tmpdir, "test_latest_bt.db"))
+            with patch("server.main.store", tmp_store), \
+                 patch("server.main.ensure_index_ohlc_synced"), \
+                 patch("server.main.execute_backtest_with_metrics", return_value=(mock_daily, [mock_trade], mock_metrics)):
+                # Initially empty
+                empty_resp = self.auth_client.get("/api/backtest/latest")
+                self.assertEqual(empty_resp.status_code, 200)
+                self.assertEqual(empty_resp.json()["status"], "EMPTY")
+                self.assertIsNone(empty_resp.json()["config"])
+
+                # Run first backtest
+                payload_1 = {
+                    "symbol": "SPX",
+                    "start_date": "2023-02-01",
+                    "end_date": "2023-02-28",
+                    "initial_capital": 100000.0,
+                    "slippage": 0.05,
+                    "index_file_path": "historical_data/SPX/spx_index_history.parquet",
+                    "options_dir": "historical_data/SPX/parquet",
+                    "legs": [
+                        {"action": "SELL", "option_type": "P", "target_delta": 0.20, "target_dte": 30, "contracts": 1}
+                    ],
+                }
+                run_resp = self.auth_client.post("/api/backtest/run", json=payload_1)
+                self.assertEqual(run_resp.status_code, 200)
+                self.assertEqual(run_resp.json()["status"], "SUCCESS")
+
+                latest_resp = self.auth_client.get("/api/backtest/latest")
+                self.assertEqual(latest_resp.status_code, 200)
+                latest_data = latest_resp.json()
+                self.assertEqual(latest_data["status"], "SUCCESS")
+                self.assertEqual(latest_data["config"]["initial_capital"], 100000.0)
+                self.assertEqual(latest_data["metrics"]["sharpe_ratio"], 1.8)
+                self.assertEqual(latest_data["daily_records"], mock_daily)
+                self.assertEqual(len(latest_data["trades"]), 1)
+                self.assertEqual(latest_data["trades"][0]["id"], "T999")
+
+                # Run second backtest with updated capital and verify it overwrites latest
+                payload_2 = {**payload_1, "initial_capital": 250000.0}
+                run_resp_2 = self.auth_client.post("/api/backtest/run", json=payload_2)
+                self.assertEqual(run_resp_2.status_code, 200)
+
+                latest_resp_2 = self.auth_client.get("/api/backtest/latest")
+                self.assertEqual(latest_resp_2.status_code, 200)
+                self.assertEqual(latest_resp_2.json()["config"]["initial_capital"], 250000.0)
+
 
 if __name__ == "__main__":
     unittest.main()

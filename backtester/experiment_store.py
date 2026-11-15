@@ -141,6 +141,18 @@ class ExperimentStore:
             )
             """)
 
+            # Latest manual Studio Backtester run (config + full result) for pre-filling UI on reload
+            cursor.execute("""
+            CREATE TABLE IF NOT EXISTS latest_studio_backtest (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                config_json TEXT NOT NULL,
+                metrics_json TEXT NOT NULL,
+                daily_records_json TEXT NOT NULL,
+                trades_json TEXT NOT NULL,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """)
+
             # Self-healing migrations for existing stores:
             # 1. Add is_best_in_session, strategy_type, and kb_hypothesis_id columns if not present
             try:
@@ -1228,3 +1240,51 @@ class ExperimentStore:
     def get_latest_lab_session_snapshot(self) -> Optional[Dict[str, Any]]:
         """Reconstruct the latest Lab session and its runs from SQLite."""
         return self.get_lab_session_snapshot(None)
+
+    def save_latest_studio_backtest(
+        self,
+        config_dict: Dict[str, Any],
+        metrics: Dict[str, Any],
+        daily_records: List[Dict[str, Any]],
+        trades: List[Dict[str, Any]],
+    ) -> None:
+        """Persist the most recent manual Studio backtest config and full result."""
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                INSERT OR REPLACE INTO latest_studio_backtest (
+                    id, config_json, metrics_json, daily_records_json, trades_json, updated_at
+                ) VALUES (1, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                """,
+                (
+                    json.dumps(config_dict, default=str),
+                    json.dumps(metrics, default=str),
+                    json.dumps(daily_records, default=str),
+                    json.dumps(trades, default=str),
+                ),
+            )
+            conn.commit()
+
+    def get_latest_studio_backtest(self) -> Optional[Dict[str, Any]]:
+        """Return the most recent manual Studio backtest config and full result, if any."""
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT config_json, metrics_json, daily_records_json, trades_json, updated_at
+                FROM latest_studio_backtest
+                WHERE id = 1
+                """
+            )
+            row = cursor.fetchone()
+            if not row:
+                return None
+            return {
+                "status": "SUCCESS",
+                "config": json.loads(row["config_json"]),
+                "metrics": json.loads(row["metrics_json"]),
+                "daily_records": json.loads(row["daily_records_json"]),
+                "trades": json.loads(row["trades_json"]),
+                "updated_at": row["updated_at"],
+            }
