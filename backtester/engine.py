@@ -30,6 +30,15 @@ class SubStrategyRuntime:
         self.sizing_policy: Optional[Any] = None
         self.filter_policies: List[Any] = []
 
+        # Stateful Entry-Stop / Entry-Throttling tracking (per sub-strategy)
+        self.last_entry_date: Optional[date] = None
+        self.last_entry_spot: Optional[float] = None
+        self.last_exit_date: Optional[date] = None
+        self.last_loss_exit_date: Optional[date] = None
+        self.entries_by_week: Dict[Tuple[int, int], int] = {}
+        self.entries_by_month: Dict[Tuple[int, int], int] = {}
+        self.waiting_for_signal_reset: bool = False
+
         if explicit_policies:
             for p in explicit_policies:
                 self.register_policy(p)
@@ -124,6 +133,73 @@ class SubStrategyRuntime:
                 logger.error(f"Error evaluating activation rule '{orig_rule}' for '{self.name}' on {quote_date}: {e}")
                 return False
         return True
+
+    def can_enter_after_throttle(self, quote_date: date, spot_price: float) -> Tuple[bool, str]:
+        """Evaluates stateful Entry-Stop / Entry-Throttling rules for this sub-strategy."""
+        ef = self.cfg.entry_filters
+
+        if ef.require_signal_reset and self.waiting_for_signal_reset:
+            return False, "require_signal_reset active (signal has not turned False since last entry)"
+
+        if ef.min_days_between_entries is not None and self.last_entry_date is not None:
+            elapsed = (quote_date - self.last_entry_date).days
+            if elapsed < ef.min_days_between_entries:
+                return False, f"min_days_between_entries ({elapsed}d < {ef.min_days_between_entries}d)"
+
+        if ef.max_entries_per_week is not None:
+            iso = quote_date.isocalendar()
+            wk = (iso[0], iso[1])
+            if self.entries_by_week.get(wk, 0) >= ef.max_entries_per_week:
+                return False, f"max_entries_per_week ({self.entries_by_week[wk]} >= {ef.max_entries_per_week})"
+
+        if ef.max_entries_per_month is not None:
+            mk = (quote_date.year, quote_date.month)
+            if self.entries_by_month.get(mk, 0) >= ef.max_entries_per_month:
+                return False, f"max_entries_per_month ({self.entries_by_month[mk]} >= {ef.max_entries_per_month})"
+
+        if ef.cooldown_after_exit_days is not None and self.last_exit_date is not None:
+            elapsed = (quote_date - self.last_exit_date).days
+            if elapsed < ef.cooldown_after_exit_days:
+                return False, f"cooldown_after_exit_days ({elapsed}d < {ef.cooldown_after_exit_days}d)"
+
+        if ef.cooldown_after_loss_days is not None and self.last_loss_exit_date is not None:
+            elapsed = (quote_date - self.last_loss_exit_date).days
+            if elapsed < ef.cooldown_after_loss_days:
+                return False, f"cooldown_after_loss_days ({elapsed}d < {ef.cooldown_after_loss_days}d)"
+
+        if (
+            ef.min_spot_move_pct_since_last_entry is not None
+            and self.last_entry_spot is not None
+            and self.last_entry_spot > 0
+            and spot_price > 0
+        ):
+            move_pct = abs(spot_price - self.last_entry_spot) / self.last_entry_spot * 100.0
+            if move_pct < ef.min_spot_move_pct_since_last_entry:
+                return (
+                    False,
+                    f"min_spot_move_pct_since_last_entry ({move_pct:.2f}% < {ef.min_spot_move_pct_since_last_entry:.2f}%)",
+                )
+
+        return True, ""
+
+    def record_entry(self, quote_date: date, spot_price: float) -> None:
+        """Records an actually opened trade for Entry-Stop state tracking."""
+        self.last_entry_date = quote_date
+        if spot_price and spot_price > 0:
+            self.last_entry_spot = float(spot_price)
+        iso = quote_date.isocalendar()
+        wk = (iso[0], iso[1])
+        self.entries_by_week[wk] = self.entries_by_week.get(wk, 0) + 1
+        mk = (quote_date.year, quote_date.month)
+        self.entries_by_month[mk] = self.entries_by_month.get(mk, 0) + 1
+        if self.cfg.entry_filters.require_signal_reset:
+            self.waiting_for_signal_reset = True
+
+    def record_exit(self, quote_date: date, realized_pnl: float) -> None:
+        """Records a closed trade for post-exit / post-loss cooldowns."""
+        self.last_exit_date = quote_date
+        if realized_pnl < 0:
+            self.last_loss_exit_date = quote_date
 
 
 class BacktestEngine:
@@ -222,6 +298,17 @@ class BacktestEngine:
             if sid in self.sub_runtime_map:
                 return self.sub_runtime_map[sid]
         return self.sub_runtimes[0]
+
+    def _close_trade_and_record_exit(
+        self,
+        trade: Trade,
+        sub: SubStrategyRuntime,
+        quote_date: date,
+        slippage: float,
+        reason: Optional[str] = None,
+    ) -> None:
+        self.portfolio.exit_trade(trade, quote_date, slippage=slippage, reason=reason)
+        sub.record_exit(quote_date, trade.get_m2m_pnl())
 
     def _check_margin_limits(
         self,
@@ -355,7 +442,7 @@ class BacktestEngine:
                         else:
                             leg.current_price = max(0.0, leg.strike - spot_price)
                     logger.info(f"Settle expired trade {trade.id} on {quote_date} at expiration (underlying: {spot_price})")
-                    self.portfolio.exit_trade(trade, quote_date, slippage=0.0, reason="Expiration")
+                    self._close_trade_and_record_exit(trade, sub, quote_date, slippage=0.0, reason="Expiration")
                     continue
 
                 trade.update_state(quote_date, df_day, chain_lookup=chain_lookup)
@@ -363,7 +450,7 @@ class BacktestEngine:
                 # Check regime deactivation force-exit if configured on the sub-strategy
                 if sub.cfg.force_exit_on_deactivate and not sub.is_active(quote_date, self.indicator_lookup, spot_price_day):
                     logger.info(f"Closing trade {trade.id} ({sub.name}) on {quote_date} due to: Regime Deactivated")
-                    self.portfolio.exit_trade(trade, quote_date, slippage=self.config.slippage, reason="Regime Deactivated")
+                    self._close_trade_and_record_exit(trade, sub, quote_date, slippage=self.config.slippage, reason="Regime Deactivated")
                     continue
 
                 # Check composable adjustment policies first (if provided)
@@ -382,7 +469,7 @@ class BacktestEngine:
                                 RollLegAction,
                             )
                             if isinstance(action, CloseTradeAction):
-                                self.portfolio.exit_trade(trade, quote_date, slippage=self.config.slippage, reason=action.reason)
+                                self._close_trade_and_record_exit(trade, sub, quote_date, slippage=self.config.slippage, reason=action.reason)
                                 handled_by_policy = True
                                 break
                             elif isinstance(action, RollTradeAction):
@@ -411,7 +498,7 @@ class BacktestEngine:
                             elif isinstance(action, CloseLegAction):
                                 if 0 <= action.leg_index < len(trade.legs):
                                     if len(trade.legs) == 1:
-                                        self.portfolio.exit_trade(trade, quote_date, slippage=self.config.slippage, reason=action.reason)
+                                        self._close_trade_and_record_exit(trade, sub, quote_date, slippage=self.config.slippage, reason=action.reason)
                                         handled_by_policy = True
                                         break
                                     leg_to_close = trade.legs.pop(action.leg_index)
@@ -573,7 +660,7 @@ class BacktestEngine:
 
                 if triggered:
                     logger.info(f"Closing trade {trade.id} on {quote_date} due to: {trade.exit_reason}")
-                    self.portfolio.exit_trade(trade, quote_date, self.config.slippage)
+                    self._close_trade_and_record_exit(trade, sub, quote_date, slippage=self.config.slippage)
 
             # ----------------------------------------------------
             # Step 2: Evaluate New Entries across Sub-Strategies
@@ -590,6 +677,16 @@ class BacktestEngine:
                         if not f_pol.allow_entry(quote_date, market_ctx):
                             allow_entry = False
                             break
+
+                if not allow_entry:
+                    sub.waiting_for_signal_reset = False
+                    continue
+
+                spot_price = df_day["underlying_last"][0] if df_day.height > 0 else spot_price_day
+                throttle_ok, throttle_reason = sub.can_enter_after_throttle(quote_date, spot_price)
+                if not throttle_ok:
+                    logger.debug(f"Skipping entry on {quote_date} ({sub.name}) due to Entry-Stop: {throttle_reason}")
+                    continue
 
                 if allow_entry:
                     spot_price = df_day["underlying_last"][0] if df_day.height > 0 else 0.0
@@ -643,6 +740,7 @@ class BacktestEngine:
                                 strategy_id=sub.id,
                                 strategy_name=sub.name,
                             )
+                            sub.record_entry(quote_date, spot_price)
                         else:
                             logger.warning(f"Skipping trade {trade_id} on {quote_date} due to margin limit ({margin_msg})")
                     else:

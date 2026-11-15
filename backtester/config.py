@@ -34,6 +34,13 @@ class EntryFilters(BaseModel):
     custom_entry_rules: List[str] = Field(default_factory=list, description="Custom text-based rules for entry (e.g. close > sma(50))")
     custom_filters: Optional[Dict[str, Any]] = Field(None, description="Optional custom signal parameters")
     min_entry_premium: Optional[float] = Field(None, description="Minimum net premium points required to enter a trade (positive for credit, negative for debit)")
+    min_days_between_entries: Optional[int] = Field(None, ge=1, description="Minimum calendar days between opened entries (e.g., 7 = at most once every 7 days)")
+    max_entries_per_week: Optional[int] = Field(None, ge=1, description="Maximum opened entries per ISO calendar week")
+    max_entries_per_month: Optional[int] = Field(None, ge=1, description="Maximum opened entries per calendar month")
+    cooldown_after_exit_days: Optional[int] = Field(None, ge=1, description="Minimum calendar days after any closed trade before new entry")
+    cooldown_after_loss_days: Optional[int] = Field(None, ge=1, description="Minimum calendar days after a losing trade before new entry")
+    require_signal_reset: bool = Field(False, description="Require entry signal to become False at least once after an entry before allowing another")
+    min_spot_move_pct_since_last_entry: Optional[float] = Field(None, ge=0.0, description="Minimum absolute percentage move in underlying since last entry (e.g., 2.0 = 2%)")
 
 class ExitRules(BaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
@@ -158,6 +165,19 @@ def _canonicalize_strategy_unit(unit_dict: Dict[str, Any]) -> Dict[str, Any]:
         "custom_entry_rules": sorted([str(r).strip() for r in (ef.get("custom_entry_rules") or []) if str(r).strip()]),
         "min_entry_premium": round(float(ef["min_entry_premium"]), 4) if ef.get("min_entry_premium") is not None else None,
     }
+    for opt_int_key in (
+        "min_days_between_entries",
+        "max_entries_per_week",
+        "max_entries_per_month",
+        "cooldown_after_exit_days",
+        "cooldown_after_loss_days",
+    ):
+        if ef.get(opt_int_key) is not None:
+            entry_filters[opt_int_key] = int(ef[opt_int_key])
+    if ef.get("require_signal_reset"):
+        entry_filters["require_signal_reset"] = True
+    if ef.get("min_spot_move_pct_since_last_entry") is not None:
+        entry_filters["min_spot_move_pct_since_last_entry"] = round(float(ef["min_spot_move_pct_since_last_entry"]), 6)
 
     er = unit_dict.get("exit_rules") or {}
     if hasattr(er, "model_dump"):
