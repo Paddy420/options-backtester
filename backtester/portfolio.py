@@ -1,5 +1,5 @@
 from datetime import date
-from typing import Any, List, Literal, Optional
+from typing import Any, List, Literal, Optional, Tuple
 import polars as pl
 import logging
 
@@ -152,6 +152,156 @@ class Leg:
         return (self.expire_date - quote_date).days
 
 
+def _leg_price(leg: Leg) -> float:
+    p = getattr(leg, "current_price", None)
+    return p if (p is not None and p > 0) else leg.entry_price
+
+
+def _naked_option_margin(
+    option_type: str,
+    strike: float,
+    price: float,
+    spot_price: float,
+    margin_mode: str,
+) -> float:
+    """Per-share margin requirement for a single uncovered short option."""
+    if margin_mode == "CASH_SECURED" and option_type == "P":
+        return strike
+    otm = max(0.0, spot_price - strike) if option_type == "P" else max(0.0, strike - spot_price)
+    return max(0.10 * strike, price + 0.20 * spot_price - otm, price + 0.10 * strike)
+
+
+def calculate_legs_margin(legs: List[Leg], margin_mode: str, spot_price: float) -> float:
+    """
+    Calculates netted margin requirement across an arbitrary collection of option legs.
+
+    Netting order:
+    1. Same-expiration vertical spreads & iron condors (defined-risk width).
+    2. Cross-expiration diagonals/calendars where long.expire_date > short.expire_date
+       (long covers short; adds strike gap only if long is less favorable than short).
+    3. Same-expiration short strangles (REG_T only).
+    4. Residual unmatched single long/short legs.
+    """
+    if not legs:
+        return 0.0
+
+    longs: List[List[Any]] = [[l, l.contracts] for l in legs if l.action == "BUY" and l.contracts > 0]
+    shorts: List[List[Any]] = [[l, l.contracts] for l in legs if l.action == "SELL" and l.contracts > 0]
+    margin = 0.0
+
+    # 1. Same-expiration vertical spreads, grouped by expiration for Iron Condor pairing
+    verticals_by_exp: dict[date, dict[str, List[Tuple[float, int]]]] = {}
+    for opt_type in ("C", "P"):
+        # Group by expiration and match sorted by strike to pair spreads deterministically
+        exp_dates = sorted({s[0].expire_date for s in shorts if s[0].option_type == opt_type})
+        for exp in exp_dates:
+            exp_shorts = sorted(
+                [s for s in shorts if s[0].option_type == opt_type and s[0].expire_date == exp and s[1] > 0],
+                key=lambda x: x[0].strike,
+            )
+            exp_longs = sorted(
+                [l for l in longs if l[0].option_type == opt_type and l[0].expire_date == exp and l[1] > 0],
+                key=lambda x: x[0].strike,
+            )
+            li = 0
+            for s_item in exp_shorts:
+                while s_item[1] > 0 and li < len(exp_longs):
+                    l_item = exp_longs[li]
+                    if l_item[1] <= 0:
+                        li += 1
+                        continue
+                    matched = min(s_item[1], l_item[1])
+                    s_item[1] -= matched
+                    l_item[1] -= matched
+                    width = abs(l_item[0].strike - s_item[0].strike)
+                    verticals_by_exp.setdefault(exp, {"C": [], "P": []})[opt_type].append((width, matched))
+                    if l_item[1] == 0:
+                        li += 1
+
+    # Pair Put & Call verticals on the same expiration into Iron Condors
+    for exp, sides in verticals_by_exp.items():
+        puts = sorted(sides["P"], key=lambda x: x[0], reverse=True)
+        calls = sorted(sides["C"], key=lambda x: x[0], reverse=True)
+        p_rem = [[w, c] for w, c in puts]
+        c_rem = [[w, c] for w, c in calls]
+        pi, ci = 0, 0
+        while pi < len(p_rem) and ci < len(c_rem):
+            matched = min(p_rem[pi][1], c_rem[ci][1])
+            margin += max(p_rem[pi][0], c_rem[ci][0]) * 100.0 * matched
+            p_rem[pi][1] -= matched
+            c_rem[ci][1] -= matched
+            if p_rem[pi][1] == 0:
+                pi += 1
+            if c_rem[ci][1] == 0:
+                ci += 1
+        for w, c in p_rem + c_rem:
+            if c > 0:
+                margin += w * 100.0 * c
+
+    # 2. Cross-expiration Diagonal / Calendar netting (long.expire_date > short.expire_date)
+    for opt_type in ("C", "P"):
+        rem_shorts = sorted(
+            [s for s in shorts if s[0].option_type == opt_type and s[1] > 0],
+            key=lambda x: (x[0].expire_date, x[0].strike),
+        )
+        for s_item in rem_shorts:
+            s_leg = s_item[0]
+            # Prefer longs that fully cover the short strike first, then smallest strike gap
+            candidates = [
+                l for l in longs
+                if l[0].option_type == opt_type and l[1] > 0 and l[0].expire_date > s_leg.expire_date
+            ]
+            if opt_type == "C":
+                candidates.sort(key=lambda l: (0 if l[0].strike <= s_leg.strike else 1, l[0].strike - s_leg.strike, -l[0].expire_date.toordinal()))
+            else:
+                candidates.sort(key=lambda l: (0 if l[0].strike >= s_leg.strike else 1, s_leg.strike - l[0].strike, -l[0].expire_date.toordinal()))
+
+            for l_item in candidates:
+                if s_item[1] <= 0:
+                    break
+                matched = min(s_item[1], l_item[1])
+                s_item[1] -= matched
+                l_item[1] -= matched
+                l_leg = l_item[0]
+                l_price = _leg_price(l_leg)
+                strike_gap = max(0.0, l_leg.strike - s_leg.strike) if opt_type == "C" else max(0.0, s_leg.strike - l_leg.strike)
+                margin += (l_price + strike_gap) * 100.0 * matched
+
+    # 3. Same-expiration Short Strangle netting (REG_T only)
+    if margin_mode == "REG_T":
+        short_exp_dates = sorted({s[0].expire_date for s in shorts if s[1] > 0})
+        for exp in short_exp_dates:
+            p_shorts = [s for s in shorts if s[0].option_type == "P" and s[0].expire_date == exp and s[1] > 0]
+            c_shorts = [s for s in shorts if s[0].option_type == "C" and s[0].expire_date == exp and s[1] > 0]
+            pi, ci = 0, 0
+            while pi < len(p_shorts) and ci < len(c_shorts):
+                p_item, c_item = p_shorts[pi], c_shorts[ci]
+                matched = min(p_item[1], c_item[1])
+                p_leg, c_leg = p_item[0], c_item[0]
+                p_price, c_price = _leg_price(p_leg), _leg_price(c_leg)
+                p_naked = _naked_option_margin("P", p_leg.strike, p_price, spot_price, margin_mode)
+                c_naked = _naked_option_margin("C", c_leg.strike, c_price, spot_price, margin_mode)
+                strangle_req = (p_naked + c_price) if p_naked >= c_naked else (c_naked + p_price)
+                margin += strangle_req * 100.0 * matched
+                p_item[1] -= matched
+                c_item[1] -= matched
+                if p_item[1] == 0:
+                    pi += 1
+                if c_item[1] == 0:
+                    ci += 1
+
+    # 4. Residual unmatched single legs
+    for l_leg, rem in longs:
+        if rem > 0:
+            margin += _leg_price(l_leg) * 100.0 * rem
+    for s_leg, rem in shorts:
+        if rem > 0:
+            req = _naked_option_margin(s_leg.option_type, s_leg.strike, _leg_price(s_leg), spot_price, margin_mode)
+            margin += req * 100.0 * rem
+
+    return margin
+
+
 class Trade:
     def __init__(
         self,
@@ -192,105 +342,8 @@ class Trade:
             leg.update_price(quote_date, df_day, chain_lookup=chain_lookup)
 
     def get_margin_requirement(self, margin_mode: str, spot_price: float) -> float:
-        """
-        Calculates the margin required for the trade.
-        """
-        if not self.legs:
-            return 0.0
-
-        def _leg_price(l: Leg) -> float:
-            p = getattr(l, "current_price", None)
-            return p if (p is not None and p > 0) else l.entry_price
-
-        # 1. Vertical Spread: 2 legs, same expiration, same option type, same contracts, opposite actions
-        if (len(self.legs) == 2 and 
-            self.legs[0].expire_date == self.legs[1].expire_date and 
-            self.legs[0].option_type == self.legs[1].option_type and 
-            self.legs[0].contracts == self.legs[1].contracts and 
-            self.legs[0].action != self.legs[1].action):
-            # Defined-risk spread margin is strike difference * 100 * contracts (in both REG_T and CASH_SECURED)
-            return abs(self.legs[0].strike - self.legs[1].strike) * 100.0 * self.legs[0].contracts
-
-        # 2. Iron Condor: 4 legs, same expiration, same contracts, 2 Puts (1 BUY, 1 SELL) and 2 Calls (1 BUY, 1 SELL)
-        if len(self.legs) == 4:
-            same_exp = len({leg.expire_date for leg in self.legs}) == 1
-            same_contracts = len({leg.contracts for leg in self.legs}) == 1
-            if same_exp and same_contracts:
-                puts = [l for l in self.legs if l.option_type == "P"]
-                calls = [l for l in self.legs if l.option_type == "C"]
-                if (len(puts) == 2 and puts[0].action != puts[1].action and
-                    len(calls) == 2 and calls[0].action != calls[1].action):
-                    put_width = abs(puts[0].strike - puts[1].strike)
-                    call_width = abs(calls[0].strike - calls[1].strike)
-                    # Margin is max of the two wings * 100 * contracts (valid for both REG_T and CASH_SECURED)
-                    return max(put_width, call_width) * 100.0 * self.legs[0].contracts
-
-        # 3. Short Strangle in REG_T: 2 short legs (1 Call, 1 Put), same expiration, same contracts
-        if (margin_mode == "REG_T" and len(self.legs) == 2 and
-            self.legs[0].expire_date == self.legs[1].expire_date and
-            self.legs[0].contracts == self.legs[1].contracts and
-            self.legs[0].action == "SELL" and self.legs[1].action == "SELL" and
-            {self.legs[0].option_type, self.legs[1].option_type} == {"P", "C"}):
-            put_leg = self.legs[0] if self.legs[0].option_type == "P" else self.legs[1]
-            call_leg = self.legs[1] if self.legs[0].option_type == "P" else self.legs[0]
-            
-            p_price = _leg_price(put_leg)
-            p_otm = max(0.0, spot_price - put_leg.strike)
-            p_naked = max(0.10 * put_leg.strike, p_price + 0.20 * spot_price - p_otm, p_price + 0.10 * put_leg.strike)
-            
-            c_price = _leg_price(call_leg)
-            c_otm = max(0.0, call_leg.strike - spot_price)
-            c_naked = max(0.10 * call_leg.strike, c_price + 0.20 * spot_price - c_otm, c_price + 0.10 * spot_price)
-            
-            # Greater requirement + premium of other leg
-            if p_naked >= c_naked:
-                return (p_naked + c_price) * 100.0 * put_leg.contracts
-            else:
-                return (c_naked + p_price) * 100.0 * call_leg.contracts
-
-        # 4. Mode: CASH_SECURED (for single or non-spread legs)
-        if margin_mode == "CASH_SECURED":
-            margin = 0.0
-            for leg in self.legs:
-                price = _leg_price(leg)
-                if leg.action == "BUY":
-                    margin += price * 100.0 * leg.contracts
-                else:  # SELL
-                    if leg.option_type == "P":
-                        # Cash-secured put = 100% of strike
-                        margin += leg.strike * 100.0 * leg.contracts
-                    else:  # Short Call fallback to Reg-T naked call margin
-                        otm = max(0.0, leg.strike - spot_price)
-                        naked = max(0.10 * leg.strike, price + 0.20 * spot_price - otm, price + 0.10 * spot_price)
-                        margin += naked * 100.0 * leg.contracts
-            return margin
-
-        # 5. REG_T Mode: General case (sum of individual leg requirements)
-        margin = 0.0
-        for leg in self.legs:
-            price = _leg_price(leg)
-            if leg.action == "BUY":
-                margin += price * 100.0 * leg.contracts
-            else:  # SELL (Short option)
-                if leg.option_type == "P":
-                    # Put is OTM when spot_price > strike
-                    otm = max(0.0, spot_price - leg.strike)
-                    naked = max(
-                        0.10 * leg.strike,
-                        price + 0.20 * spot_price - otm,
-                        price + 0.10 * leg.strike
-                    )
-                    margin += naked * 100.0 * leg.contracts
-                else:  # C
-                    # Call is OTM when spot_price < strike
-                    otm = max(0.0, leg.strike - spot_price)
-                    naked = max(
-                        0.10 * leg.strike,
-                        price + 0.20 * spot_price - otm,
-                        price + 0.10 * spot_price
-                    )
-                    margin += naked * 100.0 * leg.contracts
-        return margin
+        """Calculates the margin required for the trade."""
+        return calculate_legs_margin(self.legs, margin_mode, spot_price)
 
     def get_m2m_pnl(self) -> float:
         """
@@ -422,21 +475,58 @@ class Portfolio:
         """
         return self.cash + self.get_m2m_value()
 
-    def get_total_margin(self, margin_mode: str) -> float:
+    def get_total_margin(
+        self,
+        margin_mode: str,
+        spot_price: Optional[float] = None,
+        extra_trade: Optional[Trade] = None,
+        exclude_trade: Optional[Trade] = None,
+    ) -> float:
         """
-        Returns the total margin requirement of all active trades.
+        Returns the netted portfolio-level margin requirement across all active trades
+        (optionally including `extra_trade` and/or excluding `exclude_trade`).
         """
-        return sum(trade.get_margin_requirement(margin_mode, getattr(trade, "underlying_last", 0.0)) for trade in self.active_trades)
+        legs: List[Leg] = []
+        resolved_spot = spot_price if spot_price is not None else 0.0
+        for trade in self.active_trades:
+            if exclude_trade is not None and trade is exclude_trade:
+                continue
+            legs.extend(trade.legs)
+            if spot_price is None:
+                t_spot = getattr(trade, "underlying_last", 0.0)
+                if t_spot:
+                    resolved_spot = t_spot
+        if extra_trade is not None:
+            legs.extend(extra_trade.legs)
+            if spot_price is None:
+                t_spot = getattr(extra_trade, "underlying_last", 0.0)
+                if t_spot:
+                    resolved_spot = t_spot
+        return calculate_legs_margin(legs, margin_mode, resolved_spot)
 
-    def get_sub_strategy_margin(self, margin_mode: str, strategy_id: str) -> float:
+    def get_sub_strategy_margin(
+        self,
+        margin_mode: str,
+        strategy_id: str,
+        spot_price: Optional[float] = None,
+        exclude_trade: Optional[Trade] = None,
+    ) -> float:
         """
-        Returns the margin requirement of active trades belonging to a specific sub-strategy.
+        Returns the netted margin requirement of active trades belonging to a specific sub-strategy.
         """
-        return sum(
-            trade.get_margin_requirement(margin_mode, getattr(trade, "underlying_last", 0.0))
-            for trade in self.active_trades
-            if getattr(trade, "strategy_id", "main") == strategy_id
-        )
+        legs: List[Leg] = []
+        resolved_spot = spot_price if spot_price is not None else 0.0
+        for trade in self.active_trades:
+            if getattr(trade, "strategy_id", "main") != strategy_id:
+                continue
+            if exclude_trade is not None and trade is exclude_trade:
+                continue
+            legs.extend(trade.legs)
+            if spot_price is None:
+                t_spot = getattr(trade, "underlying_last", 0.0)
+                if t_spot:
+                    resolved_spot = t_spot
+        return calculate_legs_margin(legs, margin_mode, resolved_spot)
 
     def enter_trade(
         self,
