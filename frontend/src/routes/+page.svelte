@@ -3354,13 +3354,13 @@
 	<!-- Main App Content -->
 	<main class="flex-1 w-full min-h-0 p-3.5">
 		{#if activeTab === 'studio'}
-			<div class="flex flex-col lg:flex-row w-full gap-4 relative">
+			<div class="flex flex-col lg:flex-row w-full gap-4 relative pb-24 lg:pb-0">
 				<!-- Left Column: Agent Co-Pilot (Collapsible & Resizable; below editor on mobile) -->
 				{#if isChatOpen}
 					<div
 						id="mobile-copilot-panel"
 						style="--chat-w: {chatWidth}px;"
-						class="order-2 lg:order-1 flex flex-col rounded-xl border border-slate-800 bg-slate-900/90 p-3.5 shadow-2xl lg:sticky lg:top-20 lg:h-[calc(100vh-6rem)] h-[420px] w-full lg:w-[var(--chat-w)] lg:min-w-[300px] max-w-full flex-shrink-0 transition-[width] relative {isDragging ? 'transition-none select-none' : 'duration-150'}"
+						class="order-2 lg:order-1 scroll-mt-16 flex flex-col rounded-xl border border-slate-800 bg-slate-900/90 p-3.5 shadow-2xl lg:sticky lg:top-20 lg:h-[calc(100vh-6rem)] h-[420px] w-full lg:w-[var(--chat-w)] lg:min-w-[300px] max-w-full flex-shrink-0 transition-[width] relative {isDragging ? 'transition-none select-none' : 'duration-150'}"
 					>
 						<!-- Agent Header -->
 						<div class="mb-2.5 flex flex-shrink-0 items-center justify-between border-b border-slate-800 pb-2.5">
@@ -3527,7 +3527,7 @@
 				{/if}
 
 				<!-- Right Column: Manual Strategy Studio & Analytics Workbench -->
-				<div class="order-1 lg:order-2 flex-1 min-w-0 flex flex-col space-y-4 pb-24 lg:pb-16">
+				<div class="order-1 lg:order-2 flex-1 min-w-0 flex flex-col space-y-4 lg:pb-16">
 
 					<!-- Top Action Bar & Strategy Presets -->
 					<div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-900/90 p-3 shadow-lg">
