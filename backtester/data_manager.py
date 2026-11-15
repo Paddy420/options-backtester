@@ -7,10 +7,10 @@ import logging
 logger = logging.getLogger(__name__)
 
 class DataManager:
-    # Process-wide LRU cache of loaded year DataFrames and day partitions
-    # Keyed by (abs_file_path, file_mtime, year) -> (df_year, day_cache_dict)
+    # Process-wide LRU cache of loaded year day-partition dicts
+    # Keyed by (abs_file_path, file_mtime, year) -> day_cache_dict
     _GLOBAL_YEAR_CACHE = {}
-    _MAX_CACHED_YEARS = 2
+    _MAX_CACHED_YEARS = 1
 
     def __init__(self, options_dir: str):
         self.options_dir = os.path.abspath(options_dir)
@@ -46,7 +46,7 @@ class DataManager:
         Loads and caches options data for an entire year once, avoiding repetitive
         scans and decompressions of multi-gigabyte parquet files.
         """
-        if self.active_year == year and self.df_year is not None:
+        if self.active_year == year and self.cached_file is not None:
             return
 
         file_path = os.path.abspath(self._find_parquet_file(year))
@@ -57,12 +57,29 @@ class DataManager:
         cache_key = (file_path, mtime, year)
 
         if cache_key in DataManager._GLOBAL_YEAR_CACHE:
-            cached_df, cached_days = DataManager._GLOBAL_YEAR_CACHE[cache_key]
-            self.df_year = cached_df
+            cached_days = DataManager._GLOBAL_YEAR_CACHE[cache_key]
+            self.df_year = None
             self._day_cache = cached_days
             self.active_year = year
             self.cached_file = file_path
             return
+
+        # Free previous year & evict cache BEFORE collecting the next year to avoid 2-3x RAM spikes
+        self.df_year = None
+        self._day_cache = {}
+        self.active_year = None
+        self.cached_file = None
+        evicted = False
+        while len(DataManager._GLOBAL_YEAR_CACHE) >= DataManager._MAX_CACHED_YEARS:
+            oldest_key = next(iter(DataManager._GLOBAL_YEAR_CACHE))
+            DataManager._GLOBAL_YEAR_CACHE.pop(oldest_key, None)
+            evicted = True
+        if evicted:
+            try:
+                import gc
+                gc.collect()
+            except Exception:
+                pass
 
         logger.info(f"Loading and caching options data for year {year} from {os.path.basename(file_path)}...")
 
@@ -91,40 +108,29 @@ class DataManager:
                 pl.col("option_type").cast(pl.String).str.to_uppercase().str.slice(0, 1).alias("option_type")
             )
 
-        # Collect full year into memory once
+        # Collect full year into memory once, partition by day, and release df_year immediately
         df_year = df_lazy.collect()
+        total_rows = df_year.height
 
-        # Free previous year
-        self.df_year = None
-        self._day_cache = {}
-
-        # Build day partition cache for instant O(1) daily lookups
-        if df_year.height > 0:
+        if total_rows > 0:
             raw_parts = df_year.partition_by("quote_date", as_dict=True)
             self._day_cache = {k[0]: v for k, v in raw_parts.items()}
+            del raw_parts
         else:
             self._day_cache = {}
+        del df_year
+        self.df_year = None
 
-        while len(DataManager._GLOBAL_YEAR_CACHE) >= DataManager._MAX_CACHED_YEARS:
-            oldest_key = next(iter(DataManager._GLOBAL_YEAR_CACHE))
-            DataManager._GLOBAL_YEAR_CACHE.pop(oldest_key, None)
-            try:
-                import gc
-                gc.collect()
-            except Exception:
-                pass
-        DataManager._GLOBAL_YEAR_CACHE[cache_key] = (df_year, self._day_cache)
-
-        self.df_year = df_year
+        DataManager._GLOBAL_YEAR_CACHE[cache_key] = self._day_cache
         self.active_year = year
         self.cached_file = file_path
-        logger.info(f"Loaded {df_year.height:,} option contracts for year {year} ({len(self._day_cache)} trading days cached).")
+        logger.info(f"Loaded {total_rows:,} option contracts for year {year} ({len(self._day_cache)} trading days cached).")
 
     def get_day_chain(self, date_val: date) -> pl.DataFrame:
         """
         Retrieves the options chain for a specific day from the in-memory partition cache.
         """
-        if self.active_year != date_val.year or self.df_year is None:
+        if self.active_year != date_val.year or self.cached_file is None:
             self.load_year(date_val.year)
             
         return self._day_cache.get(date_val, pl.DataFrame())
