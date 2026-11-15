@@ -412,10 +412,11 @@
 		loadSlotIntoEditor(idx);
 	}
 
-	function buildPresetSlotConfig(preset: PresetKey): Partial<SubStrategySlot> {
+	function buildPresetSlotConfig(preset: string): Partial<SubStrategySlot> {
 		let presetLegs: OptionLeg[] = [];
 		let tp = 0.50;
 		let sl = 2.00;
+		let dteExit = 2;
 		let label = preset.replace(/_/g, ' ');
 		if (preset === 'BULL_PUT_SPREAD') {
 			label = 'Bull Put Spread';
@@ -444,6 +445,14 @@
 				{ action: 'SELL', option_type: 'C', mode: 'DELTA', target_delta: 0.16, target_dte: 45, contracts: 1 }
 			];
 			sl = 2.50;
+		} else if (preset === 'LONG_PUT_HEDGE') {
+			label = 'Long Put Tail-Hedge';
+			presetLegs = [
+				{ action: 'BUY', option_type: 'P', mode: 'DELTA', target_delta: 0.05, target_dte: 60, contracts: 1 }
+			];
+			tp = 1.50;
+			sl = 0.50;
+			dteExit = 14;
 		} else {
 			label = 'Naked Put';
 			presetLegs = [
@@ -455,7 +464,7 @@
 			name: label,
 			legs: serializeLegsForConfig(presetLegs),
 			entry_filters: serializeStudioEntryFilters(),
-			exit_rules: { profit_target_pct: tp, stop_loss_pct: sl, dte_limit: 2, custom_exit_rules: [] },
+			exit_rules: { profit_target_pct: tp, stop_loss_pct: sl, dte_limit: dteExit, custom_exit_rules: [] },
 			roll_rules: [],
 			sizing_mode: sizingMode,
 			risk_pct: riskPct,
@@ -464,7 +473,7 @@
 	}
 
 	function resolveTemplateSource(sourceSpec: string): Partial<SubStrategySlot> {
-		if (!sourceSpec || sourceSpec === 'DUPLICATE') {
+		if (!sourceSpec || sourceSpec === 'DUPLICATE' || sourceSpec === 'CURRENT') {
 			return {
 				name: `Strategie ${subStrategies.length + 1}`,
 				legs: serializeLegsForConfig(legs),
@@ -478,7 +487,7 @@
 			};
 		}
 		if (sourceSpec.startsWith('PRESET:')) {
-			return buildPresetSlotConfig(sourceSpec.replace('PRESET:', '') as PresetKey);
+			return buildPresetSlotConfig(sourceSpec.replace('PRESET:', ''));
 		}
 		if (sourceSpec.startsWith('SAVED:')) {
 			const sName = sourceSpec.replace('SAVED:', '');
@@ -612,29 +621,38 @@
 		}));
 	}
 
+	function buildSubStrategiesPayloadSnapshot(): any[] | undefined {
+		if (subStrategies.length === 0) return undefined;
+		const activeIdx = Math.max(0, Math.min(activeSubStrategyIndex, subStrategies.length - 1));
+		return subStrategies.map((rawSlot, idx) => {
+			const s = idx === activeIdx ? captureCurrentEditorAsSlot(rawSlot, idx) : rawSlot;
+			return {
+				id: s.id || `sub_${idx + 1}`,
+				name: s.name || `Strategie ${idx + 1}`,
+				source_run_id: s.source_run_id ?? null,
+				allocation_pct: Number(s.allocation_pct ?? 1.0),
+				max_margin_usage_pct: parseOptionalFloat(s.max_margin_usage_pct),
+				activation_rules: (s.activation_rules_text || '')
+					.split('\n')
+					.map((r) => r.trim())
+					.filter(Boolean),
+				force_exit_on_deactivate: Boolean(s.force_exit_on_deactivate),
+				legs: serializeLegsForConfig(s.legs),
+				entry_filters: s.entry_filters,
+				exit_rules: s.exit_rules,
+				roll_rules: s.roll_rules || [],
+				sizing_mode: s.sizing_mode || 'RISK_PCT',
+				risk_pct: Number(s.risk_pct ?? 0.015),
+				fixed_contracts: Number(s.fixed_contracts ?? 1),
+				policy_code: s.policy_code?.trim() ? s.policy_code.trim() : undefined
+			};
+		});
+	}
+
 	function serializeSubStrategiesForPayload(): any[] | undefined {
 		if (subStrategies.length === 0) return undefined;
 		syncActiveEditorToSlot();
-		return subStrategies.map((s, idx) => ({
-			id: s.id || `sub_${idx + 1}`,
-			name: s.name || `Strategie ${idx + 1}`,
-			source_run_id: s.source_run_id ?? null,
-			allocation_pct: Number(s.allocation_pct ?? 1.0),
-			max_margin_usage_pct: parseOptionalFloat(s.max_margin_usage_pct),
-			activation_rules: (s.activation_rules_text || '')
-				.split('\n')
-				.map((r) => r.trim())
-				.filter(Boolean),
-			force_exit_on_deactivate: Boolean(s.force_exit_on_deactivate),
-			legs: serializeLegsForConfig(s.legs),
-			entry_filters: s.entry_filters,
-			exit_rules: s.exit_rules,
-			roll_rules: s.roll_rules || [],
-			sizing_mode: s.sizing_mode || 'RISK_PCT',
-			risk_pct: Number(s.risk_pct ?? 0.015),
-			fixed_contracts: Number(s.fixed_contracts ?? 1),
-			policy_code: s.policy_code?.trim() ? s.policy_code.trim() : undefined
-		}));
+		return buildSubStrategiesPayloadSnapshot();
 	}
 
 	function addExperimentAsSubStrategy(exp: any) {
@@ -1809,8 +1827,8 @@
 			}
 		}
 
-		// Default: Studio
-		const studioSubStrategies = serializeSubStrategiesForPayload();
+		// Default: Studio (pure snapshot — safe inside $derived.by)
+		const studioSubStrategies = buildSubStrategiesPayloadSnapshot();
 		return {
 			name: selectedSavedStrategy || (selectedPreset !== 'CUSTOM' ? selectedPreset.replace(/_/g, ' ') : 'Aktuelle Studio-Strategie'),
 			sourceLabel: selectedSavedStrategy ? `Studio (Gespeichert: ${selectedSavedStrategy})` : 'Aktuelle Studio-Konfiguration',
@@ -6322,6 +6340,18 @@
 											{#each Object.entries(r.mutations) as [key, val]}
 												<span class="rounded bg-sky-950/80 border border-sky-800/60 px-2 py-0.5 text-[10px] font-mono text-sky-300">
 													<strong>{key}:</strong> {typeof val === 'object' ? JSON.stringify(val) : val}
+												</span>
+											{/each}
+										</div>
+									{/if}
+
+									{#if r.sub_strategy_metrics && Object.keys(r.sub_strategy_metrics).length > 1}
+										<div class="flex flex-wrap items-center gap-1.5 mb-3 bg-purple-950/20 p-2 rounded-lg border border-purple-500/30">
+											<span class="text-[10px] text-purple-300 font-semibold uppercase tracking-wider">🧩 Sub-Strategien:</span>
+											{#each Object.entries(r.sub_strategy_metrics) as [sid, smRaw]}
+												{@const sm = smRaw as any}
+												<span class="rounded bg-slate-900/90 border border-purple-500/30 px-2 py-0.5 text-[10px] font-mono text-slate-200">
+													<strong class="text-purple-300">{sm.name || sid}</strong> ({Math.round((sm.allocation_pct ?? 0.5) * 100)}%): {sm.total_trades ?? 0}T · WR {Number(sm.win_rate_pct ?? 0).toFixed(0)}% · <span class="{(sm.total_pnl ?? 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'}">{(sm.total_pnl ?? 0) >= 0 ? '+' : ''}${Number(sm.total_pnl ?? 0).toFixed(0)}</span>
 												</span>
 											{/each}
 										</div>

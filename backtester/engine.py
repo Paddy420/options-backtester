@@ -42,34 +42,34 @@ class SubStrategyRuntime:
 
         from backtester.rule_parser import parse_and_rewrite_rule
 
-        self.parsed_activation_rules: List[Tuple[str, str]] = []
+        self.parsed_activation_rules: List[Tuple[str, Any]] = []
         for rule in getattr(cfg, "activation_rules", []) or []:
             if not rule or not rule.strip():
                 continue
             try:
                 _, py_expr_str, _ = parse_and_rewrite_rule(rule)
-                self.parsed_activation_rules.append((rule, py_expr_str))
+                self.parsed_activation_rules.append((rule, compile(py_expr_str, "<activation_rule>", "eval")))
             except Exception as e:
                 logger.error(f"Failed to parse activation rule '{rule}' for '{cfg.name}': {e}")
 
-        self.parsed_exit_rules: List[Tuple[str, str]] = []
+        self.parsed_exit_rules: List[Tuple[str, Any]] = []
         for rule in cfg.exit_rules.custom_exit_rules:
             if not rule.strip():
                 continue
             try:
                 _, py_expr_str, _ = parse_and_rewrite_rule(rule)
-                self.parsed_exit_rules.append((rule, py_expr_str))
+                self.parsed_exit_rules.append((rule, compile(py_expr_str, "<exit_rule>", "eval")))
             except Exception as e:
                 logger.error(f"Failed to parse custom exit rule '{rule}': {e}")
 
-        self.parsed_roll_rules: List[Tuple[str, str, Any]] = []
+        self.parsed_roll_rules: List[Tuple[str, Any, Any]] = []
         for r_rule in getattr(cfg, "roll_rules", []) or []:
             if r_rule.trigger_event == "CUSTOM" and r_rule.trigger_rule:
                 if not r_rule.trigger_rule.strip():
                     continue
                 try:
                     _, py_expr_str, _ = parse_and_rewrite_rule(r_rule.trigger_rule)
-                    self.parsed_roll_rules.append((r_rule.trigger_rule, py_expr_str, r_rule))
+                    self.parsed_roll_rules.append((r_rule.trigger_rule, compile(py_expr_str, "<roll_rule>", "eval"), r_rule))
                 except Exception as e:
                     logger.error(f"Failed to parse custom roll rule '{r_rule.trigger_rule}': {e}")
 
@@ -140,11 +140,12 @@ class BacktestEngine:
             for idx, sub_cfg in enumerate(config.sub_strategies):
                 sub_id = sub_cfg.id or f"sub_{idx + 1}"
                 normalized_sub = sub_cfg.model_copy(update={"id": sub_id}) if sub_cfg.id != sub_id else sub_cfg
+                use_explicit = policies if (idx == 0 and not getattr(normalized_sub, "policy_code", None)) else None
                 self.sub_runtimes.append(
                     SubStrategyRuntime(
                         cfg=normalized_sub,
                         index_file_path=config.index_file_path,
-                        explicit_policies=policies if idx == 0 else None,
+                        explicit_policies=use_explicit,
                     )
                 )
         else:
@@ -161,6 +162,7 @@ class BacktestEngine:
                 roll_rules=config.roll_rules,
                 sizing_mode=config.sizing_mode,
                 risk_pct=config.risk_pct,
+                fixed_contracts=getattr(config, "fixed_contracts", None),
                 policy_code=None if policies else getattr(config, "policy_code", None),
             )
             self.sub_runtimes.append(
@@ -202,8 +204,7 @@ class BacktestEngine:
         """
         Extracts sorted list of trading dates from index data within backtest range.
         """
-        # Load the index file
-        df = self.signal_engine._load_index_data()
+        df = self.signal_engine.df_index if self.signal_engine.df_index is not None else self.signal_engine._load_index_data()
         
         # Filter dates within range
         df_filtered = df.filter(
@@ -240,9 +241,12 @@ class BacktestEngine:
         total_other_margin = self.portfolio.get_total_margin(self.config.margin_mode) - excluded_margin
         global_limit = current_equity * self.config.max_margin_usage_pct
 
-        sub_other_margin = self.portfolio.get_sub_strategy_margin(self.config.margin_mode, sub.id) - (
-            excluded_margin if exclude_trade is not None and getattr(exclude_trade, "strategy_id", "main") == sub.id else 0.0
-        )
+        if len(self.sub_runtimes) == 1:
+            sub_other_margin = total_other_margin
+        else:
+            sub_other_margin = self.portfolio.get_sub_strategy_margin(self.config.margin_mode, sub.id) - (
+                excluded_margin if exclude_trade is not None and getattr(exclude_trade, "strategy_id", "main") == sub.id else 0.0
+            )
         sub_cap_pct = (
             sub.cfg.max_margin_usage_pct
             if sub.cfg.max_margin_usage_pct is not None

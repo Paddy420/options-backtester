@@ -114,6 +114,7 @@ class BacktestConfig(BaseModel):
     roll_rules: List[RollRule] = Field(default_factory=list, description="Rules to roll active positions")
     sizing_mode: Literal["STATIC", "RISK_PCT"] = Field("STATIC", description="Position sizing mode (STATIC or RISK_PCT)")
     risk_pct: float = Field(0.01, ge=0.0, le=1.0, description="Percentage of portfolio equity risked per trade")
+    fixed_contracts: Optional[int] = Field(None, ge=1, description="Optional fixed contract count override")
     margin_mode: Literal["REG_T", "CASH_SECURED"] = Field("REG_T", description="Margin requirement model")
     max_margin_usage_pct: float = Field(1.0, ge=0.0, description="Limit of margin to equity ratio allowed (e.g. 1.0 = 100%)")
     earn_interest: bool = Field(True, description="Whether the cash balance earns the daily risk-free rate interest")
