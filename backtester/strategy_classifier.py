@@ -33,6 +33,7 @@ STRATEGY_ARCHETYPES: Dict[str, str] = {
     "iron_butterfly": "Iron Butterfly",
     "ratio_spread": "Ratio Spread",
     "112_trade": "1-1-2 Trade",
+    "composite": "Composite Strategy",
     "custom": "Custom Strategy",
 }
 
@@ -107,15 +108,24 @@ def _classify_two_same_type_legs(leg0: Dict[str, Any], leg1: Dict[str, Any], opt
 
 def classify_strategy(config_or_legs: Union[Dict[str, Any], List[Any], Any]) -> Tuple[str, str]:
     """
-    Deterministically classifies an option strategy from its leg structure.
+    Deterministically classifies an option strategy from its leg structure or sub_strategies.
     Returns (strategy_slug, strategy_label).
     """
+    sub_strategies = []
+    if isinstance(config_or_legs, dict):
+        sub_strategies = config_or_legs.get("sub_strategies") or []
+    elif hasattr(config_or_legs, "sub_strategies"):
+        sub_strategies = getattr(config_or_legs, "sub_strategies") or []
+
+    if len(sub_strategies) > 1:
+        return "composite", STRATEGY_ARCHETYPES["composite"]
+
     if isinstance(config_or_legs, list):
         raw_legs = config_or_legs
     elif isinstance(config_or_legs, dict):
-        raw_legs = config_or_legs.get("legs") or []
+        raw_legs = config_or_legs.get("legs") or (sub_strategies[0].get("legs") if sub_strategies and isinstance(sub_strategies[0], dict) else []) or []
     elif hasattr(config_or_legs, "legs"):
-        raw_legs = getattr(config_or_legs, "legs") or []
+        raw_legs = getattr(config_or_legs, "legs") or (getattr(sub_strategies[0], "legs", []) if sub_strategies else []) or []
     else:
         raw_legs = []
 
@@ -194,3 +204,23 @@ def classify_strategy(config_or_legs: Union[Dict[str, Any], List[Any], Any]) -> 
 
 def get_strategy_label(slug: str) -> str:
     return STRATEGY_ARCHETYPES.get(slug, slug.replace("_", " ").title())
+
+
+def extract_constituent_strategy_slugs(config_or_dict: Any) -> List[str]:
+    """
+    Returns deduplicated archetype slugs for each sub-strategy inside a composite config.
+    """
+    sub_strategies = []
+    if isinstance(config_or_dict, dict):
+        sub_strategies = config_or_dict.get("sub_strategies") or []
+    elif hasattr(config_or_dict, "sub_strategies"):
+        sub_strategies = getattr(config_or_dict, "sub_strategies") or []
+
+    slugs: List[str] = []
+    for sub in sub_strategies:
+        sub_legs = sub.get("legs") if isinstance(sub, dict) else getattr(sub, "legs", [])
+        if sub_legs:
+            slug, _ = classify_strategy(sub_legs)
+            if slug and slug not in ("composite", "_global") and slug not in slugs:
+                slugs.append(slug)
+    return slugs

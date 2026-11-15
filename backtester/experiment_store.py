@@ -611,6 +611,38 @@ class ExperimentStore:
             res["shock_results"] = [dict(s) for s in s_rows]
             return res
 
+    def get_run_config_by_id(self, run_id: int) -> Optional[Dict[str, Any]]:
+        """
+        Looks up a run's parsed strategy configuration dictionary and metadata by `run_id` (or `hypothesis_id`).
+        """
+        if not run_id:
+            return None
+        with self._get_connection() as conn:
+            row = conn.execute(
+                """
+                SELECT r.id as run_id, h.id as hypothesis_id, h.hypothesis_text,
+                       sc.config_json, sc.policy_code, sc.strategy_type
+                FROM run_metrics r
+                JOIN hypotheses h ON r.hypothesis_id = h.id
+                JOIN strategy_configs sc ON sc.hypothesis_id = h.id
+                WHERE r.id = ? OR h.id = ?
+                ORDER BY r.id DESC
+                LIMIT 1
+                """,
+                (run_id, str(run_id)),
+            ).fetchone()
+            if not row or not row["config_json"]:
+                return None
+            try:
+                cfg = json.loads(row["config_json"]) if isinstance(row["config_json"], str) else dict(row["config_json"])
+            except Exception:
+                return None
+            if row["policy_code"] and not cfg.get("policy_code"):
+                cfg["policy_code"] = row["policy_code"]
+            if not cfg.get("strategy_name") and row["hypothesis_text"]:
+                cfg["strategy_name"] = row["hypothesis_text"][:50]
+            return cfg
+
     def get_prior_strategy_runs_for_sweep(
         self,
         strategy: Optional[str] = None,

@@ -3,40 +3,57 @@ from typing import List, Dict, Any, Tuple, Optional
 import polars as pl
 import logging
 
-from backtester.config import BacktestConfig, LegConfig
+from backtester.config import BacktestConfig, LegConfig, SubStrategyConfig
 from backtester.data_manager import DataManager
 from backtester.signal_engine import SignalEngine
 from backtester.portfolio import Portfolio, Leg, Trade
 
 logger = logging.getLogger(__name__)
 
-class BacktestEngine:
-    def __init__(self, config: BacktestConfig, policies: Optional[List[Any]] = None):
-        self.config = config
-        self.portfolio = Portfolio(config.initial_capital)
-        self.data_manager = DataManager(config.options_dir)
-        self.signal_engine = SignalEngine(config.index_file_path, config.entry_filters)
-        self.daily_records: List[Dict[str, Any]] = []
 
-        # Composable Policy Support
+class SubStrategyRuntime:
+    """Encapsulates runtime state, signals, rules, and policies for a single strategy unit (standalone or composite slot)."""
+
+    def __init__(
+        self,
+        cfg: SubStrategyConfig,
+        index_file_path: str,
+        explicit_policies: Optional[List[Any]] = None,
+    ):
+        self.cfg = cfg
+        self.id = cfg.id
+        self.name = cfg.name
+        self.signal_engine = SignalEngine(index_file_path, cfg.entry_filters)
+        self.signal_dates: set = set()
+
         self.adjustment_policies: List[Any] = []
         self.sizing_policy: Optional[Any] = None
         self.filter_policies: List[Any] = []
 
-        if policies:
-            for p in policies:
-                self._register_policy(p)
-        elif getattr(config, "policy_code", None):
+        if explicit_policies:
+            for p in explicit_policies:
+                self.register_policy(p)
+        elif getattr(cfg, "policy_code", None):
             from backtester.policies import PreFlightValidator
-            is_valid, msg, instance = PreFlightValidator.validate(config.policy_code)
+            is_valid, msg, instance = PreFlightValidator.validate(cfg.policy_code)
             if not is_valid:
-                raise ValueError(f"Invalid policy_code in BacktestConfig: {msg}")
-            self._register_policy(instance)
+                raise ValueError(f"Invalid policy_code in BacktestConfig/SubStrategy '{cfg.name}': {msg}")
+            self.register_policy(instance)
 
-        # Parse and store custom exit rules to avoid parsing on every loop iteration
-        self.parsed_exit_rules = []
         from backtester.rule_parser import parse_and_rewrite_rule
-        for rule in self.config.exit_rules.custom_exit_rules:
+
+        self.parsed_activation_rules: List[Tuple[str, str]] = []
+        for rule in getattr(cfg, "activation_rules", []) or []:
+            if not rule or not rule.strip():
+                continue
+            try:
+                _, py_expr_str, _ = parse_and_rewrite_rule(rule)
+                self.parsed_activation_rules.append((rule, py_expr_str))
+            except Exception as e:
+                logger.error(f"Failed to parse activation rule '{rule}' for '{cfg.name}': {e}")
+
+        self.parsed_exit_rules: List[Tuple[str, str]] = []
+        for rule in cfg.exit_rules.custom_exit_rules:
             if not rule.strip():
                 continue
             try:
@@ -45,9 +62,8 @@ class BacktestEngine:
             except Exception as e:
                 logger.error(f"Failed to parse custom exit rule '{rule}': {e}")
 
-        # Parse and store custom roll rules
-        self.parsed_roll_rules = []
-        for r_rule in getattr(self.config, "roll_rules", []):
+        self.parsed_roll_rules: List[Tuple[str, str, Any]] = []
+        for r_rule in getattr(cfg, "roll_rules", []) or []:
             if r_rule.trigger_event == "CUSTOM" and r_rule.trigger_rule:
                 if not r_rule.trigger_rule.strip():
                     continue
@@ -57,21 +73,129 @@ class BacktestEngine:
                 except Exception as e:
                     logger.error(f"Failed to parse custom roll rule '{r_rule.trigger_rule}': {e}")
 
-        # Precalculate technical indicators for all custom entry, exit and roll rules
-        all_rules = list(self.config.entry_filters.custom_entry_rules) + list(self.config.exit_rules.custom_exit_rules)
-        for r_rule in getattr(self.config, "roll_rules", []):
-            if r_rule.trigger_event == "CUSTOM" and r_rule.trigger_rule:
-                all_rules.append(r_rule.trigger_rule)
-        self.signal_engine.precalculate_indicators(all_rules)
-
-    def _register_policy(self, p: Any):
-        """Registers a composable policy component."""
+    def register_policy(self, p: Any) -> None:
         if hasattr(p, "evaluate"):
             self.adjustment_policies.append(p)
         if hasattr(p, "calculate_contracts"):
             self.sizing_policy = p
         if hasattr(p, "allow_entry"):
             self.filter_policies.append(p)
+
+    def collect_custom_rules(self) -> List[str]:
+        rules = (
+            list(self.cfg.entry_filters.custom_entry_rules)
+            + list(self.cfg.exit_rules.custom_exit_rules)
+            + list(self.cfg.activation_rules or [])
+        )
+        for r_rule in getattr(self.cfg, "roll_rules", []) or []:
+            if r_rule.trigger_event == "CUSTOM" and r_rule.trigger_rule:
+                rules.append(r_rule.trigger_rule)
+        if (
+            self.cfg.entry_filters.distance_to_sma_atr_min is not None
+            or self.cfg.entry_filters.distance_to_sma_atr_max is not None
+        ):
+            rules.append(f"sma({self.cfg.entry_filters.sma_period})")
+            rules.append(f"atr({self.cfg.entry_filters.atr_period})")
+        return rules
+
+    def is_active(self, quote_date: date, indicator_lookup: Dict[date, Dict[str, Any]], spot_price: float = 0.0) -> bool:
+        """Evaluates regime/market activation_rules on `quote_date` (True if empty)."""
+        if not self.parsed_activation_rules:
+            return True
+        namespace: Dict[str, Any] = {}
+        day_indicators = indicator_lookup.get(quote_date, {})
+        for k, v in day_indicators.items():
+            if k != "quote_date":
+                namespace[k] = v
+        if "underlying_last" in namespace and namespace["underlying_last"] is not None:
+            namespace["price"] = namespace["underlying_last"]
+            namespace["close"] = namespace["underlying_last"]
+        else:
+            namespace["underlying_last"] = spot_price
+            namespace["price"] = spot_price
+            namespace["close"] = spot_price
+
+        for orig_rule, py_expr_str in self.parsed_activation_rules:
+            try:
+                val = eval(py_expr_str, {"__builtins__": {}, "abs": abs, "min": min, "max": max}, namespace)
+                if isinstance(val, tuple) or not bool(val):
+                    return False
+            except Exception as e:
+                logger.error(f"Error evaluating activation rule '{orig_rule}' for '{self.name}' on {quote_date}: {e}")
+                return False
+        return True
+
+
+class BacktestEngine:
+    def __init__(self, config: BacktestConfig, policies: Optional[List[Any]] = None):
+        self.config = config
+        self.portfolio = Portfolio(config.initial_capital)
+        self.data_manager = DataManager(config.options_dir)
+        self.signal_engine = SignalEngine(config.index_file_path, config.entry_filters)
+        self.daily_records: List[Dict[str, Any]] = []
+
+        # Build unified SubStrategyRuntime list (1 element for standalone, N for composite)
+        self.sub_runtimes: List[SubStrategyRuntime] = []
+        if getattr(config, "sub_strategies", None):
+            for idx, sub_cfg in enumerate(config.sub_strategies):
+                sub_id = sub_cfg.id or f"sub_{idx + 1}"
+                normalized_sub = sub_cfg.model_copy(update={"id": sub_id}) if sub_cfg.id != sub_id else sub_cfg
+                self.sub_runtimes.append(
+                    SubStrategyRuntime(
+                        cfg=normalized_sub,
+                        index_file_path=config.index_file_path,
+                        explicit_policies=policies if idx == 0 else None,
+                    )
+                )
+        else:
+            single_sub_cfg = SubStrategyConfig(
+                id="main",
+                name="Main",
+                allocation_pct=1.0,
+                max_margin_usage_pct=config.max_margin_usage_pct,
+                activation_rules=[],
+                force_exit_on_deactivate=False,
+                legs=config.legs,
+                entry_filters=config.entry_filters,
+                exit_rules=config.exit_rules,
+                roll_rules=config.roll_rules,
+                sizing_mode=config.sizing_mode,
+                risk_pct=config.risk_pct,
+                policy_code=None if policies else getattr(config, "policy_code", None),
+            )
+            self.sub_runtimes.append(
+                SubStrategyRuntime(
+                    cfg=single_sub_cfg,
+                    index_file_path=config.index_file_path,
+                    explicit_policies=policies,
+                )
+            )
+
+        self.sub_runtime_map: Dict[str, SubStrategyRuntime] = {s.id: s for s in self.sub_runtimes}
+
+        # Expose primary runtime attributes on BacktestEngine for backwards compatibility
+        primary = self.sub_runtimes[0]
+        self.adjustment_policies = primary.adjustment_policies
+        self.sizing_policy = primary.sizing_policy
+        self.filter_policies = primary.filter_policies
+        self.parsed_exit_rules = primary.parsed_exit_rules
+        self.parsed_roll_rules = primary.parsed_roll_rules
+
+        # Precalculate technical indicators once for the union of all custom rules across all sub-strategies
+        all_rules: List[str] = []
+        for sub in self.sub_runtimes:
+            all_rules.extend(sub.collect_custom_rules())
+        self.signal_engine.precalculate_indicators(all_rules)
+        for sub in self.sub_runtimes:
+            sub.signal_engine.df_index = self.signal_engine.df_index
+
+    def _register_policy(self, p: Any):
+        """Registers a composable policy component on the primary sub-strategy."""
+        if self.sub_runtimes:
+            self.sub_runtimes[0].register_policy(p)
+            self.adjustment_policies = self.sub_runtimes[0].adjustment_policies
+            self.sizing_policy = self.sub_runtimes[0].sizing_policy
+            self.filter_policies = self.sub_runtimes[0].filter_policies
 
 
     def _get_trading_dates(self) -> List[date]:
@@ -91,6 +215,53 @@ class BacktestEngine:
         logger.info(f"Identified {len(trading_dates)} trading dates for the backtest.")
         return trading_dates
 
+    def _get_sub_runtime_for_trade(self, trade: Optional[Trade] = None) -> SubStrategyRuntime:
+        if trade is not None:
+            sid = getattr(trade, "strategy_id", "main")
+            if sid in self.sub_runtime_map:
+                return self.sub_runtime_map[sid]
+        return self.sub_runtimes[0]
+
+    def _check_margin_limits(
+        self,
+        sub: SubStrategyRuntime,
+        proposed_margin: float,
+        exclude_trade: Optional[Trade] = None,
+    ) -> Tuple[bool, str]:
+        """Validates both the sub-strategy margin budget and the global portfolio margin cap."""
+        current_equity = self.portfolio.get_total_equity()
+        spot_price = getattr(exclude_trade, "underlying_last", 0.0) if exclude_trade else 0.0
+        excluded_margin = (
+            exclude_trade.get_margin_requirement(self.config.margin_mode, spot_price)
+            if exclude_trade is not None
+            else 0.0
+        )
+
+        total_other_margin = self.portfolio.get_total_margin(self.config.margin_mode) - excluded_margin
+        global_limit = current_equity * self.config.max_margin_usage_pct
+
+        sub_other_margin = self.portfolio.get_sub_strategy_margin(self.config.margin_mode, sub.id) - (
+            excluded_margin if exclude_trade is not None and getattr(exclude_trade, "strategy_id", "main") == sub.id else 0.0
+        )
+        sub_cap_pct = (
+            sub.cfg.max_margin_usage_pct
+            if sub.cfg.max_margin_usage_pct is not None
+            else self.config.max_margin_usage_pct
+        )
+        sub_limit = current_equity * sub.cfg.allocation_pct * sub_cap_pct
+
+        if sub_other_margin + proposed_margin > sub_limit + 1e-6:
+            return (
+                False,
+                f"Sub-Strategy '{sub.name}' Margin Limit: Current ${sub_other_margin:,.2f} + Proposed ${proposed_margin:,.2f} > Sub-Limit ${sub_limit:,.2f}",
+            )
+        if total_other_margin + proposed_margin > global_limit + 1e-6:
+            return (
+                False,
+                f"Portfolio Margin Limit: Current ${total_other_margin:,.2f} + Proposed ${proposed_margin:,.2f} > Global Limit ${global_limit:,.2f}",
+            )
+        return True, ""
+
     def run(self) -> Tuple[List[Dict[str, Any]], List[Any]]:
         """
         Executes the EOD chronological backtest.
@@ -101,10 +272,11 @@ class BacktestEngine:
             logger.warning("No trading dates found in the specified range!")
             return [], []
 
-        # Generate entry signals
-        signal_dates = self.signal_engine.generate_entry_signals()
+        # Generate entry signals for each sub-strategy
+        for sub in self.sub_runtimes:
+            sub.signal_dates = sub.signal_engine.generate_entry_signals()
 
-        # Build indicator lookup for exits
+        # Build indicator lookup for exits & activation rules
         indicator_lookup = {}
         df_index = self.signal_engine.df_index
         if df_index is not None:
@@ -139,6 +311,8 @@ class BacktestEngine:
                 self._record_day_metrics(quote_date)
                 continue
 
+            spot_price_day = df_day["underlying_last"][0] if df_day.height > 0 else 0.0
+
             # ----------------------------------------------------
             # Step 1: Update & Evaluate Exits/Rolls on Active Trades
             # ----------------------------------------------------
@@ -160,6 +334,7 @@ class BacktestEngine:
 
             # Iterate on a copy of the list since we mutate the original list during exit_trade/roll_trade
             for trade in list(self.portfolio.active_trades):
+                sub = self._get_sub_runtime_for_trade(trade)
                 # Check for physical expiration (contracts expire at EOD)
                 if trade.get_dte(quote_date) <= 0:
                     spot_price = df_day["underlying_last"][0] if df_day.height > 0 else trade.underlying_last
@@ -175,12 +350,18 @@ class BacktestEngine:
 
                 trade.update_state(quote_date, df_day, chain_lookup=chain_lookup)
 
+                # Check regime deactivation force-exit if configured on the sub-strategy
+                if sub.cfg.force_exit_on_deactivate and not sub.is_active(quote_date, self.indicator_lookup, spot_price_day):
+                    logger.info(f"Closing trade {trade.id} ({sub.name}) on {quote_date} due to: Regime Deactivated")
+                    self.portfolio.exit_trade(trade, quote_date, slippage=self.config.slippage, reason="Regime Deactivated")
+                    continue
+
                 # Check composable adjustment policies first (if provided)
-                if self.adjustment_policies:
+                if sub.adjustment_policies:
                     market_ctx = self.indicator_lookup.get(quote_date, {}) if hasattr(self, "indicator_lookup") else {}
                     handled_by_policy = False
                     spot_price = df_day["underlying_last"][0] if df_day.height > 0 else trade.underlying_last
-                    for adj_policy in self.adjustment_policies:
+                    for adj_policy in sub.adjustment_policies:
                         actions = adj_policy.evaluate(trade, quote_date, df_day, market_ctx)
                         for action in actions:
                             from backtester.policies.base import (
@@ -207,14 +388,14 @@ class BacktestEngine:
                                     keep_expiration=action.keep_expiration,
                                     min_roll_premium=action.min_roll_premium
                                 )
-                                rolled_legs = self._construct_rolled_legs(trade, policy_roll_rule, quote_date, df_day, spot_price)
+                                rolled_legs = self._construct_rolled_legs(trade, policy_roll_rule, quote_date, df_day, spot_price, sub=sub)
                                 if rolled_legs is not None and policy_roll_rule.min_roll_premium is not None:
                                     if self._calculate_net_roll_credit(trade, rolled_legs) < policy_roll_rule.min_roll_premium:
                                         rolled_legs = None
 
                                 if rolled_legs is not None:
                                     reason = f"Policy Rolled ({action.reason})"
-                                    if self._try_execute_roll(trade, rolled_legs, quote_date, spot_price, reason):
+                                    if self._try_execute_roll(trade, rolled_legs, quote_date, spot_price, reason, sub=sub):
                                         handled_by_policy = True
                                         break
                             elif isinstance(action, CloseLegAction):
@@ -241,7 +422,7 @@ class BacktestEngine:
                                     contracts=action.contracts,
                                 )
                                 new_legs, _ = self._select_legs_for_entry(
-                                    quote_date, df_day, spot_price, [leg_cfg], force_contracts=action.contracts
+                                    quote_date, df_day, spot_price, [leg_cfg], force_contracts=action.contracts, sub=sub
                                 )
                                 if new_legs:
                                     nl = new_legs[0]
@@ -251,11 +432,17 @@ class BacktestEngine:
                                         nl.entry_price = max(0.0, nl.entry_price - self.config.slippage)
                                     nl.current_price = nl.entry_price
                                     candidate_legs = list(trade.legs) + [nl]
-                                    temp_trade = Trade(trade.id, quote_date, candidate_legs, underlying_last=spot_price)
+                                    temp_trade = Trade(
+                                        trade.id,
+                                        quote_date,
+                                        candidate_legs,
+                                        underlying_last=spot_price,
+                                        strategy_id=sub.id,
+                                        strategy_name=sub.name,
+                                    )
                                     proposed_margin = temp_trade.get_margin_requirement(self.config.margin_mode, spot_price)
-                                    current_trade_margin = trade.get_margin_requirement(self.config.margin_mode, spot_price)
-                                    other_margin = self.portfolio.get_total_margin(self.config.margin_mode) - current_trade_margin
-                                    if other_margin + proposed_margin <= self.portfolio.get_total_equity() * self.config.max_margin_usage_pct:
+                                    within_margin, _ = self._check_margin_limits(sub, proposed_margin, exclude_trade=trade)
+                                    if within_margin:
                                         self.portfolio.cash += (-nl.get_entry_value())
                                         trade.initial_net_premium += (-nl.get_entry_value())
                                         trade.legs.append(nl)
@@ -270,7 +457,7 @@ class BacktestEngine:
                                         contracts=old_leg.contracts,
                                     )
                                     new_legs, _ = self._select_legs_for_entry(
-                                        quote_date, df_day, spot_price, [leg_cfg], force_contracts=old_leg.contracts
+                                        quote_date, df_day, spot_price, [leg_cfg], force_contracts=old_leg.contracts, sub=sub
                                     )
                                     if new_legs:
                                         nl = new_legs[0]
@@ -293,12 +480,12 @@ class BacktestEngine:
                         continue
                 
                 # Check roll rules first
-                triggered_roll_rule = self._check_roll_rules(trade, quote_date, df_day)
+                triggered_roll_rule = self._check_roll_rules(trade, quote_date, df_day, sub=sub)
                 
                 if triggered_roll_rule is not None:
                     # Execute roll!
                     spot_price = df_day["underlying_last"][0] if df_day.height > 0 else 0.0
-                    rolled_legs = self._construct_rolled_legs(trade, triggered_roll_rule, quote_date, df_day, spot_price)
+                    rolled_legs = self._construct_rolled_legs(trade, triggered_roll_rule, quote_date, df_day, spot_price, sub=sub)
                     
                     if rolled_legs is not None and triggered_roll_rule.min_roll_premium is not None:
                         net_roll_credit = self._calculate_net_roll_credit(trade, rolled_legs)
@@ -311,7 +498,7 @@ class BacktestEngine:
 
                     if rolled_legs is not None:
                         reason = f"Rolled ({triggered_roll_rule.trigger_event} -> {triggered_roll_rule.roll_action})"
-                        if self._try_execute_roll(trade, rolled_legs, quote_date, spot_price, reason):
+                        if self._try_execute_roll(trade, rolled_legs, quote_date, spot_price, reason, sub=sub):
                             continue
                     else:
                         logger.warning(f"Roll rule {triggered_roll_rule.trigger_event} triggered for trade {trade.id} on {quote_date}, but could not find suitable options chain legs to roll.")
@@ -319,12 +506,12 @@ class BacktestEngine:
                 # If no roll occurred, check standard exit conditions
                 triggered = trade.check_exit_conditions(
                     quote_date=quote_date,
-                    profit_target_pct=self.config.exit_rules.profit_target_pct,
-                    stop_loss_pct=self.config.exit_rules.stop_loss_pct,
-                    dte_limit=self.config.exit_rules.dte_limit
+                    profit_target_pct=sub.cfg.exit_rules.profit_target_pct,
+                    stop_loss_pct=sub.cfg.exit_rules.stop_loss_pct,
+                    dte_limit=sub.cfg.exit_rules.dte_limit
                 )
                 
-                if not triggered and self.parsed_exit_rules:
+                if not triggered and sub.parsed_exit_rules:
                     # Build local namespace for evaluation
                     namespace = {}
                     # 1. Fetch indicators for today
@@ -361,7 +548,7 @@ class BacktestEngine:
                     namespace["loss_pct"] = loss_ratio * 100.0
 
                     # 4. Evaluate each parsed custom exit rule
-                    for original_rule, py_expr_str in self.parsed_exit_rules:
+                    for original_rule, py_expr_str in sub.parsed_exit_rules:
                         try:
                             val = eval(py_expr_str, {"__builtins__": {}, "abs": abs, "min": min, "max": max}, namespace)
                             if isinstance(val, tuple):
@@ -379,60 +566,77 @@ class BacktestEngine:
                     self.portfolio.exit_trade(trade, quote_date, self.config.slippage)
 
             # ----------------------------------------------------
-            # Step 2: Evaluate New Entries
+            # Step 2: Evaluate New Entries across Sub-Strategies
             # ----------------------------------------------------
-            allow_entry = (quote_date in signal_dates)
-            if allow_entry and self.filter_policies:
-                market_ctx = self.indicator_lookup.get(quote_date, {}) if hasattr(self, "indicator_lookup") else {}
-                for f_pol in self.filter_policies:
-                    if not f_pol.allow_entry(quote_date, market_ctx):
-                        allow_entry = False
-                        break
+            for sub in self.sub_runtimes:
+                if not sub.cfg.legs:
+                    continue
+                if not sub.is_active(quote_date, self.indicator_lookup, spot_price_day):
+                    continue
+                allow_entry = quote_date in sub.signal_dates
+                if allow_entry and sub.filter_policies:
+                    market_ctx = self.indicator_lookup.get(quote_date, {}) if hasattr(self, "indicator_lookup") else {}
+                    for f_pol in sub.filter_policies:
+                        if not f_pol.allow_entry(quote_date, market_ctx):
+                            allow_entry = False
+                            break
 
-            if allow_entry:
-                spot_price = df_day["underlying_last"][0] if df_day.height > 0 else 0.0
-                selected_legs, allocation_exceeded = self._select_legs_for_entry(
-                    quote_date, df_day, spot_price, self.config.legs
-                )
-                if selected_legs is not None:
-                    # Minimum Entry Premium check (points per contract after slippage)
-                    if self.config.entry_filters.min_entry_premium is not None:
-                        net_prem_after_slippage = 0.0
-                        for leg in selected_legs:
-                            if leg.action == "BUY":
-                                net_prem_after_slippage -= (leg.entry_price + self.config.slippage)
-                            else:
-                                net_prem_after_slippage += max(0.0, leg.entry_price - self.config.slippage)
-                        
-                        if net_prem_after_slippage < self.config.entry_filters.min_entry_premium:
-                            logger.info(
-                                f"Skipping trade on {quote_date} due to minimum premium constraint: "
-                                f"Premium {net_prem_after_slippage:.2f} < Min {self.config.entry_filters.min_entry_premium:.2f}"
-                            )
-                            continue
+                if allow_entry:
+                    spot_price = df_day["underlying_last"][0] if df_day.height > 0 else 0.0
+                    selected_legs, allocation_exceeded = self._select_legs_for_entry(
+                        quote_date, df_day, spot_price, sub.cfg.legs, sub=sub
+                    )
+                    if selected_legs is not None:
+                        # Minimum Entry Premium check (points per contract after slippage)
+                        if sub.cfg.entry_filters.min_entry_premium is not None:
+                            net_prem_after_slippage = 0.0
+                            for leg in selected_legs:
+                                if leg.action == "BUY":
+                                    net_prem_after_slippage -= (leg.entry_price + self.config.slippage)
+                                else:
+                                    net_prem_after_slippage += max(0.0, leg.entry_price - self.config.slippage)
+                            
+                            if net_prem_after_slippage < sub.cfg.entry_filters.min_entry_premium:
+                                logger.info(
+                                    f"Skipping trade on {quote_date} ({sub.name}) due to minimum premium constraint: "
+                                    f"Premium {net_prem_after_slippage:.2f} < Min {sub.cfg.entry_filters.min_entry_premium:.2f}"
+                                )
+                                continue
 
-                    # Estimate proposed margin of this trade
-                    trade_idx = len(self.portfolio.active_trades) + len(self.portfolio.closed_trades) + 1
-                    trade_id = f"T_{quote_date.strftime('%Y%m%d')}_{trade_idx}"
-                    temp_trade = Trade(trade_id, quote_date, selected_legs, underlying_last=spot_price, allocation_exceeded=allocation_exceeded)
-                    proposed_margin = temp_trade.get_margin_requirement(self.config.margin_mode, spot_price)
-                    
-                    # Margin Enforcement Check
-                    current_margin = self.portfolio.get_total_margin(self.config.margin_mode)
-                    current_equity = self.portfolio.get_total_equity()
-                    
-                    if current_margin + proposed_margin <= current_equity * self.config.max_margin_usage_pct:
-                        # Enter trade
-                        logger.info(f"Opening trade {trade_id} on {quote_date} with {len(selected_legs)} legs (contracts={selected_legs[0].contracts}).")
-                        self.portfolio.enter_trade(trade_id, quote_date, selected_legs, self.config.slippage, underlying_last=spot_price, allocation_exceeded=allocation_exceeded)
-                    else:
-                        logger.warning(
-                            f"Skipping trade {trade_id} on {quote_date} due to margin limit: "
-                            f"Current Margin: ${current_margin:,.2f}, Proposed: ${proposed_margin:,.2f}, "
-                            f"Limit: ${current_equity * self.config.max_margin_usage_pct:,.2f}"
+                        # Estimate proposed margin of this trade
+                        trade_idx = len(self.portfolio.active_trades) + len(self.portfolio.closed_trades) + 1
+                        trade_id = f"T_{quote_date.strftime('%Y%m%d')}_{trade_idx}"
+                        temp_trade = Trade(
+                            trade_id,
+                            quote_date,
+                            selected_legs,
+                            underlying_last=spot_price,
+                            allocation_exceeded=allocation_exceeded,
+                            strategy_id=sub.id,
+                            strategy_name=sub.name,
                         )
-                else:
-                    logger.debug(f"Entry signal on {quote_date} but leg selection failed or is incomplete.")
+                        proposed_margin = temp_trade.get_margin_requirement(self.config.margin_mode, spot_price)
+                        
+                        # Two-tier Margin Enforcement Check (Sub-Strategy budget + Portfolio global limit)
+                        within_margin, margin_msg = self._check_margin_limits(sub, proposed_margin)
+                        if within_margin:
+                            logger.info(
+                                f"Opening trade {trade_id} ({sub.name}) on {quote_date} with {len(selected_legs)} legs (contracts={selected_legs[0].contracts})."
+                            )
+                            self.portfolio.enter_trade(
+                                trade_id,
+                                quote_date,
+                                selected_legs,
+                                self.config.slippage,
+                                underlying_last=spot_price,
+                                allocation_exceeded=allocation_exceeded,
+                                strategy_id=sub.id,
+                                strategy_name=sub.name,
+                            )
+                        else:
+                            logger.warning(f"Skipping trade {trade_id} on {quote_date} due to margin limit ({margin_msg})")
+                    else:
+                        logger.debug(f"Entry signal on {quote_date} ({sub.name}) but leg selection failed or is incomplete.")
  
             # ----------------------------------------------------
             # Step 3: Record Daily Portfolio Metrics
@@ -471,18 +675,25 @@ class BacktestEngine:
         quote_date: date,
         spot_price: float,
         reason: str,
+        sub: Optional[SubStrategyRuntime] = None,
     ) -> bool:
         """Validates margin constraints for a proposed roll and executes `portfolio.roll_trade` if within limits."""
+        sub = sub or self._get_sub_runtime_for_trade(trade)
         trade_idx = len(self.portfolio.active_trades) + len(self.portfolio.closed_trades) + 1
         new_trade_id = f"T_{quote_date.strftime('%Y%m%d')}_{trade_idx}"
-        temp_trade = Trade(new_trade_id, quote_date, rolled_legs, underlying_last=spot_price)
+        temp_trade = Trade(
+            new_trade_id,
+            quote_date,
+            rolled_legs,
+            underlying_last=spot_price,
+            strategy_id=sub.id,
+            strategy_name=sub.name,
+        )
         proposed_margin = temp_trade.get_margin_requirement(self.config.margin_mode, spot_price)
-        current_trade_margin = trade.get_margin_requirement(self.config.margin_mode, spot_price)
-        other_margin = self.portfolio.get_total_margin(self.config.margin_mode) - current_trade_margin
-        current_equity = self.portfolio.get_total_equity()
+        within_margin, margin_msg = self._check_margin_limits(sub, proposed_margin, exclude_trade=trade)
 
-        if other_margin + proposed_margin <= current_equity * self.config.max_margin_usage_pct:
-            logger.info(f"Rolling trade {trade.id} on {quote_date} to {new_trade_id} ({reason}).")
+        if within_margin:
+            logger.info(f"Rolling trade {trade.id} ({sub.name}) on {quote_date} to {new_trade_id} ({reason}).")
             self.portfolio.roll_trade(
                 trade=trade,
                 quote_date=quote_date,
@@ -495,11 +706,7 @@ class BacktestEngine:
             )
             return True
 
-        logger.warning(
-            f"Skipping roll of trade {trade.id} on {quote_date} due to margin limit: "
-            f"Other Margin: ${other_margin:,.2f}, Proposed: ${proposed_margin:,.2f}, "
-            f"Limit: ${current_equity * self.config.max_margin_usage_pct:,.2f}"
-        )
+        logger.warning(f"Skipping roll of trade {trade.id} on {quote_date} due to margin limit ({margin_msg})")
         return False
 
     @staticmethod
@@ -526,11 +733,21 @@ class BacktestEngine:
                     return max(put_w, call_w)
         return None
 
-    def _select_legs_for_entry(self, quote_date: date, df_day: pl.DataFrame, spot_price: float, legs_cfg: List[LegConfig], force_contracts: Optional[int] = None, force_expiration: Optional[date] = None) -> Tuple[Optional[List[Leg]], bool]:
+    def _select_legs_for_entry(
+        self,
+        quote_date: date,
+        df_day: pl.DataFrame,
+        spot_price: float,
+        legs_cfg: List[LegConfig],
+        force_contracts: Optional[int] = None,
+        force_expiration: Optional[date] = None,
+        sub: Optional[SubStrategyRuntime] = None,
+    ) -> Tuple[Optional[List[Leg]], bool]:
         """
         Filters and selects the option legs for entry.
         Returns a tuple of (selected_legs, allocation_exceeded).
         """
+        sub = sub or self.sub_runtimes[0]
         selected_legs_data = []
         leg_matching_failed = False
         
@@ -659,19 +876,25 @@ class BacktestEngine:
 
         # Resolve contracts count
         allocation_exceeded = False
+        sizing_policy = sub.sizing_policy if sub.sizing_policy is not None else (self.sizing_policy if sub == self.sub_runtimes[0] else None)
         if force_contracts is not None:
             contracts = force_contracts
-        elif self.sizing_policy is not None:
+        elif sizing_policy is not None:
             spread_width = self._get_defined_spread_width(selected_legs_data)
             if spread_width is not None:
                 risk_per_contract = spread_width * 100.0
             else:
                 risk_per_contract = 100.0 * spot_price * 0.10
-            setup = {"risk_per_contract": risk_per_contract, "spot_price": spot_price}
+            setup = {
+                "risk_per_contract": risk_per_contract,
+                "spot_price": spot_price,
+                "allocation_pct": sub.cfg.allocation_pct,
+                "allocated_equity": self.portfolio.get_total_equity() * sub.cfg.allocation_pct,
+            }
             market_data = self.indicator_lookup.get(quote_date, {}) if hasattr(self, "indicator_lookup") else {}
-            contracts = self.sizing_policy.calculate_contracts(self.portfolio, setup, market_data)
+            contracts = sizing_policy.calculate_contracts(self.portfolio, setup, market_data)
             contracts = max(1, contracts)
-        elif self.config.sizing_mode == "RISK_PCT":
+        elif sub.cfg.sizing_mode == "RISK_PCT":
             spread_width = self._get_defined_spread_width(selected_legs_data)
             if spread_width is not None:
                 risk_per_contract = spread_width * 100.0
@@ -701,7 +924,8 @@ class BacktestEngine:
                                 risk_per_contract += naked * 100.0
                                 
             if risk_per_contract > 0.0:
-                raw_contracts = self.portfolio.get_total_equity() * self.config.risk_pct / risk_per_contract
+                allocated_equity = self.portfolio.get_total_equity() * sub.cfg.allocation_pct
+                raw_contracts = allocated_equity * sub.cfg.risk_pct / risk_per_contract
                 contracts = int(raw_contracts)
                 if contracts < 1:
                     allocation_exceeded = True
@@ -709,7 +933,7 @@ class BacktestEngine:
             else:
                 contracts = 1
         else:
-            contracts = None  # Use each leg's static contracts count
+            contracts = sub.cfg.fixed_contracts if getattr(sub.cfg, "fixed_contracts", None) else None  # Use each leg's static contracts count
             
         # Create actual Leg objects
         selected_legs = []
@@ -736,11 +960,12 @@ class BacktestEngine:
 
         return selected_legs, allocation_exceeded
 
-    def _check_roll_rules(self, trade: Trade, quote_date: date, df_day: pl.DataFrame) -> Optional[Any]:
+    def _check_roll_rules(self, trade: Trade, quote_date: date, df_day: pl.DataFrame, sub: Optional[SubStrategyRuntime] = None) -> Optional[Any]:
         """
         Evaluates roll rules for a trade. Returns the triggered RollRule, or None.
         """
-        roll_rules = getattr(self.config, "roll_rules", [])
+        sub = sub or self._get_sub_runtime_for_trade(trade)
+        roll_rules = getattr(sub.cfg, "roll_rules", [])
         if not roll_rules:
             return None
 
@@ -810,7 +1035,7 @@ class BacktestEngine:
                 namespace["loss_pct"] = loss_ratio * 100.0
 
                 # Find the py_expr_str in parsed_roll_rules
-                for orig_rule, py_expr_str, r_obj in self.parsed_roll_rules:
+                for orig_rule, py_expr_str, r_obj in sub.parsed_roll_rules:
                     if r_obj == rule:
                         try:
                             val = eval(py_expr_str, {"__builtins__": {}, "abs": abs, "min": min, "max": max}, namespace)
@@ -837,12 +1062,22 @@ class BacktestEngine:
 
         return None
 
-    def _construct_rolled_legs(self, trade: Trade, rule: Any, quote_date: date, df_day: pl.DataFrame, spot_price: float) -> Optional[List[Leg]]:
+    def _construct_rolled_legs(
+        self,
+        trade: Trade,
+        rule: Any,
+        quote_date: date,
+        df_day: pl.DataFrame,
+        spot_price: float,
+        sub: Optional[SubStrategyRuntime] = None,
+    ) -> Optional[List[Leg]]:
         """
         Constructs the new legs for the rolled trade based on the roll action.
         """
+        sub = sub or self._get_sub_runtime_for_trade(trade)
+        sub_legs = sub.cfg.legs or self.config.legs
         # Determine target DTE: default to the original target_dte of the first leg or config if not specified
-        target_dte = rule.target_dte if rule.target_dte is not None else self.config.legs[0].target_dte
+        target_dte = rule.target_dte if rule.target_dte is not None else (sub_legs[0].target_dte if sub_legs else 30)
         
         if rule.roll_action == "RECENTER":
             # Recenter: use original strategy config but override target_dte and/or target_delta/strike_offset if specified in the rule.
@@ -850,13 +1085,13 @@ class BacktestEngine:
             
             # Find the anchor leg's original target delta
             anchor_orig_delta = None
-            for leg_cfg in self.config.legs:
+            for leg_cfg in sub_legs:
                 if leg_cfg.target_delta is not None:
                     anchor_orig_delta = leg_cfg.target_delta
                     break
             
             is_first_delta_leg = True
-            for leg_cfg in self.config.legs:
+            for leg_cfg in sub_legs:
                 new_kwargs = leg_cfg.model_dump()
                 if rule.target_dte is not None:
                     new_kwargs["target_dte"] = rule.target_dte
@@ -876,7 +1111,9 @@ class BacktestEngine:
             # Select new legs using our helper, forcing the exact contract size of the original trade's first leg to keep position size consistent
             force_sz = trade.legs[0].contracts if trade.legs else 1
             force_exp = trade.legs[0].expire_date if getattr(rule, "keep_expiration", False) and trade.legs else None
-            new_legs, _ = self._select_legs_for_entry(quote_date, df_day, spot_price, modified_legs_cfg, force_contracts=force_sz, force_expiration=force_exp)
+            new_legs, _ = self._select_legs_for_entry(
+                quote_date, df_day, spot_price, modified_legs_cfg, force_contracts=force_sz, force_expiration=force_exp, sub=sub
+            )
             return new_legs
 
         elif rule.roll_action == "ROLL_OUT":
@@ -975,7 +1212,7 @@ class BacktestEngine:
             # Resolve roll target delta
             roll_target_delta = rule.target_delta
             if roll_target_delta is None:
-                for leg_cfg in self.config.legs:
+                for leg_cfg in sub_legs:
                     if leg_cfg.action == "SELL" and leg_cfg.target_delta is not None:
                         roll_target_delta = leg_cfg.target_delta
                         break
@@ -1026,9 +1263,9 @@ class BacktestEngine:
 
                             if long_leg is not None:
                                 # Check if the long leg was originally defined by target_delta
-                                if len(self.config.legs) > 1 and self.config.legs[1].target_delta is not None:
-                                    anchor_orig = abs(self.config.legs[0].target_delta)
-                                    long_orig = abs(self.config.legs[1].target_delta)
+                                if len(sub_legs) > 1 and sub_legs[1].target_delta is not None:
+                                    anchor_orig = abs(sub_legs[0].target_delta)
+                                    long_orig = abs(sub_legs[1].target_delta)
                                     delta_diff = anchor_orig - long_orig
                                     
                                     short_delta_val = abs(short_row.get("delta") or 0.0)

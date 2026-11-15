@@ -25,6 +25,7 @@ VALID_CHAT_PARAM_KEYS = {
     "start_date", "end_date", "slippage", "sharpe_frequency",
     "close_open_trades_on_end", "symbol", "policy_code",
     "fixed_contracts", "strategy_name",
+    "sub_strategies", "allocation_pct", "activation_rules", "force_exit_on_deactivate", "source_run_id",
 }
 
 
@@ -39,21 +40,31 @@ def infer_domains_from_changes(
     touched = set()
     changes = suggested_changes or {}
 
-    for k in changes.keys():
-        kl = k.lower()
-        if kl in ("legs", "target_dte", "target_delta", "strike_offset"):
-            touched.add("01_setup_and_legs")
-        elif kl in (
-            "entry_filters", "weekdays", "custom_entry_rules", "min_entry_premium",
-            "sma_period", "atr_period", "distance_to_sma_atr_min", "distance_to_sma_atr_max",
-        ):
-            touched.add("02_entry_and_filters")
-        elif kl in ("exit_rules", "roll_rules", "profit_target_pct", "stop_loss_pct", "dte_limit", "custom_exit_rules"):
-            touched.add("03_exit_and_rolling")
-        elif kl in ("sizing_mode", "risk_pct", "margin_mode", "max_margin_usage_pct", "slippage", "initial_capital"):
-            touched.add("04_sizing_and_risk")
-        elif kl in ("policy_code",):
-            touched.add("06_custom_policy")
+    def _scan_keys(d: Dict[str, Any]):
+        for k, val in d.items():
+            kl = k.lower()
+            if kl in ("legs", "target_dte", "target_delta", "strike_offset"):
+                touched.add("01_setup_and_legs")
+            elif kl in (
+                "entry_filters", "weekdays", "custom_entry_rules", "min_entry_premium",
+                "sma_period", "atr_period", "distance_to_sma_atr_min", "distance_to_sma_atr_max",
+            ):
+                touched.add("02_entry_and_filters")
+            elif kl in ("exit_rules", "roll_rules", "profit_target_pct", "stop_loss_pct", "dte_limit", "custom_exit_rules"):
+                touched.add("03_exit_and_rolling")
+            elif kl in ("sizing_mode", "risk_pct", "margin_mode", "max_margin_usage_pct", "slippage", "initial_capital", "allocation_pct"):
+                touched.add("04_sizing_and_risk")
+            elif kl in ("activation_rules", "force_exit_on_deactivate"):
+                touched.add("05_regime_and_stress")
+            elif kl in ("sub_strategies",) and isinstance(val, list):
+                touched.add("05_regime_and_stress")
+                for sub_item in val:
+                    if isinstance(sub_item, dict):
+                        _scan_keys(sub_item)
+            elif kl in ("policy_code",):
+                touched.add("06_custom_policy")
+
+    _scan_keys(changes)
 
     if policy_code:
         touched.add("06_custom_policy")
@@ -135,6 +146,43 @@ def apply_config_overrides(
                         new_legs[1]["strike_offset"] = -offset_mag if opt_type == "P" else offset_mag
                         new_legs[1]["target_delta"] = None
             active_cfg_dict["legs"] = new_legs
+        elif k == "sub_strategies" and isinstance(v, list):
+            existing_subs = list(active_cfg_dict.get("sub_strategies") or [])
+            existing_by_id = {
+                str(s.get("id")): s
+                for s in existing_subs
+                if isinstance(s, dict) and s.get("id")
+            }
+            new_subs = []
+            matched_ids = set()
+            for idx, sub_ov in enumerate(v):
+                if not isinstance(sub_ov, dict):
+                    continue
+                sub_id = str(sub_ov.get("id") or f"sub_{idx + 1}")
+                base_sub = existing_by_id.get(sub_id)
+                if base_sub is None and idx < len(existing_subs) and not sub_ov.get("legs") and not sub_ov.get("source_run_id"):
+                    base_sub = existing_subs[idx]
+                    sub_id = str(base_sub.get("id") or sub_id)
+                matched_ids.add(sub_id)
+                merged_sub = apply_config_overrides(base_sub or {}, sub_ov)
+                merged_sub["id"] = sub_id
+                if not merged_sub.get("name"):
+                    merged_sub["name"] = f"Strategie {idx + 1}"
+                new_subs.append(merged_sub)
+
+            # If override was a partial patch of existing IDs (e.g. mutating 1 sub-strategy out of 2), preserve untouched slots
+            if (
+                existing_subs
+                and len(new_subs) < len(existing_subs)
+                and all(s.get("id") in existing_by_id for s in new_subs)
+            ):
+                patched_by_id = {s["id"]: s for s in new_subs}
+                active_cfg_dict["sub_strategies"] = [
+                    patched_by_id.get(str(es.get("id")), copy.deepcopy(es))
+                    for es in existing_subs
+                ]
+            else:
+                active_cfg_dict["sub_strategies"] = new_subs
         elif k == "policy_code":
             if v:
                 active_cfg_dict["policy_code"] = v
@@ -150,12 +198,37 @@ def apply_config_overrides(
     return active_cfg_dict
 
 
-def prepare_clean_config(raw_cfg: Dict[str, Any], valid_keys: set) -> Dict[str, Any]:
+def _sanitize_legs_list(raw_legs: List[Any]) -> List[Any]:
+    clean_legs = []
+    for idx, leg in enumerate(raw_legs or []):
+        if isinstance(leg, dict):
+            l_copy = dict(leg)
+            mode = l_copy.pop("mode", None)
+            if idx == 0:
+                l_copy["target_delta"] = l_copy.get("target_delta") or 0.20
+                l_copy["strike_offset"] = None
+            else:
+                if mode == "OFFSET" or (l_copy.get("strike_offset") is not None and mode != "DELTA"):
+                    l_copy["target_delta"] = None
+                    if l_copy.get("strike_offset") is None:
+                        l_copy["strike_offset"] = -25.0 if l_copy.get("option_type") == "P" else 25.0
+                else:
+                    l_copy["strike_offset"] = None
+                    l_copy["target_delta"] = l_copy.get("target_delta") or 0.20
+            if not l_copy.get("contracts") or l_copy.get("contracts") < 1:
+                l_copy["contracts"] = 1
+            clean_legs.append(l_copy)
+        else:
+            clean_legs.append(leg)
+    return clean_legs
+
+
+def prepare_clean_config(raw_cfg: Dict[str, Any], valid_keys: set, exp_store: Optional[Any] = None) -> Dict[str, Any]:
     """
     Sanitizes and normalizes configuration dict for BacktestConfig:
     - Resolves relative file paths (index_file_path, options_dir)
     - Auto-downloads missing index OHLC data if necessary
-    - Sanitizes option legs (removes mode, resolves conflicting delta/offset)
+    - Sanitizes option legs & sub_strategies (including hydrating source_run_id templates)
     """
     cfg = copy.deepcopy(raw_cfg)
 
@@ -176,29 +249,43 @@ def prepare_clean_config(raw_cfg: Dict[str, Any], valid_keys: set) -> Dict[str, 
     if resolved_opt:
         cfg["options_dir"] = resolved_opt
 
-    raw_legs = cfg.get("legs", [])
-    clean_legs = []
-    for idx, leg in enumerate(raw_legs):
-        if isinstance(leg, dict):
-            l_copy = dict(leg)
-            mode = l_copy.pop("mode", None)
-            if idx == 0:
-                l_copy["target_delta"] = l_copy.get("target_delta") or 0.20
-                l_copy["strike_offset"] = None
-            else:
-                if mode == "OFFSET" or (l_copy.get("strike_offset") is not None and mode != "DELTA"):
-                    l_copy["target_delta"] = None
-                    if l_copy.get("strike_offset") is None:
-                        l_copy["strike_offset"] = -25.0 if l_copy.get("option_type") == "P" else 25.0
-                else:
-                    l_copy["strike_offset"] = None
-                    l_copy["target_delta"] = l_copy.get("target_delta") or 0.20
-            if not l_copy.get("contracts") or l_copy.get("contracts") < 1:
-                l_copy["contracts"] = 1
-            clean_legs.append(l_copy)
-        else:
-            clean_legs.append(leg)
-    cfg["legs"] = clean_legs
+    cfg["legs"] = _sanitize_legs_list(cfg.get("legs", []))
+
+    raw_subs = cfg.get("sub_strategies") or []
+    if isinstance(raw_subs, list) and raw_subs:
+        clean_subs = []
+        for idx, sub in enumerate(raw_subs):
+            s_dict = dict(sub) if isinstance(sub, dict) else (sub.model_dump() if hasattr(sub, "model_dump") else {})
+            src_id = s_dict.get("source_run_id")
+            if src_id and not s_dict.get("legs"):
+                try:
+                    if exp_store is None:
+                        from backtester.experiment_store import ExperimentStore
+                        exp_store = ExperimentStore()
+                    src_cfg = exp_store.get_run_config_by_id(int(src_id))
+                    if src_cfg:
+                        template_fields = {
+                            k: v for k, v in src_cfg.items()
+                            if k in ("legs", "entry_filters", "exit_rules", "roll_rules", "sizing_mode", "risk_pct", "fixed_contracts", "policy_code")
+                        }
+                        if not s_dict.get("name") and src_cfg.get("strategy_name"):
+                            template_fields["name"] = src_cfg["strategy_name"]
+                        s_patch = {k: v for k, v in s_dict.items() if k != "legs" or v}
+                        s_dict = apply_config_overrides(template_fields, s_patch)
+                except Exception as hyd_err:
+                    logger.warning(f"Could not hydrate sub_strategy source_run_id={src_id}: {hyd_err}")
+
+            s_dict["id"] = str(s_dict.get("id") or f"sub_{idx + 1}")
+            s_dict["name"] = str(s_dict.get("name") or f"Strategie {idx + 1}")
+            s_dict["legs"] = _sanitize_legs_list(s_dict.get("legs") or cfg["legs"])
+            if "sizing_mode" not in s_dict or not s_dict["sizing_mode"]:
+                s_dict["sizing_mode"] = cfg.get("sizing_mode", "STATIC")
+            if "risk_pct" not in s_dict or s_dict["risk_pct"] is None:
+                s_dict["risk_pct"] = cfg.get("risk_pct", 0.01)
+            clean_subs.append(s_dict)
+        cfg["sub_strategies"] = clean_subs
+        if not cfg["legs"] and clean_subs and clean_subs[0].get("legs"):
+            cfg["legs"] = copy.deepcopy(clean_subs[0]["legs"])
 
     return {k: v for k, v in cfg.items() if k in valid_keys}
 

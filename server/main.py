@@ -122,16 +122,43 @@ def health():
     }
 
 def _prepare_backtest_config(config: BacktestConfig) -> BacktestConfig:
-    """Resolves relative data paths against REPO_ROOT and ensures OHLC index history is synced."""
+    """Resolves relative data paths against REPO_ROOT, hydrates source_run_id templates, and ensures OHLC index history is synced."""
     idx_path, opt_dir = resolve_relative_data_paths(
         config.index_file_path,
         config.options_dir,
         repo_root=REPO_ROOT,
     )
+    cfg_dict = config.model_dump()
+    changed = False
     if idx_path != config.index_file_path or opt_dir != config.options_dir:
-        cfg_dict = config.model_dump()
         cfg_dict["index_file_path"] = idx_path
         cfg_dict["options_dir"] = opt_dir
+        changed = True
+
+    raw_subs = cfg_dict.get("sub_strategies") or []
+    for idx, s in enumerate(raw_subs):
+        src_id = s.get("source_run_id")
+        if src_id and not s.get("legs"):
+            src_cfg = store.get_run_config_by_id(int(src_id))
+            if src_cfg and src_cfg.get("legs"):
+                s["legs"] = src_cfg["legs"]
+                if not s.get("entry_filters") or s["entry_filters"] == {}:
+                    s["entry_filters"] = src_cfg.get("entry_filters", {})
+                if not s.get("exit_rules") or s["exit_rules"] == {}:
+                    s["exit_rules"] = src_cfg.get("exit_rules", {})
+                if not s.get("roll_rules"):
+                    s["roll_rules"] = src_cfg.get("roll_rules", [])
+                if s.get("sizing_mode") is None and src_cfg.get("sizing_mode"):
+                    s["sizing_mode"] = src_cfg["sizing_mode"]
+                if s.get("risk_pct") is None and src_cfg.get("risk_pct") is not None:
+                    s["risk_pct"] = src_cfg["risk_pct"]
+                if not s.get("policy_code") and src_cfg.get("policy_code"):
+                    s["policy_code"] = src_cfg["policy_code"]
+                if s.get("name") in (None, "", f"Strategie {idx + 1}", f"Strategy {idx + 1}") and src_cfg.get("strategy_name"):
+                    s["name"] = src_cfg["strategy_name"]
+                changed = True
+
+    if changed:
         config = BacktestConfig(**cfg_dict)
 
     ensure_index_ohlc_synced(config, data_service=data_service)
@@ -186,6 +213,8 @@ def _serialize_trade_summary(trade: Any) -> Dict[str, Any]:
         "exit_reason": getattr(trade, "exit_reason", ""),
         "rolled_from": getattr(trade, "rolled_from", None),
         "rolled_to": getattr(trade, "rolled_to", None),
+        "strategy_id": getattr(trade, "strategy_id", "main"),
+        "strategy_name": getattr(trade, "strategy_name", "Main"),
         "legs": legs_summary,
     }
 
@@ -249,13 +278,22 @@ def run_backtest(config: BacktestConfig):
                             return f"{l.action} {l.option_type} (Offset {offset_val})"
                         return f"{l.action} {l.option_type} (Delta {l.target_delta})"
 
-                    legs_summary = " / ".join([_format_leg(l) for l in config.legs])
-                    hypo_text = f"{symbol} {legs_summary}"
+                    if len(config.sub_strategies) > 1:
+                        sub_labels = [f"{s.name} ({int(round(s.allocation_pct * 100))}%)" for s in config.sub_strategies]
+                        hypo_text = f"{symbol} Composite: {' + '.join(sub_labels)}"
+                    else:
+                        active_legs = config.sub_strategies[0].legs if config.sub_strategies else config.legs
+                        legs_summary = " / ".join([_format_leg(l) for l in active_legs])
+                        hypo_text = f"{symbol} {legs_summary}"
                     rationale_parts = [
                         f"{config.start_date} bis {config.end_date}",
                         f"Sizing: {config.sizing_mode} ({(config.risk_pct*100):.1f}%)",
                         f"Margin: {config.margin_mode} (Max {(config.max_margin_usage_pct*100):.0f}%)"
                     ]
+                    if len(config.sub_strategies) > 1:
+                        for s in config.sub_strategies:
+                            act_str = f", Regime: {'; '.join(s.activation_rules)}" if s.activation_rules else ""
+                            rationale_parts.append(f"[{s.name}: {int(round(s.allocation_pct*100))}%{act_str}]")
                     if config.entry_filters.custom_entry_rules:
                         rationale_parts.append(f"Entries: {'; '.join(config.entry_filters.custom_entry_rules)}")
                     if config.exit_rules.custom_exit_rules:
