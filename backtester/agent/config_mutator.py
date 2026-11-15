@@ -94,15 +94,15 @@ def apply_config_overrides(
     active_cfg_dict = copy.deepcopy(base_cfg_dict)
     for k, v in (overrides or {}).items():
         if k == "entry_filters" and isinstance(v, dict):
-            merged_ef = dict(active_cfg_dict.get("entry_filters", {}))
+            merged_ef = dict(active_cfg_dict.get("entry_filters") or {})
             merged_ef.update(v)
             active_cfg_dict["entry_filters"] = merged_ef
         elif k == "exit_rules" and isinstance(v, dict):
-            merged_er = dict(active_cfg_dict.get("exit_rules", {}))
+            merged_er = dict(active_cfg_dict.get("exit_rules") or {})
             merged_er.update(v)
             active_cfg_dict["exit_rules"] = merged_er
         elif k in ("profit_target_pct", "stop_loss_pct", "dte_limit", "custom_exit_rules"):
-            merged_er = dict(active_cfg_dict.get("exit_rules", {}))
+            merged_er = dict(active_cfg_dict.get("exit_rules") or {})
             merged_er[k] = v
             active_cfg_dict["exit_rules"] = merged_er
         elif k in (
@@ -122,7 +122,7 @@ def apply_config_overrides(
             "require_signal_reset",
             "min_spot_move_pct_since_last_entry",
         ):
-            merged_ef = dict(active_cfg_dict.get("entry_filters", {}))
+            merged_ef = dict(active_cfg_dict.get("entry_filters") or {})
             merged_ef[k] = v
             active_cfg_dict["entry_filters"] = merged_ef
         elif k == "legs" and isinstance(v, list):
@@ -263,6 +263,9 @@ def prepare_clean_config(raw_cfg: Dict[str, Any], valid_keys: set, exp_store: Op
         cfg["options_dir"] = resolved_opt
 
     cfg["legs"] = _sanitize_legs_list(cfg.get("legs", []))
+    cfg["entry_filters"] = cfg.get("entry_filters") or {}
+    cfg["exit_rules"] = cfg.get("exit_rules") or {}
+    cfg["roll_rules"] = list(cfg.get("roll_rules") or [])
 
     raw_subs = cfg.get("sub_strategies") or []
     if isinstance(raw_subs, list) and raw_subs:
@@ -291,6 +294,10 @@ def prepare_clean_config(raw_cfg: Dict[str, Any], valid_keys: set, exp_store: Op
             s_dict["id"] = str(s_dict.get("id") or f"sub_{idx + 1}")
             s_dict["name"] = str(s_dict.get("name") or f"Strategie {idx + 1}")
             s_dict["legs"] = _sanitize_legs_list(s_dict.get("legs") or cfg["legs"])
+            s_dict["entry_filters"] = s_dict.get("entry_filters") or {}
+            s_dict["exit_rules"] = s_dict.get("exit_rules") or {}
+            s_dict["activation_rules"] = list(s_dict.get("activation_rules") or [])
+            s_dict["roll_rules"] = list(s_dict.get("roll_rules") or [])
             if "sizing_mode" not in s_dict or not s_dict["sizing_mode"]:
                 s_dict["sizing_mode"] = cfg.get("sizing_mode", "STATIC")
             if "risk_pct" not in s_dict or s_dict["risk_pct"] is None:

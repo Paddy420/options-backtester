@@ -847,7 +847,7 @@ class LabRunManager:
         base_cfg = req.get("base_config", {})
         max_iters = min(max(int(req.get("max_iterations", 3)), 1), 20)
         include_baseline = bool(req.get("include_baseline", True))
-        focus_areas = req.get("focus_areas", ["deltas", "dte", "exit_rules"])
+        focus_areas = req.get("focus_areas") or ["deltas", "dte", "exit_rules"]
 
         with self._lock:
             if self._current_job and self._current_job.get("status") == "RUNNING":
