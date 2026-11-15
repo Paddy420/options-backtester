@@ -318,6 +318,92 @@
 	let activeSubStrategyIndex = $state<number>(0);
 	let addSubStrategySelectValue = $state<string>('');
 	let slotTemplateSelectValue = $state<string>('');
+	let slotAllocInput = $state<string>('100');
+	let slotMarginInput = $state<string>('');
+
+	function syncSlotInputBuffers(idx: number = activeSubStrategyIndex) {
+		const slot = subStrategies[idx];
+		if (!slot) {
+			slotAllocInput = '100';
+			slotMarginInput = '';
+			return;
+		}
+		slotAllocInput = String(Math.round((slot.allocation_pct ?? 0.5) * 100));
+		slotMarginInput =
+			slot.max_margin_usage_pct !== null && slot.max_margin_usage_pct !== undefined
+				? String(Math.round(slot.max_margin_usage_pct * 100))
+				: '';
+	}
+
+	function handleSlotAllocInput(rawVal: string) {
+		slotAllocInput = rawVal;
+		const cleaned = rawVal.replace(',', '.').trim();
+		if (cleaned === '') return;
+		const num = Number(cleaned);
+		if (!Number.isNaN(num) && num > 0 && subStrategies[activeSubStrategyIndex]) {
+			const clamped = Math.max(1, Math.min(100, num));
+			subStrategies[activeSubStrategyIndex].allocation_pct = Number((clamped / 100).toFixed(4));
+		}
+	}
+
+	function commitSlotAllocInput() {
+		const slot = subStrategies[activeSubStrategyIndex];
+		if (!slot) return;
+		const cleaned = slotAllocInput.replace(',', '.').trim();
+		const num = Number(cleaned);
+		if (cleaned === '' || Number.isNaN(num) || num <= 0) {
+			slotAllocInput = String(Math.round((slot.allocation_pct ?? 0.5) * 100));
+			return;
+		}
+		const clamped = Math.max(1, Math.min(100, Math.round(num)));
+		slot.allocation_pct = Number((clamped / 100).toFixed(4));
+		slotAllocInput = String(clamped);
+	}
+
+	function handleSlotMarginInput(rawVal: string) {
+		slotMarginInput = rawVal;
+		const cleaned = rawVal.replace(',', '.').trim();
+		if (!subStrategies[activeSubStrategyIndex]) return;
+		if (cleaned === '') {
+			subStrategies[activeSubStrategyIndex].max_margin_usage_pct = null;
+			return;
+		}
+		const num = Number(cleaned);
+		if (!Number.isNaN(num) && num > 0) {
+			const clamped = Math.max(1, Math.min(100, num));
+			subStrategies[activeSubStrategyIndex].max_margin_usage_pct = Number((clamped / 100).toFixed(4));
+		}
+	}
+
+	function commitSlotMarginInput() {
+		const slot = subStrategies[activeSubStrategyIndex];
+		if (!slot) return;
+		const cleaned = slotMarginInput.replace(',', '.').trim();
+		if (cleaned === '') {
+			slot.max_margin_usage_pct = null;
+			slotMarginInput = '';
+			return;
+		}
+		const num = Number(cleaned);
+		if (Number.isNaN(num) || num <= 0) {
+			slotMarginInput =
+				slot.max_margin_usage_pct !== null && slot.max_margin_usage_pct !== undefined
+					? String(Math.round(slot.max_margin_usage_pct * 100))
+					: '';
+			return;
+		}
+		const clamped = Math.max(1, Math.min(100, Math.round(num)));
+		slot.max_margin_usage_pct = Number((clamped / 100).toFixed(4));
+		slotMarginInput = String(clamped);
+	}
+
+	function appendRegimeRule(rule: string) {
+		const slot = subStrategies[activeSubStrategyIndex];
+		if (!slot) return;
+		const cur = (slot.activation_rules_text || '').trim();
+		if (cur.split('\n').map((l) => l.trim()).includes(rule)) return;
+		slot.activation_rules_text = cur ? `${cur}\n${rule}` : rule;
+	}
 
 	function captureCurrentEditorAsSlot(
 		existing?: Partial<SubStrategySlot>,
@@ -403,6 +489,7 @@
 		} else {
 			policyValidationStatus = null;
 		}
+		syncSlotInputBuffers(idx);
 	}
 
 	function selectSubStrategyTab(idx: number) {
@@ -619,6 +706,7 @@
 			...s,
 			allocation_pct: idx === subStrategies.length - 1 ? Number((1.0 - share * (subStrategies.length - 1)).toFixed(2)) : share
 		}));
+		syncSlotInputBuffers(activeSubStrategyIndex);
 	}
 
 	function buildSubStrategiesPayloadSnapshot(): any[] | undefined {
@@ -673,6 +761,7 @@
 			if (Array.isArray(cfg.sub_strategies) && cfg.sub_strategies.length > 0) {
 				subStrategies = cfg.sub_strategies.map((s: any, idx: number) => normalizeSubStrategyObject(s, idx));
 				activeSubStrategyIndex = 0;
+				syncSlotInputBuffers(0);
 				const first = subStrategies[0];
 				cfg = {
 					...cfg,
@@ -3581,8 +3670,9 @@
 													{Math.round((slot.allocation_pct ?? 0.5) * 100)}%
 												</span>
 												{#if slot.activation_rules_text && slot.activation_rules_text.trim()}
-													<span class="rounded bg-amber-500/20 px-1 py-0.5 font-mono text-[9px] text-amber-300" title={slot.activation_rules_text}>
-														Regime
+													{@const regimeLines = slot.activation_rules_text.split('\n').map((l) => l.trim()).filter(Boolean)}
+													<span class="rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[9px] text-amber-300" title={slot.activation_rules_text}>
+														{regimeLines[0]}{regimeLines.length > 1 ? ` (+${regimeLines.length - 1})` : ''}
 													</span>
 												{/if}
 											</button>
@@ -3659,7 +3749,8 @@
 
 						{#if subStrategies.length > 0 && subStrategies[activeSubStrategyIndex]}
 							{@const activeSlot = subStrategies[activeSubStrategyIndex]}
-							<div class="rounded-lg border border-purple-500/30 bg-slate-950/80 p-3 space-y-2.5 text-xs">
+							{@const totalAllocPct = Math.round(subStrategies.reduce((acc, s) => acc + Number(s.allocation_pct ?? 0), 0) * 100)}
+							<div class="rounded-lg border border-purple-500/30 bg-slate-950/80 p-3 space-y-3 text-xs">
 								<div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-2">
 									<div class="flex items-center gap-2">
 										<span class="rounded bg-purple-500/20 border border-purple-500/40 px-2 py-0.5 font-mono text-[10px] font-bold text-purple-300">
@@ -3712,8 +3803,9 @@
 									</div>
 								</div>
 
+								<!-- Zeile 1: Name, Allokation, Max Sub-Margin -->
 								<div class="grid grid-cols-1 sm:grid-cols-12 gap-3 items-start">
-									<div class="sm:col-span-3">
+									<div class="sm:col-span-5">
 										<label class="block text-[10px] font-bold uppercase text-slate-400 mb-1" for="sub-slot-name">
 											Slot-Name
 										</label>
@@ -3722,69 +3814,88 @@
 											type="text"
 											bind:value={subStrategies[activeSubStrategyIndex].name}
 											placeholder="z.B. Core PCS"
-											class="w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
+											class="w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white focus:border-purple-500 focus:outline-none"
 										/>
 									</div>
 
-									<div class="sm:col-span-2">
-										<label class="block text-[10px] font-bold uppercase text-slate-400 mb-1" for="sub-slot-alloc">
-											Kapital-Allokation (%)
-										</label>
-										<input
-											id="sub-slot-alloc"
-											type="number"
-											min="5"
-											max="100"
-											step="5"
-											value={Math.round((activeSlot.allocation_pct ?? 0.5) * 100)}
-											oninput={(e) => {
-												const pct = Math.max(1, Math.min(100, Number(e.currentTarget.value) || 50));
-												subStrategies[activeSubStrategyIndex].allocation_pct = Number((pct / 100).toFixed(2));
-											}}
-											class="w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-mono text-emerald-400"
-										/>
+									<div class="sm:col-span-3">
+										<div class="flex items-center justify-between mb-1">
+											<label class="block text-[10px] font-bold uppercase text-slate-400" for="sub-slot-alloc">
+												Kapital-Allokation (%)
+											</label>
+											<span class="font-mono text-[10px] font-semibold {totalAllocPct === 100 ? 'text-emerald-400' : 'text-amber-400'}">
+												Summe: {totalAllocPct}%
+											</span>
+										</div>
+										<div class="relative">
+											<input
+												id="sub-slot-alloc"
+												type="text"
+												inputmode="decimal"
+												value={slotAllocInput}
+												oninput={(e) => handleSlotAllocInput(e.currentTarget.value)}
+												onblur={commitSlotAllocInput}
+												placeholder="z.B. 50"
+												class="w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 pr-7 text-xs font-mono text-emerald-400 focus:border-purple-500 focus:outline-none"
+											/>
+											<span class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] font-mono text-slate-500">%</span>
+										</div>
 									</div>
 
-									<div class="sm:col-span-2">
+									<div class="sm:col-span-4">
 										<label class="block text-[10px] font-bold uppercase text-slate-400 mb-1" for="sub-slot-margin">
 											Max Sub-Margin (%)
 										</label>
-										<input
-											id="sub-slot-margin"
-											type="number"
-											min="5"
-											max="100"
-											step="5"
-											placeholder="Auto"
-											value={activeSlot.max_margin_usage_pct !== null && activeSlot.max_margin_usage_pct !== undefined ? Math.round(activeSlot.max_margin_usage_pct * 100) : ''}
-											oninput={(e) => {
-												const raw = e.currentTarget.value.trim();
-												subStrategies[activeSubStrategyIndex].max_margin_usage_pct = raw === '' ? null : Number((Math.max(1, Math.min(100, Number(raw))) / 100).toFixed(2));
-											}}
-											class="w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-mono text-slate-200"
-										/>
-									</div>
-
-									<div class="sm:col-span-5">
-										<label class="block text-[10px] font-bold uppercase text-slate-400 mb-1" for="sub-slot-regime">
-											Regime-Aktivierung (1 Regel pro Zeile, leer = immer aktiv)
-										</label>
-										<textarea
-											id="sub-slot-regime"
-											rows="1"
-											bind:value={subStrategies[activeSubStrategyIndex].activation_rules_text}
-											placeholder="z.B. vix < 25 oder close > sma(200)"
-											class="w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs font-mono text-amber-300"
-										></textarea>
-										<label class="mt-1.5 flex items-center gap-1.5 text-[11px] text-slate-400 cursor-pointer select-none">
+										<div class="relative">
 											<input
-												type="checkbox"
-												bind:checked={subStrategies[activeSubStrategyIndex].force_exit_on_deactivate}
-												class="h-3.5 w-3.5 rounded border-slate-700 bg-slate-900 text-purple-600"
+												id="sub-slot-margin"
+												type="text"
+												inputmode="decimal"
+												placeholder="Auto (Global-Limit)"
+												value={slotMarginInput}
+												oninput={(e) => handleSlotMarginInput(e.currentTarget.value)}
+												onblur={commitSlotMarginInput}
+												class="w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 pr-7 text-xs font-mono text-slate-200 placeholder-slate-500 focus:border-purple-500 focus:outline-none"
 											/>
-											<span>Bei Regime-Wechsel offene Trades dieses Slots sofort schließen (Force Exit statt Run-Off)</span>
-										</label>
+											<span class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] font-mono text-slate-500">%</span>
+										</div>
 									</div>
+								</div>
+
+								<!-- Zeile 2: Regime-Aktivierungsregeln (volle Breite, mehrzeilig) -->
+								<div class="space-y-1.5 pt-1 border-t border-slate-800/70">
+									<div class="flex flex-wrap items-center justify-between gap-2">
+										<label class="block text-[10px] font-bold uppercase text-slate-400" for="sub-slot-regime">
+											Regime-Aktivierungsregeln (1 Regel pro Zeile, leer = immer aktiv)
+										</label>
+										<div class="flex flex-wrap items-center gap-1">
+											<span class="text-[10px] text-slate-500">Schnell einfügen:</span>
+											{#each ['vix < 25', 'vix >= 25', 'close > sma(200)', 'close < sma(200)'] as quickRule}
+												<button
+													type="button"
+													onclick={() => appendRegimeRule(quickRule)}
+													class="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-amber-300 hover:bg-slate-700 transition"
+												>
+													+ {quickRule}
+												</button>
+											{/each}
+										</div>
+									</div>
+									<textarea
+										id="sub-slot-regime"
+										rows="3"
+										bind:value={subStrategies[activeSubStrategyIndex].activation_rules_text}
+										placeholder="z.B.&#10;vix < 25&#10;close > sma(200)"
+										class="w-full min-h-[68px] resize-y rounded border border-slate-700 bg-slate-900 p-2 text-xs font-mono text-amber-300 placeholder-slate-600 focus:border-purple-500 focus:outline-none"
+									></textarea>
+									<label class="flex items-center gap-1.5 text-[11px] text-slate-400 cursor-pointer select-none">
+										<input
+											type="checkbox"
+											bind:checked={subStrategies[activeSubStrategyIndex].force_exit_on_deactivate}
+											class="h-3.5 w-3.5 rounded border-slate-700 bg-slate-900 text-purple-600"
+										/>
+										<span>Bei Regime-Wechsel offene Trades dieses Slots sofort schließen (Force Exit statt Run-Off)</span>
+									</label>
 								</div>
 							</div>
 						{/if}
