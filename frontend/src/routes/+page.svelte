@@ -3213,6 +3213,24 @@
 			});
 		}
 
+		// 5. Entry-Stop / Throttling
+		const stopParts: string[] = [];
+		if (ef.min_days_between_entries) stopParts.push(`≥${ef.min_days_between_entries}d Abstand`);
+		if (ef.max_entries_per_week) stopParts.push(`Max ${ef.max_entries_per_week}/Wo`);
+		if (ef.max_entries_per_month) stopParts.push(`Max ${ef.max_entries_per_month}/Mo`);
+		if (ef.cooldown_after_exit_days) stopParts.push(`Exit-CD ${ef.cooldown_after_exit_days}d`);
+		if (ef.cooldown_after_loss_days) stopParts.push(`Loss-CD ${ef.cooldown_after_loss_days}d`);
+		if (ef.min_spot_move_pct_since_last_entry !== undefined && ef.min_spot_move_pct_since_last_entry !== null) {
+			stopParts.push(`Spot ≥${ef.min_spot_move_pct_since_last_entry}%`);
+		}
+		if (ef.require_signal_reset) stopParts.push('Signal-Reset');
+		if (stopParts.length > 0) {
+			pills.push({
+				label: `🛑 ${stopParts.join(' · ')}`,
+				cls: 'bg-rose-500/10 text-rose-300 border-rose-500/30'
+			});
+		}
+
 		return pills;
 	}
 
