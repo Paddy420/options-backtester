@@ -142,7 +142,12 @@ def _canonicalize_strategy_unit(unit_dict: Dict[str, Any]) -> Dict[str, Any]:
     """Canonicalizes legs, entry_filters, exit_rules, roll_rules, sizing, and policy_code for hashing."""
     legs = []
     for l in unit_dict.get("legs", []) or []:
-        l_dict = l if isinstance(l, dict) else (l.model_dump() if hasattr(l, "model_dump") else dict(l))
+        if isinstance(l, dict):
+            l_dict = l
+        elif hasattr(l, "model_dump"):
+            l_dict = l.model_dump()
+        else:
+            continue
         legs.append({
             "action": str(l_dict.get("action", "")).upper(),
             "option_type": str(l_dict.get("option_type", "")).upper(),
@@ -155,6 +160,8 @@ def _canonicalize_strategy_unit(unit_dict: Dict[str, Any]) -> Dict[str, Any]:
     ef = unit_dict.get("entry_filters") or {}
     if hasattr(ef, "model_dump"):
         ef = ef.model_dump()
+    elif not isinstance(ef, dict):
+        ef = {}
     entry_filters = {
         "weekdays": sorted(list(ef.get("weekdays") or [])),
         "min_underlying_price": round(float(ef["min_underlying_price"]), 2) if ef.get("min_underlying_price") is not None else None,
@@ -182,6 +189,8 @@ def _canonicalize_strategy_unit(unit_dict: Dict[str, Any]) -> Dict[str, Any]:
     er = unit_dict.get("exit_rules") or {}
     if hasattr(er, "model_dump"):
         er = er.model_dump()
+    elif not isinstance(er, dict):
+        er = {}
     exit_rules = {
         "profit_target_pct": round(float(er["profit_target_pct"]), 4) if er.get("profit_target_pct") is not None else None,
         "stop_loss_pct": round(float(er["stop_loss_pct"]), 4) if er.get("stop_loss_pct") is not None else None,
@@ -191,7 +200,12 @@ def _canonicalize_strategy_unit(unit_dict: Dict[str, Any]) -> Dict[str, Any]:
 
     rr_list = []
     for r in unit_dict.get("roll_rules", []) or []:
-        r_dict = r if isinstance(r, dict) else (r.model_dump() if hasattr(r, "model_dump") else dict(r))
+        if isinstance(r, dict):
+            r_dict = r
+        elif hasattr(r, "model_dump"):
+            r_dict = r.model_dump()
+        else:
+            continue
         rr_list.append({
             "trigger_event": str(r_dict.get("trigger_event", "")).upper(),
             "trigger_value": round(float(r_dict["trigger_value"]), 4) if r_dict.get("trigger_value") is not None else None,

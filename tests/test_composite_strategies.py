@@ -514,3 +514,49 @@ def test_apply_config_overrides_and_prepare_clean_config_handles_none_fields():
     cleaned = prepare_clean_config(mutated, valid_keys)
     parsed = BacktestConfig(**cleaned)
     assert len(parsed.sub_strategies) == 2
+
+
+def test_apply_config_overrides_coerces_flattened_llm_kv_lists():
+    from backtester.agent.config_mutator import apply_config_overrides, prepare_clean_config
+    from backtester.config import compute_config_hash
+
+    base_cfg = {
+        "symbol": "SPX",
+        "start_date": "2023-05-01",
+        "end_date": "2023-05-10",
+        "initial_capital": 100000.0,
+        "index_file_path": "historical_data/SPX/spx_index_history.parquet",
+        "options_dir": "historical_data",
+        "legs": [],
+        "sub_strategies": [
+            {"id": "sub_1", "name": "Long LEAPS", "allocation_pct": 0.7, "legs": [{"action": "BUY", "option_type": "C", "target_delta": 0.80, "target_dte": 365}]},
+            {"id": "sub_2", "name": "Short Call", "allocation_pct": 0.3, "legs": [{"action": "SELL", "option_type": "C", "target_delta": 0.25, "target_dte": 45}]},
+        ],
+    }
+
+    # Exact flattened [k, v, k, v, ...] format sometimes emitted by Gemini for nested objects
+    llm_overrides = {
+        "sub_strategies": [
+            {
+                "id": "sub_1",
+                "legs": ["action", "BUY", "option_type", "C", "target_delta", 0.80, "target_dte", 90, "contracts", 1],
+                "entry_filters": ["min_days_between_entries", 7, "max_entries_per_month", 1],
+                "exit_rules": ["profit_target_pct", None, "dte_limit", 60],
+                "roll_rules": ["trigger_event", "DTE", "roll_action", "ROLL_OUT", "trigger_value", 30.0, "target_dte", 90],
+            }
+        ]
+    }
+
+    mutated = apply_config_overrides(base_cfg, llm_overrides)
+    assert isinstance(mutated["sub_strategies"][0]["legs"][0], dict)
+    assert mutated["sub_strategies"][0]["legs"][0]["target_dte"] == 90
+    assert mutated["sub_strategies"][0]["entry_filters"]["min_days_between_entries"] == 7
+    assert mutated["sub_strategies"][0]["exit_rules"]["dte_limit"] == 60
+    assert mutated["sub_strategies"][0]["roll_rules"][0]["roll_action"] == "ROLL_OUT"
+
+    # Must hash and validate cleanly without raising ValueError: dictionary update sequence element #0
+    h = compute_config_hash(mutated)
+    assert len(h) == 16
+    cleaned = prepare_clean_config(mutated, set(BacktestConfig.model_fields.keys()))
+    parsed = BacktestConfig(**cleaned)
+    assert parsed.sub_strategies[0].legs[0].target_dte == 90
