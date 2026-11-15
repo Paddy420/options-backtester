@@ -589,5 +589,46 @@ class TestExperimentStoreAndStress(unittest.TestCase):
         # Only t_shock + t_active counted (t_pre excluded)
         self.assertEqual(res[0]["trades_count"], 2)
 
+    def test_session_snapshot_preserves_and_reconstructs_mutations(self):
+        s_id = self.store.create_session("Mutations Persistence Test")
+        h0 = self.store.save_hypothesis(s_id, "Baseline", generation=0)
+        self.store.save_run_result(
+            hypothesis_id=h0,
+            config_dict={"symbol": "SPX", "risk_pct": 0.05, "entry_filters": {"min_vix": 12}},
+            policy_code=None,
+            metrics={"sharpe_ratio": 1.1, "total_trades": 20},
+            closed_trades=[],
+        )
+
+        # Gen 1: explicit mutations persisted
+        h1 = self.store.save_hypothesis(s_id, "Explicit Mutations", parent_id=h0, generation=1)
+        explicit_muts = {"risk_pct": 0.08, "entry_filters": {"min_vix": 15}}
+        self.store.save_run_result(
+            hypothesis_id=h1,
+            config_dict={"symbol": "SPX", "risk_pct": 0.08, "entry_filters": {"min_vix": 15}},
+            policy_code=None,
+            metrics={"sharpe_ratio": 1.4, "total_trades": 22},
+            closed_trades=[],
+            mutations=explicit_muts,
+        )
+
+        # Gen 2: legacy run without mutations_json -> reconstructed from parent diff
+        h2 = self.store.save_hypothesis(s_id, "Legacy Diff Mutations", parent_id=h1, generation=2)
+        self.store.save_run_result(
+            hypothesis_id=h2,
+            config_dict={"symbol": "SPX", "risk_pct": 0.10, "entry_filters": {"min_vix": 15}},
+            policy_code=None,
+            metrics={"sharpe_ratio": 1.5, "total_trades": 24},
+            closed_trades=[],
+        )
+
+        snap = self.store.get_lab_session_snapshot(session_id=s_id)
+        self.assertIsNotNone(snap)
+        results = snap["results"]
+        self.assertEqual(len(results), 3)
+        self.assertEqual(results[0]["mutations"], {})
+        self.assertEqual(results[1]["mutations"], explicit_muts)
+        self.assertEqual(results[2]["mutations"], {"risk_pct": 0.10})
+
 if __name__ == "__main__":
     unittest.main()

@@ -154,6 +154,11 @@ class ExperimentStore:
                 pass
 
             try:
+                cursor.execute("ALTER TABLE strategy_configs ADD COLUMN mutations_json TEXT")
+            except Exception:
+                pass
+
+            try:
                 cursor.execute("ALTER TABLE hypotheses ADD COLUMN kb_hypothesis_id TEXT")
             except Exception:
                 pass
@@ -501,17 +506,19 @@ class ExperimentStore:
         metrics: dict,
         closed_trades: List[Any],
         shock_results: Optional[List[dict]] = None,
-        config_hash: Optional[str] = None
+        config_hash: Optional[str] = None,
+        mutations: Optional[dict] = None
     ) -> int:
         strat_slug, _ = classify_strategy(config_dict)
         cfg_hash = config_hash or compute_config_hash(config_dict)
+        mutations_json = json.dumps(mutations, default=str) if mutations else None
         with self._get_connection() as conn:
             cursor = conn.cursor()
 
-            # 1. Save Strategy Config with run-exact strategy_type and config_hash
+            # 1. Save Strategy Config with run-exact strategy_type, config_hash, and mutations_json
             cursor.execute(
-                "INSERT INTO strategy_configs (hypothesis_id, config_json, policy_code, strategy_type, config_hash) VALUES (?, ?, ?, ?, ?)",
-                (hypothesis_id, json.dumps(config_dict, default=str), policy_code, strat_slug, cfg_hash)
+                "INSERT INTO strategy_configs (hypothesis_id, config_json, policy_code, strategy_type, config_hash, mutations_json) VALUES (?, ?, ?, ?, ?, ?)",
+                (hypothesis_id, json.dumps(config_dict, default=str), policy_code, strat_slug, cfg_hash, mutations_json)
             )
 
             # 2. Save Metrics
@@ -1060,7 +1067,7 @@ class ExperimentStore:
                 """
                 SELECT h.id AS hypothesis_id, h.parent_id, h.hypothesis_text, h.economic_rationale,
                        h.generation, h.kb_hypothesis_id,
-                       sc.config_json, sc.policy_code, sc.strategy_type, sc.config_hash,
+                       sc.config_json, sc.policy_code, sc.strategy_type, sc.config_hash, sc.mutations_json,
                        r.id AS run_id, r.cagr, r.max_drawdown_pct, r.sharpe_ratio, r.sortino_ratio,
                        r.win_rate, r.total_trades, r.is_best_in_session
                 FROM hypotheses h
@@ -1078,6 +1085,7 @@ class ExperimentStore:
                 if row["hypothesis_id"] and row["run_id"] is not None
             }
 
+            run_id_to_cfg: Dict[int, Dict[str, Any]] = {}
             results: List[Dict[str, Any]] = []
             for row in run_rows:
                 cfg_dict: Dict[str, Any] = {}
@@ -1086,6 +1094,8 @@ class ExperimentStore:
                         cfg_dict = json.loads(row["config_json"])
                     except Exception:
                         cfg_dict = {}
+                if row["run_id"] is not None:
+                    run_id_to_cfg[int(row["run_id"])] = cfg_dict
 
                 strat_slug, strat_label = classify_strategy(cfg_dict)
                 if row["strategy_type"]:
@@ -1127,6 +1137,34 @@ class ExperimentStore:
                     sess_row["verified_best_run_id"] is not None
                     and int(row["run_id"]) == int(sess_row["verified_best_run_id"])
                 )
+
+                mutations_dict: Dict[str, Any] = {}
+                if row["mutations_json"]:
+                    try:
+                        parsed_mut = json.loads(row["mutations_json"])
+                        if isinstance(parsed_mut, dict):
+                            mutations_dict = parsed_mut
+                    except Exception:
+                        mutations_dict = {}
+                elif not is_baseline and parent_run_id is not None:
+                    parent_cfg = run_id_to_cfg.get(parent_run_id)
+                    if parent_cfg is None and parent_hypo_id:
+                        p_cfg_row = cursor.execute(
+                            "SELECT config_json FROM strategy_configs WHERE hypothesis_id = ? ORDER BY id DESC LIMIT 1",
+                            (parent_hypo_id,),
+                        ).fetchone()
+                        if p_cfg_row and p_cfg_row["config_json"]:
+                            try:
+                                parent_cfg = json.loads(p_cfg_row["config_json"])
+                                run_id_to_cfg[parent_run_id] = parent_cfg
+                            except Exception:
+                                parent_cfg = None
+                    if isinstance(parent_cfg, dict):
+                        mutations_dict = {
+                            k: v for k, v in cfg_dict.items()
+                            if parent_cfg.get(k) != v
+                        }
+
                 item: Dict[str, Any] = {
                     "iteration": int(row["generation"] or 0),
                     "hypothesis_id": row["hypothesis_id"],
@@ -1145,6 +1183,7 @@ class ExperimentStore:
                     "total_trades": int(row["total_trades"] or 0),
                     "config": cfg_dict,
                     "config_hash": row["config_hash"],
+                    "mutations": mutations_dict,
                     "policy_code": row["policy_code"],
                     "policy_synthesized": row["policy_code"] is not None,
                     "shock_results": shock_results,
