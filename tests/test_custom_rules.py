@@ -328,3 +328,58 @@ def test_rule_ast_security_validation():
             parse_and_rewrite_rule(unsafe_rule)
 
 
+def test_vix_auto_download_when_missing():
+    import pytest
+    from unittest.mock import patch
+
+    temp_dir = tempfile.mkdtemp()
+    try:
+        spx_dir = os.path.join(temp_dir, "SPX")
+        os.makedirs(spx_dir, exist_ok=True)
+        index_file = os.path.join(spx_dir, "spx_index_history.csv")
+
+        dates = [date(2023, 1, 2) + timedelta(days=i) for i in range(5)]
+        pl.DataFrame({
+            "quote_date": dates,
+            "underlying_last": [4000.0 + i * 10 for i in range(5)],
+        }).write_csv(index_file)
+
+        def fake_download(self, symbol="SPX", start_date="2010-01-01"):
+            assert symbol == "VIX"
+            vix_dir = os.path.join(temp_dir, "VIX")
+            os.makedirs(vix_dir, exist_ok=True)
+            pl.DataFrame({
+                "quote_date": dates,
+                "underlying_last": [18.0, 19.0, 20.0, 21.0, 22.0],
+            }).write_parquet(os.path.join(vix_dir, "vix_index_history.parquet"))
+            return {"status": "ok"}
+
+        filters = EntryFilters(custom_entry_rules=["vix < 21"])
+        se = SignalEngine(index_file, filters)
+        with patch("backtester.data_service.DataService.download_index_from_yahoo", fake_download):
+            signals = se.generate_entry_signals()
+
+        assert signals == {date(2023, 1, 2), date(2023, 1, 3), date(2023, 1, 4)}
+
+        # If VIX is still missing after failed download, raise a clear ValueError
+        temp_dir_fail = tempfile.mkdtemp()
+        try:
+            spx_dir_fail = os.path.join(temp_dir_fail, "SPX")
+            os.makedirs(spx_dir_fail, exist_ok=True)
+            index_file_fail = os.path.join(spx_dir_fail, "spx_index_history.csv")
+            pl.DataFrame({
+                "quote_date": dates,
+                "underlying_last": [4000.0] * 5,
+            }).write_csv(index_file_fail)
+
+            se_fail = SignalEngine(index_file_fail, EntryFilters(custom_entry_rules=["vix < 21"]))
+            with patch("backtester.data_service.DataService.download_index_from_yahoo", side_effect=RuntimeError("offline")):
+                with pytest.raises(ValueError, match="VIX-Daten fehlen"):
+                    se_fail.generate_entry_signals()
+        finally:
+            shutil.rmtree(temp_dir_fail)
+    finally:
+        shutil.rmtree(temp_dir)
+
+
+

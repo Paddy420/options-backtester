@@ -93,6 +93,63 @@ class SignalEngine:
             max(self._file_mtime(rfr_pq), self._file_mtime(rfr_csv)),
         )
 
+    def _merge_vix_data(self, df: pl.DataFrame) -> pl.DataFrame:
+        """Loads VIX history from the sibling VIX directory and merges 'vix' onto `df`."""
+        try:
+            base_dir = os.path.dirname(os.path.dirname(self.index_file_path))
+            vix_parquet = os.path.join(base_dir, "VIX", "vix_index_history.parquet")
+            vix_csv = os.path.join(base_dir, "VIX", "vix_index_history.csv")
+
+            df_vix = None
+            if os.path.exists(vix_parquet):
+                df_vix = pl.read_parquet(vix_parquet)
+            elif os.path.exists(vix_csv):
+                df_vix = pl.read_csv(vix_csv)
+
+            if df_vix is None:
+                logger.info("No separate VIX dataset found. Rules referencing 'vix' may trigger auto-download.")
+                return df
+
+            vix_date_col = None
+            for col in ["quote_date", "date", "Date", "QUOTE_DATE"]:
+                if col in df_vix.columns:
+                    vix_date_col = col
+                    break
+            if vix_date_col and vix_date_col != "quote_date":
+                df_vix = df_vix.rename({vix_date_col: "quote_date"})
+
+            if df_vix.schema["quote_date"] not in (pl.Date,):
+                if df_vix.schema["quote_date"] in (pl.Utf8, pl.String):
+                    df_vix = df_vix.with_columns(
+                        pl.col("quote_date").str.strptime(pl.Date, "%Y-%m-%d", strict=False)
+                        .fill_null(pl.col("quote_date").str.strptime(pl.Date, "%Y%m%d", strict=False))
+                    )
+                else:
+                    df_vix = df_vix.with_columns(
+                        pl.col("quote_date").cast(pl.String).str.strptime(pl.Date, "%Y%m%d", strict=False)
+                    )
+
+            vix_col = None
+            for col in ["vix", "underlying_last", "Close", "close", "VIX"]:
+                if col in df_vix.columns:
+                    vix_col = col
+                    break
+            if vix_col:
+                df_vix = df_vix.select([
+                    pl.col("quote_date"),
+                    pl.col(vix_col).cast(pl.Float64).alias("vix")
+                ])
+                if "vix" in df.columns:
+                    df = df.drop("vix")
+                df = df.join(df_vix, on="quote_date", how="left")
+                df = df.with_columns(pl.col("vix").forward_fill().backward_fill())
+                logger.info("Successfully merged VIX data into index history.")
+            else:
+                logger.warning("VIX data found but no close/vix column identified.")
+        except Exception as e:
+            logger.warning(f"Failed to load separate VIX dataset: {e}")
+        return df
+
     def _load_index_data(self) -> pl.DataFrame:
         if self._cached_index_df is not None:
             return self._cached_index_df.clone()
@@ -164,62 +221,7 @@ class SignalEngine:
         if rename_cols:
             df = df.rename(rename_cols)
 
-        # Try loading VIX data separately
-        try:
-            base_dir = os.path.dirname(os.path.dirname(self.index_file_path))
-            vix_parquet = os.path.join(base_dir, "VIX", "vix_index_history.parquet")
-            vix_csv = os.path.join(base_dir, "VIX", "vix_index_history.csv")
-            
-            df_vix = None
-            if os.path.exists(vix_parquet):
-                df_vix = pl.read_parquet(vix_parquet)
-            elif os.path.exists(vix_csv):
-                df_vix = pl.read_csv(vix_csv)
-                
-            if df_vix is not None:
-                # Normalize quote_date column in VIX
-                vix_date_col = None
-                for col in ["quote_date", "date", "Date", "QUOTE_DATE"]:
-                    if col in df_vix.columns:
-                        vix_date_col = col
-                        break
-                if vix_date_col and vix_date_col != "quote_date":
-                    df_vix = df_vix.rename({vix_date_col: "quote_date"})
-                
-                # Cast quote_date in VIX to Date
-                if df_vix.schema["quote_date"] not in (pl.Date,):
-                    if df_vix.schema["quote_date"] in (pl.Utf8, pl.String):
-                        df_vix = df_vix.with_columns(
-                            pl.col("quote_date").str.strptime(pl.Date, "%Y-%m-%d", strict=False)
-                            .fill_null(pl.col("quote_date").str.strptime(pl.Date, "%Y%m%d", strict=False))
-                        )
-                    else:
-                        df_vix = df_vix.with_columns(
-                            pl.col("quote_date").cast(pl.String).str.strptime(pl.Date, "%Y%m%d", strict=False)
-                        )
-                
-                # Keep only quote_date and vix columns
-                vix_col = None
-                for col in ["vix", "underlying_last", "Close", "close", "VIX"]:
-                    if col in df_vix.columns:
-                        vix_col = col
-                        break
-                if vix_col:
-                    df_vix = df_vix.select([
-                        pl.col("quote_date"),
-                        pl.col(vix_col).cast(pl.Float64).alias("vix")
-                    ])
-                    # Join with main index df
-                    df = df.join(df_vix, on="quote_date", how="left")
-                    # Forward-fill / backward-fill VIX to avoid gaps
-                    df = df.with_columns(pl.col("vix").forward_fill().backward_fill())
-                    logger.info("Successfully merged VIX data into index history.")
-                else:
-                    logger.warning("VIX data found but no close/vix column identified.")
-            else:
-                logger.info("No separate VIX dataset found. Rules referencing 'vix' may fail.")
-        except Exception as e:
-            logger.warning(f"Failed to load separate VIX dataset: {e}")
+        df = self._merge_vix_data(df)
 
         # Try loading RFR data separately
         try:
@@ -296,14 +298,19 @@ class SignalEngine:
         from backtester.rule_parser import parse_and_rewrite_rule
         
         all_indicators = {"sma": set(), "ema": set(), "atr": set(), "sma_vix": set(), "ema_vix": set()}
+        needs_vix = False
         for rule in rules:
             try:
                 if not rule.strip():
                     continue
-                _, _, indicators = parse_and_rewrite_rule(rule)
+                pl_expr_str, _, indicators = parse_and_rewrite_rule(rule)
+                if "pl.col('vix')" in pl_expr_str or "pl.col('vix_rank')" in pl_expr_str:
+                    needs_vix = True
                 for key in all_indicators:
                     if key in indicators:
                         all_indicators[key].update(indicators[key])
+                        if key in ("sma_vix", "ema_vix") and indicators[key]:
+                            needs_vix = True
             except Exception as e:
                 logger.error(f"Failed to parse rule '{rule}': {e}")
                 
@@ -391,6 +398,26 @@ class SignalEngine:
                 with_cols.append(atr_col)
                 
         # VIX indicators
+        if needs_vix and "vix" not in df.columns:
+            logger.info("VIX requested in rules but 'vix' column is missing. Attempting automatic download from Yahoo Finance...")
+            try:
+                from backtester.data_service import DataService
+                data_dir = os.path.dirname(os.path.dirname(self.index_file_path))
+                ds = DataService(data_dir)
+                ds.download_index_from_yahoo(symbol="VIX", start_date="2010-01-01")
+                df = self._merge_vix_data(df)
+                self._cached_index_df = df.clone()
+                self.df_index = df
+            except Exception as auto_err:
+                logger.warning(f"Could not automatically download VIX data: {auto_err}")
+
+            if "vix" not in df.columns:
+                data_dir = os.path.dirname(os.path.dirname(self.index_file_path))
+                raise ValueError(
+                    f"VIX-Daten fehlen für Regelauswertung ({os.path.join(data_dir, 'VIX')}). "
+                    "Bitte lade 'VIX' im Data-Tab (Yahoo Finance) herunter."
+                )
+
         if "vix" in df.columns:
             vix_min = pl.col("vix").rolling_min(window_size=252)
             vix_max = pl.col("vix").rolling_max(window_size=252)
