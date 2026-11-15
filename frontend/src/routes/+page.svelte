@@ -2024,6 +2024,40 @@
 		sweepStatus = `Mutation aus Gen ${r.iteration} als neue Ausgangsbasis gesetzt!`;
 	}
 
+	function formatMutationValue(val: unknown): { isJson: boolean; text: string } {
+		if (val !== null && typeof val === 'object') {
+			try {
+				return { isJson: true, text: JSON.stringify(val, null, 2) };
+			} catch {
+				return { isJson: false, text: String(val) };
+			}
+		}
+		if (typeof val === 'string') {
+			const trimmed = val.trim();
+			if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+				try {
+					const parsed = JSON.parse(trimmed);
+					if (parsed !== null && typeof parsed === 'object') {
+						return { isJson: true, text: JSON.stringify(parsed, null, 2) };
+					}
+				} catch {
+					// Not valid JSON; render as plain string
+				}
+			}
+		}
+		return { isJson: false, text: String(val) };
+	}
+
+	function getParentRunLabel(parentRunId: number | string | null | undefined): string | null {
+		if (parentRunId === null || parentRunId === undefined || parentRunId === '') return null;
+		const numId = Number(parentRunId);
+		const parent = sweepResults.find((item) => item?.run_id !== undefined && item?.run_id !== null && Number(item.run_id) === numId);
+		if (parent && parent.iteration !== undefined && parent.iteration !== null) {
+			return `Run #${parentRunId} (Gen ${parent.iteration})`;
+		}
+		return `Run #${parentRunId}`;
+	}
+
 	function stopLabPolling() {
 		if (sweepPollTimer !== null) {
 			clearInterval(sweepPollTimer);
@@ -6310,10 +6344,15 @@
 								<!-- Gen 0 Baseline Benchmark Card -->
 								<div class="rounded-xl border border-sky-500/40 bg-sky-950/20 p-4 transition shadow-md">
 									<div class="flex items-center justify-between mb-2">
-										<div class="flex items-center gap-2">
+										<div class="flex flex-wrap items-center gap-2">
 											<span class="rounded bg-sky-500/30 px-2.5 py-0.5 text-[10px] font-bold text-sky-300 border border-sky-400/30">
 												Gen 0 • Ausgangs-Referenz
 											</span>
+											{#if r.run_id}
+												<span class="rounded bg-slate-900/90 px-2 py-0.5 font-mono text-[10px] font-bold text-sky-300 border border-sky-500/30" title="Globale Run-ID">
+													Run #{r.run_id}
+												</span>
+											{/if}
 											<h4 class="text-xs font-bold text-white">{r.hypothesis}</h4>
 										</div>
 										<div class="flex items-center gap-2">
@@ -6371,13 +6410,29 @@
 									</div>
 								</div>
 							{:else}
+								{@const parentRunLabel = getParentRunLabel(r.parent_run_id)}
 								<!-- Mutations Gen 1..N Card -->
 								<div class="rounded-xl border border-slate-800 bg-slate-950/80 p-4 transition hover:border-slate-700">
 									<div class="flex flex-wrap items-center justify-between gap-2 mb-2">
-										<div class="flex items-center gap-2">
+										<div class="flex flex-wrap items-center gap-2">
 											<span class="rounded bg-emerald-500/20 px-2 py-0.5 text-[10px] font-bold text-emerald-400 border border-emerald-500/30">
 												Gen {r.iteration}
 											</span>
+											{#if r.run_id}
+												<span class="rounded bg-slate-900/90 px-2 py-0.5 font-mono text-[10px] font-bold text-slate-200 border border-slate-700" title="Globale Run-ID">
+													Run #{r.run_id}
+												</span>
+											{/if}
+											{#if parentRunLabel}
+												<span class="rounded bg-indigo-950/70 px-2 py-0.5 font-mono text-[10px] text-indigo-300 border border-indigo-500/30" title="Übergeordneter Ausgangs-Run dieser Mutation">
+													&crarr; von {parentRunLabel}
+												</span>
+											{/if}
+											{#if r.deduplicated_from_run_id}
+												<span class="rounded bg-amber-950/70 px-2 py-0.5 font-mono text-[10px] text-amber-300 border border-amber-500/30" title="Konfiguration identisch mit bestehendem Run">
+													Duplikat von Run #{r.deduplicated_from_run_id}
+												</span>
+											{/if}
 											<h4 class="text-xs font-semibold text-white">{r.hypothesis}</h4>
 										</div>
 
@@ -6447,15 +6502,25 @@
 										</div>
 									{/if}
 
-									<!-- Mutated Parameters Pill Tags -->
+									<!-- Mutated Parameters Pill Tags & Pretty-Printed JSON -->
 									{#if r.mutations && Object.keys(r.mutations).length > 0}
-										<div class="flex flex-wrap items-center gap-1.5 mb-3 bg-slate-900/60 p-2 rounded-lg border border-slate-800/80">
-											<span class="text-[10px] text-slate-500 font-semibold uppercase tracking-wider">Mutationen:</span>
-											{#each Object.entries(r.mutations) as [key, val]}
-												<span class="rounded bg-sky-950/80 border border-sky-800/60 px-2 py-0.5 text-[10px] font-mono text-sky-300">
-													<strong>{key}:</strong> {typeof val === 'object' ? JSON.stringify(val) : val}
-												</span>
-											{/each}
+										<div class="mb-3 bg-slate-900/60 p-2.5 rounded-lg border border-slate-800/80 space-y-2">
+											<span class="block text-[10px] text-slate-500 font-semibold uppercase tracking-wider">Mutationen:</span>
+											<div class="flex flex-wrap items-start gap-1.5">
+												{#each Object.entries(r.mutations) as [key, val]}
+													{@const formatted = formatMutationValue(val)}
+													{#if formatted.isJson}
+														<div class="w-full rounded bg-sky-950/60 border border-sky-800/60 p-2 text-[10px] font-mono text-sky-300">
+															<strong class="block mb-1 text-sky-200">{key}:</strong>
+															<pre class="max-h-64 overflow-auto rounded bg-slate-950/90 p-2 text-[10px] leading-relaxed font-mono text-sky-200 border border-sky-900/50 whitespace-pre-wrap break-words">{formatted.text}</pre>
+														</div>
+													{:else}
+														<span class="rounded bg-sky-950/80 border border-sky-800/60 px-2 py-0.5 text-[10px] font-mono text-sky-300">
+															<strong>{key}:</strong> {formatted.text}
+														</span>
+													{/if}
+												{/each}
+											</div>
 										</div>
 									{/if}
 
@@ -7274,6 +7339,11 @@
 													<span class="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] font-bold {node.id === exp.hypothesis_id ? 'text-purple-300' : 'text-slate-300'}">
 														{#if idx > 0}&rarr; {/if}Gen {node.generation ?? idx}
 													</span>
+													{#if node.run_id}
+														<span class="rounded bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-sky-300 border border-slate-700">
+															Run #{node.run_id}
+														</span>
+													{/if}
 													<span class="text-slate-200 truncate">{node.hypothesis_text}</span>
 												</div>
 												<div class="flex items-center gap-2 font-mono text-[10px] flex-shrink-0">
@@ -7326,6 +7396,11 @@
 							<!-- Top Badges -->
 							<div class="flex flex-wrap items-center justify-between gap-2">
 								<div class="flex flex-wrap items-center gap-1.5">
+									{#if exp.run_id}
+										<span class="rounded bg-slate-950/90 border border-slate-700 px-1.5 py-0.5 font-mono text-[10px] font-bold text-slate-200">
+											Run #{exp.run_id}
+										</span>
+									{/if}
 									{#if exp.source === 'LAB' || (exp.session_id && exp.session_id !== 'studio_manual')}
 										<span class="inline-flex items-center gap-1 rounded bg-purple-500/20 px-2 py-0.5 text-[10px] font-bold text-purple-300 border border-purple-500/30">
 											<Sparkles class="h-2.5 w-2.5 text-purple-400" />
@@ -7520,7 +7595,12 @@
 									<!-- Source & Archetype -->
 									<td class="p-2.5 font-sans whitespace-nowrap">
 										<div class="flex flex-col gap-1 items-start">
-											{#if exp.source === 'LAB' || (exp.session_id && exp.session_id !== 'studio_manual')}
+											{#if exp.run_id}
+										<span class="rounded bg-slate-950/90 border border-slate-700 px-1.5 py-0.5 font-mono text-[10px] font-bold text-slate-200">
+											Run #{exp.run_id}
+										</span>
+									{/if}
+									{#if exp.source === 'LAB' || (exp.session_id && exp.session_id !== 'studio_manual')}
 												<div class="flex items-center gap-1.5">
 													<span class="inline-flex items-center gap-1 rounded bg-purple-500/20 px-2 py-0.5 text-[10px] font-bold text-purple-300 border border-purple-500/30">
 														<Sparkles class="h-2.5 w-2.5 text-purple-400" />

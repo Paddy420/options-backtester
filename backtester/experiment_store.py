@@ -933,7 +933,7 @@ class ExperimentStore:
             while current_id:
                 row = cursor.execute("""
                     SELECT h.id, h.parent_id, h.hypothesis_text, h.economic_rationale, h.generation,
-                           r.sharpe_ratio, r.cagr, r.max_drawdown_pct, r.win_rate
+                           r.id AS run_id, r.sharpe_ratio, r.cagr, r.max_drawdown_pct, r.win_rate
                     FROM hypotheses h
                     LEFT JOIN run_metrics r ON h.id = r.hypothesis_id
                     WHERE h.id = ?
