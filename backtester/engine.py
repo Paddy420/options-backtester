@@ -290,6 +290,8 @@ class BacktestEngine:
 
         # Chronological Event Loop
         prev_date = None
+        days_with_options_data = 0
+        missing_option_years = set()
         for quote_date in trading_dates:
             logger.debug(f"Processing day: {quote_date}")
             
@@ -304,10 +306,14 @@ class BacktestEngine:
             # Retrieve option chain for this day
             try:
                 df_day = self.data_manager.get_day_chain(quote_date)
+                days_with_options_data += 1
             except FileNotFoundError as e:
-                logger.error(str(e))
+                if quote_date.year not in missing_option_years:
+                    logger.error(str(e))
+                    missing_option_years.add(quote_date.year)
                 # Skip if we can't find data for this year, but keep recording metrics (static)
                 self._record_day_metrics(quote_date)
+                prev_date = quote_date
                 continue
 
             if df_day.height == 0:
@@ -654,6 +660,16 @@ class BacktestEngine:
             for trade in list(self.portfolio.active_trades):
                 logger.info(f"Closing remaining active trade {trade.id} on final date {final_date} (End of Backtest).")
                 self.portfolio.exit_trade(trade, final_date, slippage=self.config.slippage, reason="End of Backtest")
+
+        self.missing_option_years = sorted(missing_option_years)
+        if missing_option_years and days_with_options_data == 0:
+            years_str = ", ".join(str(y) for y in self.missing_option_years)
+            raise FileNotFoundError(
+                f"Keine Optionsdaten-Parquet-Dateien für {self.config.symbol} im Zeitraum "
+                f"{self.config.start_date} bis {self.config.end_date} gefunden "
+                f"(fehlende Jahre: {years_str} in '{self.data_manager.options_dir}'). "
+                f"Bitte lade zuerst die Optionsdaten herunter oder lege sie hoch."
+            )
 
         logger.info("Backtest engine execution completed successfully.")
         return self.daily_records, self.portfolio.closed_trades
