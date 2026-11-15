@@ -462,3 +462,55 @@ def test_knowledge_base_composite_cross_linking(tmp_path):
     pcs_entries = kb_store.search_entries(strategy="put_credit_spread", include_global=False)
     pcs_ids = {e["id"] for e in pcs_entries}
     assert kb_id in pcs_ids
+
+
+def test_apply_config_overrides_and_prepare_clean_config_handles_none_fields():
+    from backtester.agent.config_mutator import apply_config_overrides, prepare_clean_config
+
+    base_cfg = {
+        "symbol": "SPX",
+        "start_date": "2023-05-01",
+        "end_date": "2023-05-10",
+        "initial_capital": 100000.0,
+        "index_file_path": "historical_data/SPX/spx_index_history.parquet",
+        "options_dir": "historical_data",
+        "legs": None,
+        "entry_filters": None,
+        "exit_rules": None,
+        "sub_strategies": [
+            {
+                "id": "sub_1",
+                "name": "Long LEAPS",
+                "allocation_pct": 0.7,
+                "legs": [{"action": "BUY", "option_type": "C", "target_delta": 0.80, "target_dte": 365}],
+                "entry_filters": None,
+                "exit_rules": None,
+                "roll_rules": None,
+                "activation_rules": None,
+            },
+            {
+                "id": "sub_2",
+                "name": "Short Call",
+                "allocation_pct": 0.3,
+                "legs": [{"action": "SELL", "option_type": "C", "target_delta": 0.25, "target_dte": 45}],
+                "entry_filters": None,
+                "exit_rules": None,
+                "roll_rules": None,
+                "activation_rules": None,
+            },
+        ],
+    }
+
+    overrides = {
+        "sub_strategies": [
+            {"id": "sub_2", "exit_rules": {"profit_target_pct": 0.50}, "entry_filters": {"min_days_between_entries": 3}},
+        ]
+    }
+    mutated = apply_config_overrides(base_cfg, overrides)
+    assert mutated["sub_strategies"][1]["exit_rules"]["profit_target_pct"] == 0.50
+    assert mutated["sub_strategies"][1]["entry_filters"]["min_days_between_entries"] == 3
+
+    valid_keys = set(BacktestConfig.model_fields.keys())
+    cleaned = prepare_clean_config(mutated, valid_keys)
+    parsed = BacktestConfig(**cleaned)
+    assert len(parsed.sub_strategies) == 2
