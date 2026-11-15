@@ -1620,6 +1620,45 @@
 		}
 	}
 
+	function applyBacktestResultToStudio(data: any, fallbackDuration: number | null = null) {
+		backtestMetrics = data.metrics;
+		backtestDuration = data.metrics?.execution_time_seconds ?? fallbackDuration;
+		trades = data.trades || [];
+		equityCurve = (data.daily_records || []).map((r: any) => ({
+			quote_date: r.quote_date || r.date,
+			total_equity: r.total_equity || r.equity || initialCapital,
+			underlying_equity: r.underlying_equity ?? null,
+			underlying_last: r.underlying_last ?? null
+		}));
+	}
+
+	async function loadLatestBacktest() {
+		try {
+			const res = await fetch('/api/backtest/latest');
+			if (!res.ok) return;
+			const data = await res.json();
+			if (data?.status !== 'SUCCESS' || !data?.config || !data?.metrics) return;
+			if (isRunningBacktest) return;
+
+			selectedSavedStrategy = '';
+			selectedPreset = 'CUSTOM';
+			applyConfigObjectToStudio(data.config, { resetMissingAdvanced: true });
+
+			if (data.config.policy_code) {
+				policyCode = data.config.policy_code;
+				showPolicyEditor = true;
+				validatePolicyCode();
+			} else {
+				policyCode = '';
+				policyValidationStatus = null;
+			}
+
+			applyBacktestResultToStudio(data, null);
+		} catch (e) {
+			console.warn('Could not load latest backtest:', e);
+		}
+	}
+
 	async function runActiveBacktest() {
 		isRunningBacktest = true;
 		backtestDuration = null;
@@ -1641,15 +1680,7 @@
 			});
 			if (res.ok) {
 				const data = await res.json();
-				backtestMetrics = data.metrics;
-				backtestDuration = data.metrics?.execution_time_seconds ?? elapsedSeconds;
-				trades = data.trades || [];
-				equityCurve = (data.daily_records || []).map((r: any) => ({
-					quote_date: r.quote_date || r.date,
-					total_equity: r.total_equity || r.equity || initialCapital,
-					underlying_equity: r.underlying_equity ?? null,
-					underlying_last: r.underlying_last ?? null
-				}));
+				applyBacktestResultToStudio(data, elapsedSeconds);
 				loadTopExperiments();
 			} else {
 				let errDetail = '';
@@ -2849,6 +2880,7 @@
 		loadKnowledgeBase();
 		loadSavedStrategies();
 		loadDataStatus(dataSymbol);
+		loadLatestBacktest();
 		loadLatestLabRun();
 
 		const handleVisibilityChange = () => {

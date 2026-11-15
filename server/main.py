@@ -320,6 +320,16 @@ def run_backtest(config: BacktestConfig):
             except Exception as e:
                 logger.warning(f"Could not persist manual run to experiment store: {e}")
 
+        try:
+            store.save_latest_studio_backtest(
+                config_dict=config.model_dump(),
+                metrics=metrics,
+                daily_records=daily_records,
+                trades=trades_summary,
+            )
+        except Exception as e:
+            logger.warning(f"Could not persist latest studio backtest: {e}")
+
         return {
             "status": "SUCCESS",
             "metrics": metrics,
@@ -328,6 +338,22 @@ def run_backtest(config: BacktestConfig):
         }
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/api/backtest/latest")
+def get_latest_backtest():
+    """Return the most recent manual Studio backtest config and full result."""
+    latest = store.get_latest_studio_backtest()
+    if latest is None:
+        return {
+            "status": "EMPTY",
+            "config": None,
+            "metrics": None,
+            "daily_records": [],
+            "trades": [],
+            "updated_at": None,
+        }
+    return latest
 
 
 @app.post("/api/backtest/stress-test")
