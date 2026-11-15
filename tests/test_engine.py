@@ -374,3 +374,45 @@ def test_hard_expiration_settlement():
     finally:
         shutil.rmtree(temp_dir)
 
+
+def test_missing_options_data_raises_file_not_found():
+    """BacktestEngine.run() must raise FileNotFoundError when no options parquet files exist for any trading day."""
+    import pytest
+
+    temp_dir = tempfile.mkdtemp()
+    try:
+        index_df = pl.DataFrame({
+            "quote_date": [date(2023, 10, 2), date(2023, 10, 3)],
+            "underlying_last": [430.0, 431.0],
+        })
+        index_file = os.path.join(temp_dir, "spy_index.parquet")
+        index_df.write_parquet(index_file)
+
+        empty_options_dir = os.path.join(temp_dir, "options_parquet")
+        os.makedirs(empty_options_dir, exist_ok=True)
+
+        config_dict = {
+            "symbol": "SPY",
+            "start_date": "2023-10-02",
+            "end_date": "2023-10-03",
+            "initial_capital": 10000.0,
+            "slippage": 0.05,
+            "index_file_path": index_file,
+            "options_dir": empty_options_dir,
+            "legs": [
+                {
+                    "action": "BUY",
+                    "option_type": "C",
+                    "target_delta": 0.75,
+                    "target_dte": 210,
+                    "contracts": 1,
+                }
+            ],
+        }
+
+        with pytest.raises(FileNotFoundError, match="SPY"):
+            run_backtest_service(config_dict)
+    finally:
+        shutil.rmtree(temp_dir)
+
+
