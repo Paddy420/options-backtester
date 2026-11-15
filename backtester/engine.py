@@ -313,26 +313,26 @@ class BacktestEngine:
     def _check_margin_limits(
         self,
         sub: SubStrategyRuntime,
-        proposed_margin: float,
+        proposed_trade: Trade,
+        spot_price: float,
         exclude_trade: Optional[Trade] = None,
     ) -> Tuple[bool, str]:
-        """Validates both the sub-strategy margin budget and the global portfolio margin cap."""
+        """Validates both the sub-strategy margin budget and the global portfolio margin cap using netted portfolio margin."""
         current_equity = self.portfolio.get_total_equity()
-        spot_price = getattr(exclude_trade, "underlying_last", 0.0) if exclude_trade else 0.0
-        excluded_margin = (
-            exclude_trade.get_margin_requirement(self.config.margin_mode, spot_price)
-            if exclude_trade is not None
-            else 0.0
+        base_total_margin = self.portfolio.get_total_margin(
+            self.config.margin_mode, spot_price=spot_price, exclude_trade=exclude_trade
         )
-
-        total_other_margin = self.portfolio.get_total_margin(self.config.margin_mode) - excluded_margin
+        projected_total_margin = self.portfolio.get_total_margin(
+            self.config.margin_mode, spot_price=spot_price, extra_trade=proposed_trade, exclude_trade=exclude_trade
+        )
+        incremental_margin = max(0.0, projected_total_margin - base_total_margin)
         global_limit = current_equity * self.config.max_margin_usage_pct
 
         if len(self.sub_runtimes) == 1:
-            sub_other_margin = total_other_margin
+            sub_other_margin = base_total_margin
         else:
-            sub_other_margin = self.portfolio.get_sub_strategy_margin(self.config.margin_mode, sub.id) - (
-                excluded_margin if exclude_trade is not None and getattr(exclude_trade, "strategy_id", "main") == sub.id else 0.0
+            sub_other_margin = self.portfolio.get_sub_strategy_margin(
+                self.config.margin_mode, sub.id, spot_price=spot_price, exclude_trade=exclude_trade
             )
         sub_cap_pct = (
             sub.cfg.max_margin_usage_pct
@@ -341,15 +341,15 @@ class BacktestEngine:
         )
         sub_limit = current_equity * sub.cfg.allocation_pct * sub_cap_pct
 
-        if sub_other_margin + proposed_margin > sub_limit + 1e-6:
+        if sub_other_margin + incremental_margin > sub_limit + 1e-6:
             return (
                 False,
-                f"Sub-Strategy '{sub.name}' Margin Limit: Current ${sub_other_margin:,.2f} + Proposed ${proposed_margin:,.2f} > Sub-Limit ${sub_limit:,.2f}",
+                f"Sub-Strategy '{sub.name}' Margin Limit: Current ${sub_other_margin:,.2f} + Incremental ${incremental_margin:,.2f} > Sub-Limit ${sub_limit:,.2f}",
             )
-        if total_other_margin + proposed_margin > global_limit + 1e-6:
+        if projected_total_margin > global_limit + 1e-6:
             return (
                 False,
-                f"Portfolio Margin Limit: Current ${total_other_margin:,.2f} + Proposed ${proposed_margin:,.2f} > Global Limit ${global_limit:,.2f}",
+                f"Portfolio Margin Limit: Projected ${projected_total_margin:,.2f} > Global Limit ${global_limit:,.2f}",
             )
         return True, ""
 
@@ -537,8 +537,7 @@ class BacktestEngine:
                                         strategy_id=sub.id,
                                         strategy_name=sub.name,
                                     )
-                                    proposed_margin = temp_trade.get_margin_requirement(self.config.margin_mode, spot_price)
-                                    within_margin, _ = self._check_margin_limits(sub, proposed_margin, exclude_trade=trade)
+                                    within_margin, _ = self._check_margin_limits(sub, temp_trade, spot_price, exclude_trade=trade)
                                     if within_margin:
                                         self.portfolio.cash += (-nl.get_entry_value())
                                         trade.initial_net_premium += (-nl.get_entry_value())
@@ -722,10 +721,8 @@ class BacktestEngine:
                             strategy_id=sub.id,
                             strategy_name=sub.name,
                         )
-                        proposed_margin = temp_trade.get_margin_requirement(self.config.margin_mode, spot_price)
-                        
                         # Two-tier Margin Enforcement Check (Sub-Strategy budget + Portfolio global limit)
-                        within_margin, margin_msg = self._check_margin_limits(sub, proposed_margin)
+                        within_margin, margin_msg = self._check_margin_limits(sub, temp_trade, spot_price)
                         if within_margin:
                             logger.info(
                                 f"Opening trade {trade_id} ({sub.name}) on {quote_date} with {len(selected_legs)} legs (contracts={selected_legs[0].contracts})."
@@ -807,8 +804,7 @@ class BacktestEngine:
             strategy_id=sub.id,
             strategy_name=sub.name,
         )
-        proposed_margin = temp_trade.get_margin_requirement(self.config.margin_mode, spot_price)
-        within_margin, margin_msg = self._check_margin_limits(sub, proposed_margin, exclude_trade=trade)
+        within_margin, margin_msg = self._check_margin_limits(sub, temp_trade, spot_price, exclude_trade=trade)
 
         if within_margin:
             logger.info(f"Rolling trade {trade.id} ({sub.name}) on {quote_date} to {new_trade_id} ({reason}).")
