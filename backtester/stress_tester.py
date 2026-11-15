@@ -1,6 +1,7 @@
 from datetime import date, timedelta
 from typing import List, Dict, Any, Optional
 import copy
+import gc
 import logging
 
 from backtester.config import BacktestConfig
@@ -74,6 +75,7 @@ class ShockStressTester:
             cfg_dict["end_date"] = p_end
             cfg_dict["initial_capital"] = coupled_capital
 
+            engine = None
             try:
                 stress_cfg = BacktestConfig(**cfg_dict)
                 period_policies = [copy.deepcopy(policy_prototype)] if policy_prototype is not None else None
@@ -150,5 +152,9 @@ class ShockStressTester:
                     "trades_count": 0,
                     "status": f"ERROR: {e}"
                 })
+            finally:
+                if engine is not None:
+                    del engine
+                gc.collect()
 
         return results
