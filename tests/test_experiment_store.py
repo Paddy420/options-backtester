@@ -527,5 +527,67 @@ class TestExperimentStoreAndStress(unittest.TestCase):
         top = self.store.get_top_hypotheses(limit=10)
         self.assertEqual([r["run_id"] for r in top], [r_child_valid])
 
+    def test_shock_tester_warmup_measures_only_shock_window(self):
+        from unittest.mock import patch, MagicMock
+        from backtester.config import BacktestConfig
+
+        shock_period = [{
+            "shock_name": "Custom Crash",
+            "start_date": date(2020, 2, 19),
+            "end_date": date(2020, 2, 21),
+        }]
+        base_cfg = BacktestConfig(
+            symbol="SPX",
+            start_date=date(2020, 1, 1),
+            end_date=date(2020, 12, 31),
+            initial_capital=1_000_000.0,
+            index_file_path="dummy_idx.parquet",
+            options_dir="dummy_opt",
+            legs=[{"action": "SELL", "option_type": "P", "target_delta": 0.20, "target_dte": 30, "contracts": 1}],
+        )
+
+        # Simulate warm-up growing equity from 1.00M to 1.05M before shock start (2020-02-19),
+        # then dropping 10% on day 1 (to 945k) and ending at 997.5k (-5% from 1.05M).
+        daily_records = [
+            {"date": date(2020, 1, 10), "equity": 1_000_000.0, "underlying_last": 3250.0, "rfr": 0.0},
+            {"date": date(2020, 2, 18), "equity": 1_050_000.0, "underlying_last": 3370.0, "rfr": 0.0},
+            {"date": date(2020, 2, 19), "equity": 945_000.0, "underlying_last": 3386.0, "rfr": 0.0},
+            {"date": date(2020, 2, 21), "equity": 997_500.0, "underlying_last": 3337.0, "rfr": 0.0},
+        ]
+        # Trade 1 closed before shock (should NOT count), Trade 2 closed during shock, Trade 3 still active
+        t_pre = MagicMock(exit_date=date(2020, 2, 10))
+        t_shock = MagicMock(exit_date=date(2020, 2, 20))
+        t_active = MagicMock()
+
+        captured_configs = []
+
+        class FakeEngine:
+            def __init__(self, cfg, policies=None):
+                captured_configs.append(cfg)
+                self.portfolio = MagicMock(active_trades=[t_active])
+
+            def run(self):
+                return daily_records, [t_pre, t_shock]
+
+        with patch("backtester.stress_tester.BacktestEngine", FakeEngine):
+            tester = ShockStressTester(shock_periods=shock_period, warmup_days=45)
+            res = tester.evaluate_strategy(base_cfg)
+
+        self.assertEqual(len(captured_configs), 1)
+        self.assertEqual(captured_configs[0].start_date, date(2020, 1, 5))
+        self.assertEqual(captured_configs[0].end_date, date(2020, 2, 21))
+        self.assertEqual(captured_configs[0].initial_capital, 1_000_000.0)
+
+        self.assertEqual(len(res), 1)
+        self.assertEqual(res[0]["status"], "COMPLETED")
+        self.assertEqual(res[0]["warmup_days"], 45)
+        self.assertEqual(res[0]["initial_capital"], 1_000_000.0)
+        # Return measured from pre-shock close (1,050,000 -> 997,500 = -5.00%)
+        self.assertAlmostEqual(res[0]["return_pct"], -5.0, places=2)
+        # Day-1 drop from 1,050,000 -> 945,000 = -10.00%
+        self.assertAlmostEqual(res[0]["max_drawdown_pct"], -10.0, places=2)
+        # Only t_shock + t_active counted (t_pre excluded)
+        self.assertEqual(res[0]["trades_count"], 2)
+
 if __name__ == "__main__":
     unittest.main()

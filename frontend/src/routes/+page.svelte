@@ -5134,9 +5134,12 @@
 											<span class="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
 												Basis: ${Number(stressTestResults[0]?.initial_capital || initialCapital).toLocaleString()} Startkapital
 											</span>
+											<span class="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-sky-300">
+												+{Number(stressTestResults[0]?.warmup_days ?? 45)}T Warm-up
+											</span>
 										</div>
 										<p class="text-[11px] text-slate-400">
-											Tail-Risk-Prüfung über 3 Krisenregime (gekoppelt an das Startkapital des Backtests)
+											Tail-Risk-Prüfung über 3 Krisenregime inkl. Vorlauf-Phase (Messung von Return &amp; MaxDD ab Krisenstart)
 										</p>
 									</div>
 								</div>
