@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from backtester.agent.models import HypothesisProposal, SessionReview, StrategyCritique
 from backtester.experiment_store import ExperimentStore
 from backtester.knowledge_store import KnowledgeStore
+from backtester.strategy_classifier import extract_constituent_strategy_slugs
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +62,9 @@ def record_iteration_observation(
     e_dt = active_cfg_dict.get("end_date", "")
     scope_str = f"{sym} ({s_dt} to {e_dt})"
     rel_strats = [base_strat_slug] if run_strat_slug != base_strat_slug else []
+    for cs in extract_constituent_strategy_slugs(active_cfg_dict):
+        if cs != run_strat_slug and cs not in rel_strats:
+            rel_strats.append(cs)
 
     failure_note = None
     if not is_supported and verdict_str == "FAILED":
@@ -79,6 +83,23 @@ def record_iteration_observation(
     active_kb_id = target_kb_id
     try:
         is_appending = target_kb_id is not None
+        sub_metrics = metrics.get("sub_strategy_metrics") or {}
+        sub_breakdown_md = ""
+        if isinstance(sub_metrics, dict) and len(sub_metrics) > 1:
+            sub_lines = ["- **Sub-Strategy Breakdown**:"]
+            for sm in sub_metrics.values():
+                if isinstance(sm, dict):
+                    s_name = sm.get("name", sm.get("id", "Sub"))
+                    s_alloc = int(round(float(sm.get("allocation_pct", 1.0)) * 100))
+                    s_trades = sm.get("total_trades", 0)
+                    s_wr = sm.get("win_rate_pct", 0.0)
+                    s_pnl = sm.get("total_pnl", 0.0)
+                    s_rules = ", ".join(sm.get("activation_rules") or []) or "always active"
+                    sub_lines.append(
+                        f"  - *{s_name}* ({s_alloc}% | {s_rules}): {s_trades} Trades, Win Rate {s_wr:.1f}%, PnL ${s_pnl:,.2f}"
+                    )
+            sub_breakdown_md = "\n".join(sub_lines) + "\n"
+
         obs_section = (
             f"## Empirical Observation (Run #{run_id})\n"
             f"- **Hypothesis Tested**: {hypo.hypothesis_text}\n"
@@ -86,6 +107,7 @@ def record_iteration_observation(
             f"- **Sharpe Ratio**: {metrics.get('sharpe_ratio', 0.0):.2f} | "
             f"**CAGR**: {metrics.get('cagr', 0.0):.2f}% | "
             f"**Max Drawdown**: {metrics.get('max_drawdown_pct', 0.0):.2f}%\n"
+            f"{sub_breakdown_md}"
             f"- **Critique**: {critique.loss_clusters_analysis}\n"
         )
         body_payload = (
@@ -201,6 +223,14 @@ def finalize_session_knowledge(
             f"Session {session_id}: skipping {len(session_review.validated_insights)} validated_insights "
             "because no non-error run executed trades."
         )
+    default_related_strats: List[str] = []
+    for r in history_results:
+        cfg_r = r.get("config")
+        if isinstance(cfg_r, dict):
+            for c_slug in extract_constituent_strategy_slugs(cfg_r):
+                if c_slug not in default_related_strats:
+                    default_related_strats.append(c_slug)
+
     covered_kb_ids = set()
     for ins in (session_review.validated_insights or [] if has_valid_traded_run else []):
         ins_dict = ins.model_dump() if hasattr(ins, "model_dump") else (ins if isinstance(ins, dict) else {})
@@ -226,6 +256,7 @@ def finalize_session_knowledge(
                 ins_type = "RULE"
             ins_body = str(ins_dict.get("body") or ins_dict.get("description") or ins_dict.get("rationale") or ins_title).strip()
             sup_count = ins_dict.get("supporting_runs_count")
+            merged_related = list(dict.fromkeys(list(ins_dict.get("related_strategies") or []) + default_related_strats))
             kb_store.upsert_insight(
                 entry_id=target_insight_id,
                 strategy=str(ins_dict.get("strategy") or base_strat_slug),
@@ -233,7 +264,7 @@ def finalize_session_knowledge(
                 derived_from=list(derived),
                 primary_domain=str(ins_dict.get("primary_domain") or "00_strategy_general"),
                 secondary_domains=ins_dict.get("secondary_domains") or [],
-                related_strategies=ins_dict.get("related_strategies") or [],
+                related_strategies=merged_related,
                 insight_type=ins_type,
                 supporting_runs_count=int(sup_count if sup_count is not None else len(history_results)),
                 tested_scope=str(ins_dict.get("tested_scope") or ""),

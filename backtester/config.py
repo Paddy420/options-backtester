@@ -71,6 +71,33 @@ class RollRule(BaseModel):
             raise ValueError(f"trigger_value must be specified for trigger_event '{self.trigger_event}'.")
         return self
 
+class SubStrategyConfig(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    id: str = Field("sub_1", description="Unique identifier of the sub-strategy within the composite")
+    name: str = Field("Strategie 1", description="Display name of the sub-strategy")
+    source_run_id: Optional[int] = Field(None, description="Optional Leaderboard run_id used as template")
+    allocation_pct: float = Field(1.0, gt=0.0, le=1.0, description="Capital & risk budget share allocated to this sub-strategy (0.0 to 1.0)")
+    max_margin_usage_pct: Optional[float] = Field(None, ge=0.0, description="Optional sub-strategy margin cap relative to allocated capital")
+    activation_rules: List[str] = Field(default_factory=list, description="Regime/market rules required for this sub-strategy to be active (empty = always active)")
+    force_exit_on_deactivate: bool = Field(False, description="Whether to immediately close open trades of this sub-strategy when activation_rules evaluate to False")
+    legs: List[LegConfig] = Field(default_factory=list, description="Strategy option legs")
+    entry_filters: EntryFilters = Field(default_factory=EntryFilters)
+    exit_rules: ExitRules = Field(default_factory=ExitRules)
+    roll_rules: List[RollRule] = Field(default_factory=list, description="Rules to roll active positions")
+    sizing_mode: Literal["STATIC", "RISK_PCT"] = Field("STATIC", description="Position sizing mode (STATIC or RISK_PCT)")
+    risk_pct: float = Field(0.01, ge=0.0, le=1.0, description="Percentage of allocated equity risked per trade")
+    fixed_contracts: Optional[int] = Field(None, ge=1, description="Optional fixed contract count override")
+    policy_code: Optional[str] = Field(None, description="Optional custom Python policy code for this sub-strategy")
+
+    @model_validator(mode="after")
+    def validate_legs(self) -> 'SubStrategyConfig':
+        if self.legs:
+            if self.legs[0].strike_offset is not None:
+                raise ValueError("The first option leg cannot have a strike_offset. It must be defined by target_delta.")
+        return self
+
+
 class BacktestConfig(BaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
 
@@ -81,7 +108,7 @@ class BacktestConfig(BaseModel):
     slippage: float = Field(0.05, ge=0.0, description="Constant premium slippage per option leg transaction")
     index_file_path: str = Field(..., description="Path to the Parquet/CSV file containing the underlying index history")
     options_dir: str = Field(..., description="Directory containing yearly options parquet files (e.g., spx_eod_YYYY.parquet)")
-    legs: List[LegConfig] = Field(..., description="Strategy option legs")
+    legs: List[LegConfig] = Field(default_factory=list, description="Strategy option legs")
     entry_filters: EntryFilters = Field(default_factory=EntryFilters)
     exit_rules: ExitRules = Field(default_factory=ExitRules)
     roll_rules: List[RollRule] = Field(default_factory=list, description="Rules to roll active positions")
@@ -93,6 +120,7 @@ class BacktestConfig(BaseModel):
     sharpe_frequency: Literal["DAILY", "WEEKLY", "MONTHLY"] = Field("DAILY", description="Frequency of returns for Sharpe ratio calculation")
     policy_code: Optional[str] = Field(None, description="Optional custom Python policy code validated by PreFlightValidator")
     close_open_trades_on_end: bool = Field(False, description="Whether to automatically exit active trades at the end of the simulation period")
+    sub_strategies: List[SubStrategyConfig] = Field(default_factory=list, description="Optional list of sub-strategies for composite portfolio execution")
 
     @model_validator(mode="after")
     def validate_legs(self) -> 'BacktestConfig':
@@ -100,6 +128,73 @@ class BacktestConfig(BaseModel):
             if self.legs[0].strike_offset is not None:
                 raise ValueError("The first option leg cannot have a strike_offset. It must be defined by target_delta.")
         return self
+
+
+def _canonicalize_strategy_unit(unit_dict: Dict[str, Any]) -> Dict[str, Any]:
+    """Canonicalizes legs, entry_filters, exit_rules, roll_rules, sizing, and policy_code for hashing."""
+    legs = []
+    for l in unit_dict.get("legs", []) or []:
+        l_dict = l if isinstance(l, dict) else (l.model_dump() if hasattr(l, "model_dump") else dict(l))
+        legs.append({
+            "action": str(l_dict.get("action", "")).upper(),
+            "option_type": str(l_dict.get("option_type", "")).upper(),
+            "contracts": int(l_dict.get("contracts", 1)),
+            "target_dte": int(l_dict.get("target_dte", 30)),
+            "target_delta": round(float(l_dict["target_delta"]), 4) if l_dict.get("target_delta") is not None else None,
+            "strike_offset": round(float(l_dict["strike_offset"]), 2) if l_dict.get("strike_offset") is not None else None,
+        })
+
+    ef = unit_dict.get("entry_filters") or {}
+    if hasattr(ef, "model_dump"):
+        ef = ef.model_dump()
+    entry_filters = {
+        "weekdays": sorted(list(ef.get("weekdays") or [])),
+        "min_underlying_price": round(float(ef["min_underlying_price"]), 2) if ef.get("min_underlying_price") is not None else None,
+        "sma_period": int(ef.get("sma_period", 50)),
+        "atr_period": int(ef.get("atr_period", 14)),
+        "distance_to_sma_atr_min": round(float(ef["distance_to_sma_atr_min"]), 4) if ef.get("distance_to_sma_atr_min") is not None else None,
+        "distance_to_sma_atr_max": round(float(ef["distance_to_sma_atr_max"]), 4) if ef.get("distance_to_sma_atr_max") is not None else None,
+        "custom_entry_rules": sorted([str(r).strip() for r in (ef.get("custom_entry_rules") or []) if str(r).strip()]),
+        "min_entry_premium": round(float(ef["min_entry_premium"]), 4) if ef.get("min_entry_premium") is not None else None,
+    }
+
+    er = unit_dict.get("exit_rules") or {}
+    if hasattr(er, "model_dump"):
+        er = er.model_dump()
+    exit_rules = {
+        "profit_target_pct": round(float(er["profit_target_pct"]), 4) if er.get("profit_target_pct") is not None else None,
+        "stop_loss_pct": round(float(er["stop_loss_pct"]), 4) if er.get("stop_loss_pct") is not None else None,
+        "dte_limit": int(er["dte_limit"]) if er.get("dte_limit") is not None else None,
+        "custom_exit_rules": sorted([str(r).strip() for r in (er.get("custom_exit_rules") or []) if str(r).strip()]),
+    }
+
+    rr_list = []
+    for r in unit_dict.get("roll_rules", []) or []:
+        r_dict = r if isinstance(r, dict) else (r.model_dump() if hasattr(r, "model_dump") else dict(r))
+        rr_list.append({
+            "trigger_event": str(r_dict.get("trigger_event", "")).upper(),
+            "trigger_value": round(float(r_dict["trigger_value"]), 4) if r_dict.get("trigger_value") is not None else None,
+            "trigger_rule": str(r_dict.get("trigger_rule", "")).strip() or None,
+            "roll_action": str(r_dict.get("roll_action", "")).upper(),
+            "target_dte": int(r_dict["target_dte"]) if r_dict.get("target_dte") is not None else None,
+            "target_delta": round(float(r_dict["target_delta"]), 4) if r_dict.get("target_delta") is not None else None,
+            "max_roll_delta": round(float(r_dict["max_roll_delta"]), 4) if r_dict.get("max_roll_delta") is not None else None,
+            "max_target_dte": int(r_dict["max_target_dte"]) if r_dict.get("max_target_dte") is not None else None,
+            "keep_expiration": bool(r_dict.get("keep_expiration", False)),
+            "min_roll_premium": round(float(r_dict["min_roll_premium"]), 4) if r_dict.get("min_roll_premium") is not None else None,
+        })
+    rr_list.sort(key=lambda x: (x["trigger_event"], str(x["trigger_value"]), x["roll_action"]))
+
+    return {
+        "sizing_mode": str(unit_dict.get("sizing_mode", "STATIC")).upper(),
+        "risk_pct": round(float(unit_dict.get("risk_pct", 0.01)), 4),
+        "fixed_contracts": int(unit_dict.get("fixed_contracts", 1)) if unit_dict.get("fixed_contracts") is not None else 1,
+        "legs": legs,
+        "entry_filters": entry_filters,
+        "exit_rules": exit_rules,
+        "roll_rules": rr_list,
+        "policy_code": (unit_dict.get("policy_code") or "").strip() or None,
+    }
 
 
 def compute_config_hash(cfg: Any) -> str:
@@ -120,58 +215,33 @@ def compute_config_hash(cfg: Any) -> str:
         symbol = parts[-1].upper() if parts else "SPX"
     symbol = str(symbol or "SPX").upper()
 
-    legs = []
-    for l in cfg_dict.get("legs", []) or []:
-        l_dict = l if isinstance(l, dict) else (l.model_dump() if hasattr(l, "model_dump") else dict(l))
-        legs.append({
-            "action": str(l_dict.get("action", "")).upper(),
-            "option_type": str(l_dict.get("option_type", "")).upper(),
-            "contracts": int(l_dict.get("contracts", 1)),
-            "target_dte": int(l_dict.get("target_dte", 30)),
-            "target_delta": round(float(l_dict["target_delta"]), 4) if l_dict.get("target_delta") is not None else None,
-            "strike_offset": round(float(l_dict["strike_offset"]), 2) if l_dict.get("strike_offset") is not None else None,
+    base_unit = _canonicalize_strategy_unit(cfg_dict)
+    raw_subs = cfg_dict.get("sub_strategies") or []
+    canon_subs = []
+    for idx, s in enumerate(raw_subs):
+        s_dict = s if isinstance(s, dict) else (s.model_dump() if hasattr(s, "model_dump") else dict(s))
+        s_unit = _canonicalize_strategy_unit(s_dict)
+        act_rules = sorted([str(r).strip() for r in (s_dict.get("activation_rules") or []) if str(r).strip()])
+        canon_subs.append({
+            "id": str(s_dict.get("id") or f"sub_{idx+1}"),
+            "allocation_pct": round(float(s_dict.get("allocation_pct", 1.0)), 4),
+            "max_margin_usage_pct": round(float(s_dict["max_margin_usage_pct"]), 4) if s_dict.get("max_margin_usage_pct") is not None else None,
+            "activation_rules": act_rules,
+            "force_exit_on_deactivate": bool(s_dict.get("force_exit_on_deactivate", False)),
+            **s_unit,
         })
 
-    ef = cfg_dict.get("entry_filters") or {}
-    if hasattr(ef, "model_dump"):
-        ef = ef.model_dump()
-    entry_filters = {
-        "weekdays": sorted(list(ef.get("weekdays") or [])),
-        "min_underlying_price": round(float(ef["min_underlying_price"]), 2) if ef.get("min_underlying_price") is not None else None,
-        "sma_period": int(ef.get("sma_period", 50)),
-        "atr_period": int(ef.get("atr_period", 14)),
-        "distance_to_sma_atr_min": round(float(ef["distance_to_sma_atr_min"]), 4) if ef.get("distance_to_sma_atr_min") is not None else None,
-        "distance_to_sma_atr_max": round(float(ef["distance_to_sma_atr_max"]), 4) if ef.get("distance_to_sma_atr_max") is not None else None,
-        "custom_entry_rules": sorted([str(r).strip() for r in (ef.get("custom_entry_rules") or []) if str(r).strip()]),
-        "min_entry_premium": round(float(ef["min_entry_premium"]), 4) if ef.get("min_entry_premium") is not None else None,
-    }
-
-    er = cfg_dict.get("exit_rules") or {}
-    if hasattr(er, "model_dump"):
-        er = er.model_dump()
-    exit_rules = {
-        "profit_target_pct": round(float(er["profit_target_pct"]), 4) if er.get("profit_target_pct") is not None else None,
-        "stop_loss_pct": round(float(er["stop_loss_pct"]), 4) if er.get("stop_loss_pct") is not None else None,
-        "dte_limit": int(er["dte_limit"]) if er.get("dte_limit") is not None else None,
-        "custom_exit_rules": sorted([str(r).strip() for r in (er.get("custom_exit_rules") or []) if str(r).strip()]),
-    }
-
-    rr_list = []
-    for r in cfg_dict.get("roll_rules", []) or []:
-        r_dict = r if isinstance(r, dict) else (r.model_dump() if hasattr(r, "model_dump") else dict(r))
-        rr_list.append({
-            "trigger_event": str(r_dict.get("trigger_event", "")).upper(),
-            "trigger_value": round(float(r_dict["trigger_value"]), 4) if r_dict.get("trigger_value") is not None else None,
-            "trigger_rule": str(r_dict.get("trigger_rule", "")).strip() or None,
-            "roll_action": str(r_dict.get("roll_action", "")).upper(),
-            "target_dte": int(r_dict["target_dte"]) if r_dict.get("target_dte") is not None else None,
-            "target_delta": round(float(r_dict["target_delta"]), 4) if r_dict.get("target_delta") is not None else None,
-            "max_roll_delta": round(float(r_dict["max_roll_delta"]), 4) if r_dict.get("max_roll_delta") is not None else None,
-            "max_target_dte": int(r_dict["max_target_dte"]) if r_dict.get("max_target_dte") is not None else None,
-            "keep_expiration": bool(r_dict.get("keep_expiration", False)),
-            "min_roll_premium": round(float(r_dict["min_roll_premium"]), 4) if r_dict.get("min_roll_premium") is not None else None,
-        })
-    rr_list.sort(key=lambda x: (x["trigger_event"], str(x["trigger_value"]), x["roll_action"]))
+    is_composite = (
+        len(canon_subs) > 1
+        or (
+            len(canon_subs) == 1
+            and (
+                canon_subs[0]["allocation_pct"] != 1.0
+                or bool(canon_subs[0]["activation_rules"])
+                or canon_subs[0]["max_margin_usage_pct"] is not None
+            )
+        )
+    )
 
     canonical = {
         "symbol": symbol,
@@ -179,19 +249,15 @@ def compute_config_hash(cfg: Any) -> str:
         "end_date": str(cfg_dict.get("end_date", "")),
         "initial_capital": round(float(cfg_dict.get("initial_capital", 100000.0)), 2),
         "slippage": round(float(cfg_dict.get("slippage", 0.05)), 4),
-        "sizing_mode": str(cfg_dict.get("sizing_mode", "STATIC")).upper(),
-        "risk_pct": round(float(cfg_dict.get("risk_pct", 0.01)), 4),
-        "fixed_contracts": int(cfg_dict.get("fixed_contracts", 1)) if cfg_dict.get("fixed_contracts") is not None else 1,
         "margin_mode": str(cfg_dict.get("margin_mode", "REG_T")).upper(),
         "max_margin_usage_pct": round(float(cfg_dict.get("max_margin_usage_pct", 1.0)), 4),
         "earn_interest": bool(cfg_dict.get("earn_interest", True)),
         "close_open_trades_on_end": bool(cfg_dict.get("close_open_trades_on_end", False)),
-        "legs": legs,
-        "entry_filters": entry_filters,
-        "exit_rules": exit_rules,
-        "roll_rules": rr_list,
-        "policy_code": (cfg_dict.get("policy_code") or "").strip() or None,
+        **base_unit,
     }
+    if is_composite:
+        canonical["sub_strategies"] = canon_subs
+
     encoded = json.dumps(canonical, sort_keys=True, ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()[:16]
 

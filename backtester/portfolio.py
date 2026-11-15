@@ -153,7 +153,17 @@ class Leg:
 
 
 class Trade:
-    def __init__(self, trade_id: str, entry_date: date, legs: List[Leg], underlying_last: float = 0.0, allocation_exceeded: bool = False, rolled_from: Optional[str] = None):
+    def __init__(
+        self,
+        trade_id: str,
+        entry_date: date,
+        legs: List[Leg],
+        underlying_last: float = 0.0,
+        allocation_exceeded: bool = False,
+        rolled_from: Optional[str] = None,
+        strategy_id: str = "main",
+        strategy_name: str = "Main",
+    ):
         self.id = trade_id
         self.entry_date = entry_date
         self.legs = legs
@@ -164,6 +174,8 @@ class Trade:
         self.allocation_exceeded = allocation_exceeded
         self.rolled_from = rolled_from
         self.rolled_to = None
+        self.strategy_id = strategy_id
+        self.strategy_name = strategy_name
 
         # Net cash flow at entry (positive = credit received, negative = debit paid)
         self.initial_net_premium = sum(-leg.get_entry_value() for leg in self.legs)
@@ -416,7 +428,27 @@ class Portfolio:
         """
         return sum(trade.get_margin_requirement(margin_mode, getattr(trade, "underlying_last", 0.0)) for trade in self.active_trades)
 
-    def enter_trade(self, trade_id: str, entry_date: date, legs: List[Leg], slippage: float, underlying_last: float = 0.0, allocation_exceeded: bool = False) -> Trade:
+    def get_sub_strategy_margin(self, margin_mode: str, strategy_id: str) -> float:
+        """
+        Returns the margin requirement of active trades belonging to a specific sub-strategy.
+        """
+        return sum(
+            trade.get_margin_requirement(margin_mode, getattr(trade, "underlying_last", 0.0))
+            for trade in self.active_trades
+            if getattr(trade, "strategy_id", "main") == strategy_id
+        )
+
+    def enter_trade(
+        self,
+        trade_id: str,
+        entry_date: date,
+        legs: List[Leg],
+        slippage: float,
+        underlying_last: float = 0.0,
+        allocation_exceeded: bool = False,
+        strategy_id: str = "main",
+        strategy_name: str = "Main",
+    ) -> Trade:
         # Adjust entry prices for slippage
         # BUY leg (long): entry_price = mid + slippage
         # SELL leg (short): entry_price = mid - slippage
@@ -427,7 +459,15 @@ class Portfolio:
                 leg.entry_price = max(0.0, leg.entry_price - slippage)
             leg.current_price = leg.entry_price
 
-        trade = Trade(trade_id, entry_date, legs, underlying_last=underlying_last, allocation_exceeded=allocation_exceeded)
+        trade = Trade(
+            trade_id,
+            entry_date,
+            legs,
+            underlying_last=underlying_last,
+            allocation_exceeded=allocation_exceeded,
+            strategy_id=strategy_id,
+            strategy_name=strategy_name,
+        )
         
         # Cash flow at entry:
         # If trade is a net credit, cash increases. If debit, cash decreases.
@@ -477,7 +517,9 @@ class Portfolio:
             legs=new_legs, 
             underlying_last=underlying_last, 
             allocation_exceeded=allocation_exceeded,
-            rolled_from=trade.id
+            rolled_from=trade.id,
+            strategy_id=getattr(trade, "strategy_id", "main"),
+            strategy_name=getattr(trade, "strategy_name", "Main"),
         )
         trade.rolled_to = new_trade_id
         

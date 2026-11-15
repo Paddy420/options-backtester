@@ -54,6 +54,10 @@ def ensure_index_ohlc_synced(
         list(config.entry_filters.custom_entry_rules)
         + list(config.exit_rules.custom_exit_rules)
     )
+    for sub in getattr(config, "sub_strategies", []) or []:
+        all_custom_rules.extend(sub.entry_filters.custom_entry_rules)
+        all_custom_rules.extend(sub.exit_rules.custom_exit_rules)
+        all_custom_rules.extend(sub.activation_rules or [])
     has_atr = any("atr(" in r.lower() for r in all_custom_rules)
 
     needs_sync = not os.path.exists(idx_path)
@@ -77,12 +81,31 @@ def ensure_index_ohlc_synced(
             logger.warning(f"Failed to auto-sync index data for {symbol}: {sync_err}")
 
 
+def _compute_sub_strategy_metrics(engine: BacktestEngine, closed_trades: List[Any]) -> Dict[str, Dict[str, Any]]:
+    """Computes per-sub-strategy trade & PnL breakdown by reusing `calculate_trade_metrics`."""
+    breakdown: Dict[str, Dict[str, Any]] = {}
+    for sub in getattr(engine, "sub_runtimes", []) or []:
+        sub_trades = [t for t in closed_trades if getattr(t, "strategy_id", "main") == sub.id]
+        tm = calculate_trade_metrics(sub_trades)
+        total_pnl = round(sum(t.get_m2m_pnl() for t in sub_trades), 2)
+        breakdown[sub.id] = {
+            "id": sub.id,
+            "name": sub.name,
+            "allocation_pct": sub.cfg.allocation_pct,
+            "activation_rules": list(sub.cfg.activation_rules or []),
+            "force_exit_on_deactivate": bool(sub.cfg.force_exit_on_deactivate),
+            "total_pnl": total_pnl,
+            **tm,
+        }
+    return breakdown
+
+
 def execute_backtest_with_metrics(
     config: BacktestConfig,
 ) -> Tuple[List[Dict[str, Any]], List[Any], Dict[str, Any]]:
     """
     Runs `BacktestEngine(config)` and returns `(daily_records, closed_trades, normalized_metrics)`.
-    Includes `execution_time_seconds`, `cagr`, and `win_rate` (0.0-1.0 ratio) in `normalized_metrics`.
+    Includes `execution_time_seconds`, `cagr`, `win_rate` (0.0-1.0 ratio), and `sub_strategy_metrics`.
     """
     start_time = time.time()
     engine = BacktestEngine(config)
@@ -100,7 +123,13 @@ def execute_backtest_with_metrics(
         symbol=getattr(config, "symbol", "SPX") or "SPX",
     )
     t_metrics = calculate_trade_metrics(closed_trades)
-    metrics = {**p_metrics, **t_metrics, "execution_time_seconds": execution_time}
+    sub_metrics = _compute_sub_strategy_metrics(engine, closed_trades)
+    metrics = {
+        **p_metrics,
+        **t_metrics,
+        "execution_time_seconds": execution_time,
+        "sub_strategy_metrics": sub_metrics,
+    }
     if "cagr" not in metrics and "annualized_return_pct" in metrics:
         metrics["cagr"] = metrics["annualized_return_pct"]
     if "win_rate" not in metrics:
@@ -136,6 +165,8 @@ class TradeResult(BaseModel):
     allocation_exceeded: bool = False
     rolled_from: Optional[str] = None
     rolled_to: Optional[str] = None
+    strategy_id: str = "main"
+    strategy_name: str = "Main"
 
 class DailyRecord(BaseModel):
     date: date
@@ -187,6 +218,7 @@ class BacktestResult(BaseModel):
     trade_metrics: TradeMetrics
     daily_records: List[DailyRecord]
     trades: List[TradeResult]
+    sub_strategy_metrics: Optional[Dict[str, Dict[str, Any]]] = None
 
 # --- API Service Function ---
 
@@ -211,6 +243,7 @@ def run_backtest_service(config_dict: Dict[str, Any]) -> BacktestResult:
         symbol=getattr(config, "symbol", "SPX") or "SPX",
     )
     trade_metrics_dict = calculate_trade_metrics(closed_trades)
+    sub_metrics_dict = _compute_sub_strategy_metrics(engine, closed_trades)
     
     # 4. Map outputs to Pydantic schemas
     daily_records_models = [DailyRecord(**r) for r in daily_records]
@@ -248,7 +281,9 @@ def run_backtest_service(config_dict: Dict[str, Any]) -> BacktestResult:
                 legs=legs_models,
                 allocation_exceeded=getattr(t, "allocation_exceeded", False),
                 rolled_from=getattr(t, "rolled_from", None),
-                rolled_to=getattr(t, "rolled_to", None)
+                rolled_to=getattr(t, "rolled_to", None),
+                strategy_id=getattr(t, "strategy_id", "main"),
+                strategy_name=getattr(t, "strategy_name", "Main"),
             )
         )
         
@@ -256,5 +291,6 @@ def run_backtest_service(config_dict: Dict[str, Any]) -> BacktestResult:
         metrics=PortfolioMetrics(**port_metrics_dict),
         trade_metrics=TradeMetrics(**trade_metrics_dict),
         daily_records=daily_records_models,
-        trades=trades_models
+        trades=trades_models,
+        sub_strategy_metrics=sub_metrics_dict,
     )

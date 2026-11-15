@@ -295,10 +295,383 @@
 		};
 	}
 
-	function applyConfigObjectToStudio(cfg: any, options: { resetMissingAdvanced?: boolean } = {}) {
+	// Composite / Sub-Strategies State (Single-Source-of-Truth Editor Binding)
+	interface SubStrategySlot {
+		id: string;
+		name: string;
+		source_run_id: number | null;
+		allocation_pct: number;
+		max_margin_usage_pct: number | null;
+		activation_rules_text: string;
+		force_exit_on_deactivate: boolean;
+		legs: any[];
+		entry_filters: any;
+		exit_rules: any;
+		roll_rules: any[];
+		sizing_mode: 'RISK_PCT' | 'STATIC';
+		risk_pct: number;
+		fixed_contracts: number;
+		policy_code?: string;
+	}
+
+	let subStrategies = $state<SubStrategySlot[]>([]);
+	let activeSubStrategyIndex = $state<number>(0);
+	let addSubStrategySelectValue = $state<string>('');
+	let slotTemplateSelectValue = $state<string>('');
+
+	function captureCurrentEditorAsSlot(
+		existing?: Partial<SubStrategySlot>,
+		fallbackIdx: number = 0
+	): SubStrategySlot {
+		const defaultName =
+			existing?.name ||
+			selectedSavedStrategy ||
+			(selectedPreset !== 'CUSTOM' ? selectedPreset.replace(/_/g, ' ') : `Strategie ${fallbackIdx + 1}`);
+		return {
+			id: existing?.id || `sub_${fallbackIdx + 1}`,
+			name: defaultName,
+			source_run_id: existing?.source_run_id ?? null,
+			allocation_pct: existing?.allocation_pct ?? 1.0,
+			max_margin_usage_pct: existing?.max_margin_usage_pct ?? null,
+			activation_rules_text: existing?.activation_rules_text ?? '',
+			force_exit_on_deactivate: Boolean(existing?.force_exit_on_deactivate),
+			legs: serializeLegsForConfig(legs),
+			entry_filters: serializeStudioEntryFilters(),
+			exit_rules: serializeStudioExitRules(),
+			roll_rules: buildRollRules(),
+			sizing_mode: sizingMode,
+			risk_pct: riskPct,
+			fixed_contracts: fixedContracts,
+			policy_code: policyCode.trim() ? policyCode.trim() : undefined
+		};
+	}
+
+	function normalizeSubStrategyObject(raw: any, idx: number): SubStrategySlot {
+		const actRules = Array.isArray(raw?.activation_rules)
+			? raw.activation_rules.join('\n')
+			: typeof raw?.activation_rules_text === 'string'
+				? raw.activation_rules_text
+				: '';
+		return {
+			id: String(raw?.id || `sub_${idx + 1}`),
+			name: String(raw?.name || `Strategie ${idx + 1}`),
+			source_run_id: raw?.source_run_id !== undefined && raw?.source_run_id !== null ? Number(raw.source_run_id) : null,
+			allocation_pct: raw?.allocation_pct !== undefined && raw?.allocation_pct !== null ? Number(raw.allocation_pct) : 0.5,
+			max_margin_usage_pct:
+				raw?.max_margin_usage_pct !== undefined && raw?.max_margin_usage_pct !== null
+					? Number(raw.max_margin_usage_pct)
+					: null,
+			activation_rules_text: actRules,
+			force_exit_on_deactivate: Boolean(raw?.force_exit_on_deactivate),
+			legs: serializeLegsForConfig(Array.isArray(raw?.legs) && raw.legs.length > 0 ? raw.legs : legs),
+			entry_filters: raw?.entry_filters || serializeStudioEntryFilters(),
+			exit_rules: raw?.exit_rules || serializeStudioExitRules(),
+			roll_rules: Array.isArray(raw?.roll_rules) ? raw.roll_rules : [],
+			sizing_mode: (raw?.sizing_mode === 'STATIC' || raw?.sizing_mode === 'RISK_PCT') ? raw.sizing_mode : sizingMode,
+			risk_pct: raw?.risk_pct !== undefined && raw?.risk_pct !== null ? Number(raw.risk_pct) : riskPct,
+			fixed_contracts: raw?.fixed_contracts !== undefined && raw?.fixed_contracts !== null ? Number(raw.fixed_contracts) : 1,
+			policy_code: raw?.policy_code || undefined
+		};
+	}
+
+	function syncActiveEditorToSlot() {
+		if (subStrategies.length === 0) return;
+		const idx = Math.max(0, Math.min(activeSubStrategyIndex, subStrategies.length - 1));
+		const cur = subStrategies[idx];
+		subStrategies[idx] = captureCurrentEditorAsSlot(cur, idx);
+	}
+
+	function loadSlotIntoEditor(idx: number) {
+		if (idx < 0 || idx >= subStrategies.length) return;
+		const slot = subStrategies[idx];
+		applyConfigObjectToStudio(
+			{
+				legs: slot.legs,
+				entry_filters: slot.entry_filters,
+				exit_rules: slot.exit_rules,
+				roll_rules: slot.roll_rules,
+				sizing_mode: slot.sizing_mode,
+				risk_pct: slot.risk_pct,
+				fixed_contracts: slot.fixed_contracts
+			},
+			{ resetMissingAdvanced: true, preserveSubStrategies: true }
+		);
+		policyCode = slot.policy_code || '';
+		if (policyCode) {
+			showPolicyEditor = true;
+			validatePolicyCode();
+		} else {
+			policyValidationStatus = null;
+		}
+	}
+
+	function selectSubStrategyTab(idx: number) {
+		if (idx === activeSubStrategyIndex || idx < 0 || idx >= subStrategies.length) return;
+		syncActiveEditorToSlot();
+		activeSubStrategyIndex = idx;
+		loadSlotIntoEditor(idx);
+	}
+
+	function buildPresetSlotConfig(preset: PresetKey): Partial<SubStrategySlot> {
+		let presetLegs: OptionLeg[] = [];
+		let tp = 0.50;
+		let sl = 2.00;
+		let label = preset.replace(/_/g, ' ');
+		if (preset === 'BULL_PUT_SPREAD') {
+			label = 'Bull Put Spread';
+			presetLegs = [
+				{ action: 'SELL', option_type: 'P', mode: 'DELTA', target_delta: 0.20, target_dte: 30, contracts: 1 },
+				{ action: 'BUY', option_type: 'P', mode: 'OFFSET', strike_offset: -25, target_dte: 30, contracts: 1 }
+			];
+		} else if (preset === 'BEAR_CALL_SPREAD') {
+			label = 'Bear Call Spread';
+			presetLegs = [
+				{ action: 'SELL', option_type: 'C', mode: 'DELTA', target_delta: 0.20, target_dte: 30, contracts: 1 },
+				{ action: 'BUY', option_type: 'C', mode: 'OFFSET', strike_offset: 25, target_dte: 30, contracts: 1 }
+			];
+		} else if (preset === 'IRON_CONDOR') {
+			label = 'Iron Condor';
+			presetLegs = [
+				{ action: 'SELL', option_type: 'P', mode: 'DELTA', target_delta: 0.15, target_dte: 45, contracts: 1 },
+				{ action: 'BUY', option_type: 'P', mode: 'OFFSET', strike_offset: -25, target_dte: 45, contracts: 1 },
+				{ action: 'SELL', option_type: 'C', mode: 'DELTA', target_delta: 0.15, target_dte: 45, contracts: 1 },
+				{ action: 'BUY', option_type: 'C', mode: 'OFFSET', strike_offset: 25, target_dte: 45, contracts: 1 }
+			];
+		} else if (preset === 'STRANGLE') {
+			label = 'Short Strangle';
+			presetLegs = [
+				{ action: 'SELL', option_type: 'P', mode: 'DELTA', target_delta: 0.16, target_dte: 45, contracts: 1 },
+				{ action: 'SELL', option_type: 'C', mode: 'DELTA', target_delta: 0.16, target_dte: 45, contracts: 1 }
+			];
+			sl = 2.50;
+		} else {
+			label = 'Naked Put';
+			presetLegs = [
+				{ action: 'SELL', option_type: 'P', mode: 'DELTA', target_delta: 0.20, target_dte: 30, contracts: 1 }
+			];
+			sl = 2.50;
+		}
+		return {
+			name: label,
+			legs: serializeLegsForConfig(presetLegs),
+			entry_filters: serializeStudioEntryFilters(),
+			exit_rules: { profit_target_pct: tp, stop_loss_pct: sl, dte_limit: 2, custom_exit_rules: [] },
+			roll_rules: [],
+			sizing_mode: sizingMode,
+			risk_pct: riskPct,
+			fixed_contracts: fixedContracts
+		};
+	}
+
+	function resolveTemplateSource(sourceSpec: string): Partial<SubStrategySlot> {
+		if (!sourceSpec || sourceSpec === 'DUPLICATE') {
+			return {
+				name: `Strategie ${subStrategies.length + 1}`,
+				legs: serializeLegsForConfig(legs),
+				entry_filters: serializeStudioEntryFilters(),
+				exit_rules: serializeStudioExitRules(),
+				roll_rules: buildRollRules(),
+				sizing_mode: sizingMode,
+				risk_pct: riskPct,
+				fixed_contracts: fixedContracts,
+				policy_code: policyCode.trim() ? policyCode.trim() : undefined
+			};
+		}
+		if (sourceSpec.startsWith('PRESET:')) {
+			return buildPresetSlotConfig(sourceSpec.replace('PRESET:', '') as PresetKey);
+		}
+		if (sourceSpec.startsWith('SAVED:')) {
+			const sName = sourceSpec.replace('SAVED:', '');
+			const s = savedStrategies[sName];
+			if (s) {
+				return {
+					name: sName,
+					legs: serializeLegsForConfig(s.legs || legs),
+					entry_filters: s.entry_filters || serializeStudioEntryFilters(),
+					exit_rules: s.exit_rules || serializeStudioExitRules(),
+					roll_rules: s.roll_rules || [],
+					sizing_mode: s.sizing_mode || sizingMode,
+					risk_pct: s.risk_pct ?? riskPct,
+					fixed_contracts: s.fixed_contracts ?? fixedContracts,
+					policy_code: s.policy_code || undefined
+				};
+			}
+		}
+		if (sourceSpec.startsWith('EXP:')) {
+			const expId = sourceSpec.replace('EXP:', '');
+			const exp = topExperiments.find((e) => String(e.run_id ?? e.id ?? e.hypothesis_id) === expId);
+			if (exp && exp.config) {
+				const c = exp.config;
+				return {
+					name: (exp.hypothesis_text || `Run #${exp.run_id || exp.id}`).slice(0, 38),
+					source_run_id: exp.run_id ? Number(exp.run_id) : null,
+					legs: serializeLegsForConfig(c.legs || legs),
+					entry_filters: c.entry_filters || serializeStudioEntryFilters(),
+					exit_rules: c.exit_rules || serializeStudioExitRules(),
+					roll_rules: c.roll_rules || [],
+					sizing_mode: c.sizing_mode || sizingMode,
+					risk_pct: c.risk_pct ?? riskPct,
+					fixed_contracts: c.fixed_contracts ?? fixedContracts,
+					policy_code: exp.policy_code || c.policy_code || undefined
+				};
+			}
+		}
+		return buildPresetSlotConfig('BEAR_CALL_SPREAD');
+	}
+
+	function addSubStrategyFromSource(sourceSpec: string = 'PRESET:BEAR_CALL_SPREAD') {
+		if (subStrategies.length === 0) {
+			const firstSlot = captureCurrentEditorAsSlot({ id: 'sub_1', allocation_pct: 0.6 }, 0);
+			const secondPartial = resolveTemplateSource(sourceSpec);
+			const secondSlot = normalizeSubStrategyObject(
+				{
+					...secondPartial,
+					id: 'sub_2',
+					allocation_pct: 0.4
+				},
+				1
+			);
+			subStrategies = [firstSlot, secondSlot];
+			activeSubStrategyIndex = 1;
+			loadSlotIntoEditor(1);
+		} else {
+			syncActiveEditorToSlot();
+			const nextIdx = subStrategies.length;
+			const nextId = `sub_${Date.now().toString(36).slice(-4)}_${nextIdx + 1}`;
+			const nextPartial = resolveTemplateSource(sourceSpec);
+			const equalShare = Number((1.0 / (nextIdx + 1)).toFixed(2));
+			const updated = subStrategies.map((s) => ({ ...s, allocation_pct: equalShare }));
+			const newSlot = normalizeSubStrategyObject(
+				{
+					...nextPartial,
+					id: nextId,
+					allocation_pct: Number((1.0 - equalShare * nextIdx).toFixed(2))
+				},
+				nextIdx
+			);
+			subStrategies = [...updated, newSlot];
+			activeSubStrategyIndex = nextIdx;
+			loadSlotIntoEditor(nextIdx);
+		}
+		addSubStrategySelectValue = '';
+	}
+
+	function applyTemplateToActiveSlot(sourceSpec: string) {
+		if (!sourceSpec || subStrategies.length === 0) return;
+		const idx = activeSubStrategyIndex;
+		const cur = subStrategies[idx];
+		const partial = resolveTemplateSource(sourceSpec);
+		subStrategies[idx] = normalizeSubStrategyObject(
+			{
+				...cur,
+				...partial,
+				id: cur.id,
+				allocation_pct: cur.allocation_pct,
+				max_margin_usage_pct: cur.max_margin_usage_pct,
+				activation_rules_text: cur.activation_rules_text,
+				force_exit_on_deactivate: cur.force_exit_on_deactivate
+			},
+			idx
+		);
+		loadSlotIntoEditor(idx);
+		slotTemplateSelectValue = '';
+	}
+
+	function removeSubStrategySlot(idx: number) {
+		if (subStrategies.length <= 1) {
+			subStrategies = [];
+			activeSubStrategyIndex = 0;
+			return;
+		}
+		syncActiveEditorToSlot();
+		const remaining = subStrategies.filter((_, i) => i !== idx);
+		if (remaining.length === 1) {
+			const only = remaining[0];
+			subStrategies = [];
+			activeSubStrategyIndex = 0;
+			applyConfigObjectToStudio(only, { resetMissingAdvanced: true, preserveSubStrategies: true });
+			policyCode = only.policy_code || '';
+			return;
+		}
+		const totalAlloc = remaining.reduce((acc, s) => acc + (Number(s.allocation_pct) || 0), 0);
+		subStrategies = remaining.map((s) => ({
+			...s,
+			allocation_pct: totalAlloc > 0 ? Number((s.allocation_pct / totalAlloc).toFixed(2)) : Number((1 / remaining.length).toFixed(2))
+		}));
+		activeSubStrategyIndex = Math.min(activeSubStrategyIndex, subStrategies.length - 1);
+		loadSlotIntoEditor(activeSubStrategyIndex);
+	}
+
+	function equalizeSubStrategyAllocations() {
+		if (subStrategies.length === 0) return;
+		syncActiveEditorToSlot();
+		const share = Number((1.0 / subStrategies.length).toFixed(2));
+		subStrategies = subStrategies.map((s, idx) => ({
+			...s,
+			allocation_pct: idx === subStrategies.length - 1 ? Number((1.0 - share * (subStrategies.length - 1)).toFixed(2)) : share
+		}));
+	}
+
+	function serializeSubStrategiesForPayload(): any[] | undefined {
+		if (subStrategies.length === 0) return undefined;
+		syncActiveEditorToSlot();
+		return subStrategies.map((s, idx) => ({
+			id: s.id || `sub_${idx + 1}`,
+			name: s.name || `Strategie ${idx + 1}`,
+			source_run_id: s.source_run_id ?? null,
+			allocation_pct: Number(s.allocation_pct ?? 1.0),
+			max_margin_usage_pct: parseOptionalFloat(s.max_margin_usage_pct),
+			activation_rules: (s.activation_rules_text || '')
+				.split('\n')
+				.map((r) => r.trim())
+				.filter(Boolean),
+			force_exit_on_deactivate: Boolean(s.force_exit_on_deactivate),
+			legs: serializeLegsForConfig(s.legs),
+			entry_filters: s.entry_filters,
+			exit_rules: s.exit_rules,
+			roll_rules: s.roll_rules || [],
+			sizing_mode: s.sizing_mode || 'RISK_PCT',
+			risk_pct: Number(s.risk_pct ?? 0.015),
+			fixed_contracts: Number(s.fixed_contracts ?? 1),
+			policy_code: s.policy_code?.trim() ? s.policy_code.trim() : undefined
+		}));
+	}
+
+	function addExperimentAsSubStrategy(exp: any) {
+		if (!exp) return;
+		const expId = String(exp.run_id ?? exp.id ?? exp.hypothesis_id);
+		addSubStrategyFromSource(`EXP:${expId}`);
+		saveFeedbackMessage = `"${(exp.hypothesis_text || `Run #${expId}`).slice(0, 32)}" als Sub-Strategie hinzugefügt!`;
+		setTimeout(() => (saveFeedbackMessage = null), 3500);
+		switchTab('studio');
+	}
+
+	function applyConfigObjectToStudio(cfg: any, options: { resetMissingAdvanced?: boolean; preserveSubStrategies?: boolean } = {}) {
 		if (!cfg || typeof cfg !== 'object') return;
 		const sym = inferSymbolFromConfig(cfg);
 		if (sym) onSymbolChange(sym);
+
+		if (!options.preserveSubStrategies) {
+			if (Array.isArray(cfg.sub_strategies) && cfg.sub_strategies.length > 0) {
+				subStrategies = cfg.sub_strategies.map((s: any, idx: number) => normalizeSubStrategyObject(s, idx));
+				activeSubStrategyIndex = 0;
+				const first = subStrategies[0];
+				cfg = {
+					...cfg,
+					legs: first.legs,
+					entry_filters: first.entry_filters,
+					exit_rules: first.exit_rules,
+					roll_rules: first.roll_rules,
+					sizing_mode: first.sizing_mode,
+					risk_pct: first.risk_pct,
+					fixed_contracts: first.fixed_contracts,
+					policy_code: first.policy_code || cfg.policy_code
+				};
+			} else {
+				subStrategies = [];
+				activeSubStrategyIndex = 0;
+			}
+		}
 
 		if (cfg.start_date) startDate = cfg.start_date;
 		if (cfg.end_date) endDate = cfg.end_date;
@@ -374,6 +747,7 @@
 		isSavingStrategy = true;
 		const stratName = newStrategyName.trim();
 		const currentSymbol = dataSymbol || 'SPX';
+		const subPayload = serializeSubStrategiesForPayload();
 		const strategyData = strategyToSaveOverride ? { ...strategyToSaveOverride } : {
 			symbol: currentSymbol,
 			start_date: startDate,
@@ -392,7 +766,8 @@
 			entry_filters: serializeStudioEntryFilters(),
 			exit_rules: serializeStudioExitRules(),
 			roll_rules: buildRollRules(),
-			policy_code: policyCode.trim() ? policyCode.trim() : undefined
+			policy_code: policyCode.trim() ? policyCode.trim() : undefined,
+			sub_strategies: subPayload
 		};
 
 		try {
@@ -835,6 +1210,16 @@
 			applyRollRulesFromConfig(suggested.roll_rules);
 		}
 
+		if (Array.isArray(suggested.sub_strategies) && suggested.sub_strategies.length > 0) {
+			newModified['Sub-Strategien'] = {
+				oldValue: subStrategies.length > 0 ? `${subStrategies.length} Slots` : 'Einzelstrategie',
+				newValue: `${suggested.sub_strategies.length} Slots`
+			};
+			subStrategies = suggested.sub_strategies.map((s: any, idx: number) => normalizeSubStrategyObject(s, idx));
+			activeSubStrategyIndex = 0;
+			loadSlotIntoEditor(0);
+		}
+
 		if (customPolicy) {
 			newModified['Composable Policy'] = { oldValue: policyCode ? 'Bisherige Policy' : 'Keine', newValue: 'Neue synthetisierte Policy' };
 			policyCode = customPolicy;
@@ -852,6 +1237,7 @@
 		chatInput = '';
 		isChatLoading = true;
 
+		const subPayload = serializeSubStrategiesForPayload();
 		const currentCfg = {
 			symbol: dataSymbol || 'SPX',
 			start_date: startDate,
@@ -869,7 +1255,8 @@
 			sharpe_frequency: sharpeFrequency,
 			close_open_trades_on_end: closeOpenTradesOnEnd,
 			roll_rules: buildRollRules(),
-			policy_code: policyCode || undefined
+			policy_code: policyCode || undefined,
+			sub_strategies: subPayload
 		};
 
 		try {
@@ -934,8 +1321,20 @@
 	>([]);
 	let trades = $state<any[]>([]);
 	let tradesFilter = $state<'ALL' | 'WINS' | 'LOSSES'>('ALL');
+	let tradesStrategyFilter = $state<string>('ALL');
+	let availableTradeStrategies = $derived.by(() => {
+		const map = new Map<string, string>();
+		for (const t of trades) {
+			const sid = t.strategy_id || 'main';
+			if (!map.has(sid)) {
+				map.set(sid, t.strategy_name || sid);
+			}
+		}
+		return Array.from(map.entries()).map(([id, name]) => ({ id, name }));
+	});
 	let filteredTrades = $derived(
 		trades.filter((t) => {
+			if (tradesStrategyFilter !== 'ALL' && (t.strategy_id || 'main') !== tradesStrategyFilter) return false;
 			if (tradesFilter === 'WINS') return t.pnl > 0;
 			if (tradesFilter === 'LOSSES') return t.pnl <= 0;
 			return true;
@@ -1063,6 +1462,7 @@
 
 	function buildStudioBacktestPayload() {
 		const currentSymbol = dataSymbol || 'SPX';
+		const subPayload = serializeSubStrategiesForPayload();
 		return {
 			symbol: currentSymbol,
 			start_date: startDate,
@@ -1082,7 +1482,8 @@
 			earn_interest: earnInterest,
 			sharpe_frequency: sharpeFrequency,
 			close_open_trades_on_end: closeOpenTradesOnEnd,
-			policy_code: policyCode.trim() ? policyCode.trim() : undefined
+			policy_code: policyCode.trim() ? policyCode.trim() : undefined,
+			sub_strategies: subPayload
 		};
 	}
 
@@ -1236,6 +1637,11 @@
 			id: 'filters',
 			label: '🔍 Markt- & VIX-Filter',
 			prompt: 'Finde profitable Entry-Filter mit VIX-Regime (vix < 25), Trend (SMA 50/200) und Volatilität (ATR).'
+		},
+		{
+			id: 'composite',
+			label: '🧩 Kombi-Portfolio & Regime-Switch',
+			prompt: 'Optimiere die Kapital-Allokation und VIX/Trend-Regime-Aktivierungsregeln der Sub-Strategien für minimalen Drawdown und maximale Sharpe Ratio.'
 		}
 	];
 
@@ -1290,7 +1696,8 @@
 				dteLimit: s.exit_rules?.dte_limit !== undefined ? s.exit_rules.dte_limit : dteLimit,
 				customExitRules: s.exit_rules?.custom_exit_rules || [],
 				roll_rules: s.roll_rules || [],
-				policyCode: s.policy_code || ''
+				policyCode: s.policy_code || '',
+				sub_strategies: Array.isArray(s.sub_strategies) ? s.sub_strategies : []
 			};
 		}
 
@@ -1357,7 +1764,8 @@
 				dteLimit: 21,
 				customExitRules: [],
 				roll_rules: [],
-				policyCode: ''
+				policyCode: '',
+				sub_strategies: []
 			};
 		}
 
@@ -1395,12 +1803,14 @@
 					dteLimit: c.exit_rules?.dte_limit !== undefined ? c.exit_rules.dte_limit : dteLimit,
 					customExitRules: c.exit_rules?.custom_exit_rules || [],
 					roll_rules: c.roll_rules || [],
-					policyCode: c.policy_code || exp.policy_code || ''
+					policyCode: c.policy_code || exp.policy_code || '',
+					sub_strategies: Array.isArray(c.sub_strategies) ? c.sub_strategies : []
 				};
 			}
 		}
 
 		// Default: Studio
+		const studioSubStrategies = serializeSubStrategiesForPayload();
 		return {
 			name: selectedSavedStrategy || (selectedPreset !== 'CUSTOM' ? selectedPreset.replace(/_/g, ' ') : 'Aktuelle Studio-Strategie'),
 			sourceLabel: selectedSavedStrategy ? `Studio (Gespeichert: ${selectedSavedStrategy})` : 'Aktuelle Studio-Konfiguration',
@@ -1431,7 +1841,8 @@
 			dteLimit: dteLimit === null || dteLimit === undefined ? null : Math.max(0, Number(dteLimit)),
 			customExitRules: customExitRulesText.split('\n').map((s) => s.trim()).filter(Boolean),
 			roll_rules: buildRollRules(),
-			policyCode
+			policyCode,
+			sub_strategies: studioSubStrategies
 		};
 	}
 
@@ -1484,7 +1895,8 @@
 					dte_limit: b.dteLimit,
 					custom_exit_rules: b.customExitRules
 				},
-				roll_rules: b.roll_rules
+				roll_rules: b.roll_rules,
+				sub_strategies: b.sub_strategies || []
 			},
 			{ resetMissingAdvanced: true }
 		);
@@ -1630,7 +2042,8 @@
 				custom_exit_rules: baselineCfg.customExitRules
 			},
 			roll_rules: baselineCfg.roll_rules || [],
-			policy_code: baselineCfg.policyCode ? baselineCfg.policyCode : undefined
+			policy_code: baselineCfg.policyCode ? baselineCfg.policyCode : undefined,
+			sub_strategies: baselineCfg.sub_strategies || []
 		};
 
 		try {
@@ -1795,6 +2208,7 @@
 		{ slug: 'short_strangle', label: 'Short Strangle' },
 		{ slug: '112_trade', label: '1-1-2 Trade' },
 		{ slug: 'ratio_spread', label: 'Ratio Spread' },
+		{ slug: 'composite', label: 'Composite Strategy' },
 		{ slug: 'custom', label: 'Custom Strategy' }
 	]);
 	let kbDomains = $state<{ slug: string; label: string }[]>([
@@ -2322,6 +2736,17 @@
 	function getCoreParamPills(exp: any): { label: string; cls: string; tip?: string }[] {
 		const cfg = exp.config || {};
 		const pills: { label: string; cls: string; tip?: string }[] = [];
+
+		if (Array.isArray(cfg.sub_strategies) && cfg.sub_strategies.length > 1) {
+			for (const s of cfg.sub_strategies) {
+				const allocPct = Math.round(Number(s.allocation_pct ?? 0.5) * 100);
+				const actTxt = Array.isArray(s.activation_rules) && s.activation_rules.length > 0 ? ` [${s.activation_rules.join(', ')}]` : '';
+				pills.push({
+					label: `🧩 ${s.name || s.id} (${allocPct}%)${actTxt}`,
+					cls: 'bg-purple-500/15 text-purple-300 border-purple-500/30'
+				});
+			}
+		}
 
 		// 1. Legs / Structure (DTE & Delta / Wings)
 		if (cfg.legs && Array.isArray(cfg.legs) && cfg.legs.length > 0) {
@@ -3112,6 +3537,240 @@
 							</button>
 						</div>
 					{/if}
+
+					<!-- Section 0: Composite Sub-Strategy Tab Bar & Slot Settings -->
+					<div class="rounded-xl border border-slate-800 bg-slate-900/90 p-3.5 shadow-xl space-y-3">
+						<div class="flex flex-wrap items-center justify-between gap-2">
+							<div class="flex flex-wrap items-center gap-1.5">
+								<span class="text-[11px] font-bold uppercase tracking-wider text-slate-400 mr-1">
+									🧩 Strategie-Aufbau:
+								</span>
+								{#if subStrategies.length === 0}
+									<span class="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-950/40 px-2.5 py-1 text-xs font-semibold text-sky-300">
+										<span>Einzelstrategie (100% Portfolio)</span>
+									</span>
+								{:else}
+									{#each subStrategies as slot, sIdx}
+										<div class="inline-flex items-center rounded-lg border transition {activeSubStrategyIndex === sIdx ? 'border-purple-500 bg-purple-950/50 text-purple-200 shadow-sm' : 'border-slate-700/80 bg-slate-950/70 text-slate-400 hover:text-slate-200'}">
+											<button
+												type="button"
+												onclick={() => selectSubStrategyTab(sIdx)}
+												class="flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold"
+											>
+												<span class="font-mono text-[10px] opacity-75">#{sIdx + 1}</span>
+												<span>{slot.name || `Slot ${sIdx + 1}`}</span>
+												<span class="rounded bg-slate-900/80 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
+													{Math.round((slot.allocation_pct ?? 0.5) * 100)}%
+												</span>
+												{#if slot.activation_rules_text && slot.activation_rules_text.trim()}
+													<span class="rounded bg-amber-500/20 px-1 py-0.5 font-mono text-[9px] text-amber-300" title={slot.activation_rules_text}>
+														Regime
+													</span>
+												{/if}
+											</button>
+											<button
+												type="button"
+												onclick={() => removeSubStrategySlot(sIdx)}
+												title="Sub-Strategie entfernen"
+												class="px-1.5 py-1 text-slate-500 hover:text-rose-400 transition border-l border-slate-800"
+											>
+												&times;
+											</button>
+										</div>
+									{/each}
+								{/if}
+							</div>
+
+							<div class="flex flex-wrap items-center gap-1.5">
+								{#if subStrategies.length > 1}
+									<button
+										type="button"
+										onclick={equalizeSubStrategyAllocations}
+										title="Kapital-Allokation gleichmäßig auf alle Sub-Strategien verteilen"
+										class="rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-300 hover:bg-slate-700 hover:text-white transition"
+									>
+										Gleichgewichten
+									</button>
+								{/if}
+								<button
+									type="button"
+									onclick={() => addSubStrategyFromSource('CURRENT')}
+									class="flex items-center gap-1 rounded-lg bg-purple-600/30 border border-purple-500/40 px-2.5 py-1 text-[11px] font-semibold text-purple-200 hover:bg-purple-600 hover:text-white transition"
+								>
+									<Plus class="h-3.5 w-3.5" />
+									<span>+ Sub-Strategie</span>
+								</button>
+								<select
+									bind:value={addSubStrategySelectValue}
+									onchange={(e) => {
+										const val = e.currentTarget.value;
+										if (val) addSubStrategyFromSource(val);
+									}}
+									class="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-[11px] text-slate-300 focus:border-purple-500 focus:outline-none max-w-[230px]"
+								>
+									<option value="">+ Aus Vorlage / Leaderboard...</option>
+									<option value="CURRENT">Aktuelle Editor-Strategie duplizieren</option>
+									<optgroup label="Standard-Presets">
+										<option value="PRESET:BULL_PUT_SPREAD">Bull Put Credit Spread</option>
+										<option value="PRESET:BEAR_CALL_SPREAD">Bear Call Credit Spread</option>
+										<option value="PRESET:IRON_CONDOR">Iron Condor</option>
+										<option value="PRESET:STRANGLE">Short Strangle</option>
+										<option value="PRESET:NAKED_PUT">Short Naked Put</option>
+										<option value="PRESET:LONG_PUT_HEDGE">Long Put Tail-Hedge</option>
+									</optgroup>
+									{#if Object.keys(savedStrategies).length > 0}
+										<optgroup label="Gespeicherte Strategien">
+											{#each Object.keys(savedStrategies) as sName}
+												<option value={`SAVED:${sName}`}>{sName}</option>
+											{/each}
+										</optgroup>
+									{/if}
+									{#if topExperiments.length > 0}
+										<optgroup label="Top Leaderboard Runs">
+											{#each topExperiments.slice(0, 15) as exp}
+												{@const expId = exp.run_id ?? exp.id ?? exp.hypothesis_id}
+												<option value={`EXP:${expId}`}>
+													[{exp.strategy_label || exp.strategy_type || 'Run'}] SR {exp.sharpe_ratio?.toFixed(2)} — {(exp.hypothesis_text || '').slice(0, 38)}
+												</option>
+											{/each}
+										</optgroup>
+									{/if}
+								</select>
+							</div>
+						</div>
+
+						{#if subStrategies.length > 0 && subStrategies[activeSubStrategyIndex]}
+							{@const activeSlot = subStrategies[activeSubStrategyIndex]}
+							<div class="rounded-lg border border-purple-500/30 bg-slate-950/80 p-3 space-y-2.5 text-xs">
+								<div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-2">
+									<div class="flex items-center gap-2">
+										<span class="rounded bg-purple-500/20 border border-purple-500/40 px-2 py-0.5 font-mono text-[10px] font-bold text-purple-300">
+											Aktiver Slot #{activeSubStrategyIndex + 1}
+										</span>
+										<span class="text-[11px] text-slate-400">
+											Alle Regler unten (Legs, Entry, Exit, Rolling, Sizing) bearbeiten direkt diesen Slot.
+										</span>
+									</div>
+									<div class="flex items-center gap-1.5">
+										<span class="text-[11px] text-slate-400">Vorlage in Slot laden:</span>
+										<select
+											value=""
+											onchange={(e) => {
+												const v = e.currentTarget.value;
+												if (v) {
+													applyTemplateToActiveSlot(v);
+													e.currentTarget.value = '';
+												}
+											}}
+											class="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-200 max-w-[200px]"
+										>
+											<option value="">Vorlage wählen...</option>
+											<optgroup label="Standard-Presets">
+												<option value="PRESET:BULL_PUT_SPREAD">Bull Put Credit Spread</option>
+												<option value="PRESET:BEAR_CALL_SPREAD">Bear Call Credit Spread</option>
+												<option value="PRESET:IRON_CONDOR">Iron Condor</option>
+												<option value="PRESET:STRANGLE">Short Strangle</option>
+												<option value="PRESET:NAKED_PUT">Short Naked Put</option>
+												<option value="PRESET:LONG_PUT_HEDGE">Long Put Tail-Hedge</option>
+											</optgroup>
+											{#if Object.keys(savedStrategies).length > 0}
+												<optgroup label="Gespeicherte Strategien">
+													{#each Object.keys(savedStrategies) as sName}
+														<option value={`SAVED:${sName}`}>{sName}</option>
+													{/each}
+												</optgroup>
+											{/if}
+											{#if topExperiments.length > 0}
+												<optgroup label="Top Leaderboard Runs">
+													{#each topExperiments.slice(0, 15) as exp}
+														{@const expId = exp.run_id ?? exp.id ?? exp.hypothesis_id}
+														<option value={`EXP:${expId}`}>
+															SR {exp.sharpe_ratio?.toFixed(2)} — {(exp.hypothesis_text || '').slice(0, 35)}
+														</option>
+													{/each}
+												</optgroup>
+											{/if}
+										</select>
+									</div>
+								</div>
+
+								<div class="grid grid-cols-1 sm:grid-cols-12 gap-3 items-start">
+									<div class="sm:col-span-3">
+										<label class="block text-[10px] font-bold uppercase text-slate-400 mb-1" for="sub-slot-name">
+											Slot-Name
+										</label>
+										<input
+											id="sub-slot-name"
+											type="text"
+											bind:value={subStrategies[activeSubStrategyIndex].name}
+											placeholder="z.B. Core PCS"
+											class="w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
+										/>
+									</div>
+
+									<div class="sm:col-span-2">
+										<label class="block text-[10px] font-bold uppercase text-slate-400 mb-1" for="sub-slot-alloc">
+											Kapital-Allokation (%)
+										</label>
+										<input
+											id="sub-slot-alloc"
+											type="number"
+											min="5"
+											max="100"
+											step="5"
+											value={Math.round((activeSlot.allocation_pct ?? 0.5) * 100)}
+											oninput={(e) => {
+												const pct = Math.max(1, Math.min(100, Number(e.currentTarget.value) || 50));
+												subStrategies[activeSubStrategyIndex].allocation_pct = Number((pct / 100).toFixed(2));
+											}}
+											class="w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-mono text-emerald-400"
+										/>
+									</div>
+
+									<div class="sm:col-span-2">
+										<label class="block text-[10px] font-bold uppercase text-slate-400 mb-1" for="sub-slot-margin">
+											Max Sub-Margin (%)
+										</label>
+										<input
+											id="sub-slot-margin"
+											type="number"
+											min="5"
+											max="100"
+											step="5"
+											placeholder="Auto"
+											value={activeSlot.max_margin_usage_pct !== null && activeSlot.max_margin_usage_pct !== undefined ? Math.round(activeSlot.max_margin_usage_pct * 100) : ''}
+											oninput={(e) => {
+												const raw = e.currentTarget.value.trim();
+												subStrategies[activeSubStrategyIndex].max_margin_usage_pct = raw === '' ? null : Number((Math.max(1, Math.min(100, Number(raw))) / 100).toFixed(2));
+											}}
+											class="w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-mono text-slate-200"
+										/>
+									</div>
+
+									<div class="sm:col-span-5">
+										<label class="block text-[10px] font-bold uppercase text-slate-400 mb-1" for="sub-slot-regime">
+											Regime-Aktivierung (1 Regel pro Zeile, leer = immer aktiv)
+										</label>
+										<textarea
+											id="sub-slot-regime"
+											rows="1"
+											bind:value={subStrategies[activeSubStrategyIndex].activation_rules_text}
+											placeholder="z.B. vix < 25 oder close > sma(200)"
+											class="w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs font-mono text-amber-300"
+										></textarea>
+										<label class="mt-1.5 flex items-center gap-1.5 text-[11px] text-slate-400 cursor-pointer select-none">
+											<input
+												type="checkbox"
+												bind:checked={subStrategies[activeSubStrategyIndex].force_exit_on_deactivate}
+												class="h-3.5 w-3.5 rounded border-slate-700 bg-slate-900 text-purple-600"
+											/>
+											<span>Bei Regime-Wechsel offene Trades dieses Slots sofort schließen (Force Exit statt Run-Off)</span>
+										</label>
+									</div>
+								</div>
+							</div>
+						{/if}
+					</div>
 
 					<!-- Section 1: Multi-Leg Options Builder -->
 					<div class="rounded-xl border border-slate-800 bg-slate-900/80 p-4 shadow-xl">
@@ -4215,6 +4874,67 @@
 							</div>
 						</div>
 
+						<!-- Section 4a-bis: Sub-Strategy Attribution Breakdown (Composite Only) -->
+						{#if backtestMetrics.sub_strategy_metrics && Object.keys(backtestMetrics.sub_strategy_metrics).length > 1}
+							<div class="rounded-xl border border-purple-900/50 bg-slate-900/90 p-4 shadow-xl space-y-2.5">
+								<div class="flex items-center justify-between border-b border-slate-800 pb-2">
+									<div class="flex items-center gap-2">
+										<Layers class="h-4 w-4 text-purple-400" />
+										<h3 class="text-xs font-bold uppercase tracking-wider text-slate-200">
+											🧩 Sub-Strategie Performance-Attribution
+										</h3>
+									</div>
+									<span class="text-[11px] text-slate-400">
+										Aufschlüsselung des Gesamtportfolios nach Teilstrategie
+									</span>
+								</div>
+								<div class="overflow-x-auto">
+									<table class="w-full text-left text-xs font-mono">
+										<thead class="text-[10px] uppercase text-slate-400 border-b border-slate-800 font-sans">
+											<tr>
+												<th class="p-2">Sub-Strategie</th>
+												<th class="p-2">Allokation</th>
+												<th class="p-2">Trades (W/L)</th>
+												<th class="p-2">Win Rate</th>
+												<th class="p-2">Profit Factor</th>
+												<th class="p-2">&Oslash; PnL / Trade</th>
+												<th class="p-2 text-right">Gesamt-PnL ($)</th>
+											</tr>
+										</thead>
+										<tbody class="divide-y divide-slate-800/60">
+											{#each Object.entries(backtestMetrics.sub_strategy_metrics) as [subId, sm]}
+												{@const sMetric = sm as any}
+												<tr class="hover:bg-slate-800/40">
+													<td class="p-2 font-sans font-semibold text-purple-300">
+														{sMetric.name || subId}
+													</td>
+													<td class="p-2 text-slate-300">
+														{Math.round((sMetric.allocation_pct ?? 0.5) * 100)}%
+													</td>
+													<td class="p-2 text-slate-200">
+														{sMetric.total_trades ?? 0}
+														<span class="text-[10px] text-slate-500">({sMetric.wins ?? 0}/{sMetric.losses ?? 0})</span>
+													</td>
+													<td class="p-2 text-amber-400">
+														{Number(sMetric.win_rate_pct ?? 0).toFixed(0)}%
+													</td>
+													<td class="p-2 text-slate-300">
+														{sMetric.profit_factor ? Number(sMetric.profit_factor).toFixed(2) : '-'}
+													</td>
+													<td class="p-2 {(sMetric.average_trade_pnl ?? 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'}">
+														${Number(sMetric.average_trade_pnl ?? 0).toFixed(0)}
+													</td>
+													<td class="p-2 text-right font-bold {(sMetric.total_pnl ?? 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'}">
+														{(sMetric.total_pnl ?? 0) >= 0 ? '+' : ''}${Number(sMetric.total_pnl ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+													</td>
+												</tr>
+											{/each}
+										</tbody>
+									</table>
+								</div>
+							</div>
+						{/if}
+
 						<!-- Section 4b: Underlying Buy & Hold Benchmark Comparison -->
 						{#if backtestMetrics.benchmark}
 							{@const bm = backtestMetrics.benchmark}
@@ -4747,7 +5467,18 @@
 							</div>
 
 							<!-- Filter Chips -->
-							<div class="flex items-center gap-1">
+							<div class="flex flex-wrap items-center gap-1.5">
+								{#if availableTradeStrategies.length > 1}
+									<select
+										bind:value={tradesStrategyFilter}
+										class="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-[10px] font-semibold text-purple-300"
+									>
+										<option value="ALL">Alle Sub-Strategien</option>
+										{#each availableTradeStrategies as st}
+											<option value={st.id}>{st.name}</option>
+										{/each}
+									</select>
+								{/if}
 								<button
 									onclick={() => (tradesFilter = 'ALL')}
 									class="rounded px-2.5 py-1 text-[10px] font-semibold transition {tradesFilter ===
@@ -4810,6 +5541,11 @@
 														</span>
 													{/if}
 													<span>{t.id}</span>
+													{#if t.strategy_id && t.strategy_id !== 'main'}
+														<span class="rounded bg-purple-500/15 px-1.5 py-0.5 text-[9px] font-sans font-semibold text-purple-300 border border-purple-500/30">
+															{t.strategy_name || t.strategy_id}
+														</span>
+													{/if}
 													{#if hasLegs}
 														<span class="rounded bg-slate-800 px-1.5 py-0.5 text-[9px] font-mono text-slate-400 border border-slate-700">
 															{t.legs.length} {t.legs.length === 1 ? 'Leg' : 'Legs'}
@@ -5132,6 +5868,19 @@
 							</div>
 
 							<!-- Baseline Legs & Rules Snapshot -->
+							{#if effectiveBaseline.sub_strategies && effectiveBaseline.sub_strategies.length > 1}
+								<div class="mb-2.5 flex flex-wrap items-center gap-1.5 rounded-lg border border-purple-500/30 bg-purple-950/20 px-2.5 py-1.5 text-xs">
+									<span class="text-[10px] font-bold uppercase tracking-wider text-purple-300">🧩 Sub-Strategien:</span>
+									{#each effectiveBaseline.sub_strategies as s}
+										<span class="rounded border border-purple-500/40 bg-slate-900 px-2 py-0.5 font-mono text-[11px] text-purple-200">
+											{s.name || s.id} ({Math.round((s.allocation_pct ?? 0.5) * 100)}%)
+											{#if Array.isArray(s.activation_rules) && s.activation_rules.length > 0}
+												<span class="text-amber-300 ml-1">[{s.activation_rules.join(', ')}]</span>
+											{/if}
+										</span>
+									{/each}
+								</div>
+							{/if}
 							<div class="grid grid-cols-1 md:grid-cols-12 gap-3 text-xs">
 								<!-- Legs (Col 6) -->
 								<div class="md:col-span-6 space-y-1.5">
@@ -5241,7 +5990,8 @@
 									{ id: 'dte', label: '⏱️ Laufzeiten & DTE' },
 									{ id: 'exit_rules', label: '💰 Profit- & Stop-Loss-Ziele' },
 									{ id: 'filters', label: '📊 Marktfilter (VIX, Trend, ATR)' },
-									{ id: 'sizing', label: '⚖️ Positionsgröße & Margin' }
+									{ id: 'sizing', label: '⚖️ Positionsgröße & Margin' },
+									{ id: 'composite', label: '🧩 Sub-Strategien & Regime-Allokation' }
 								] as area}
 									<button
 										type="button"
@@ -6137,6 +6887,14 @@
 								</button>
 								<button
 									type="button"
+									onclick={() => addExperimentAsSubStrategy(exp)}
+									class="flex items-center gap-1.5 rounded-lg border border-purple-500/40 bg-purple-600/20 px-2.5 py-1.5 sm:py-1 text-xs font-semibold text-purple-200 hover:bg-purple-600 hover:text-white transition"
+								>
+									<Plus class="h-3.5 w-3.5" />
+									<span>+ Als Sub-Strategie</span>
+								</button>
+								<button
+									type="button"
 									onclick={() => loadExperimentIntoStudio(exp)}
 									class="flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 sm:py-1 text-xs font-semibold text-white hover:bg-sky-500 transition"
 								>
@@ -6154,6 +6912,21 @@
 									<Layers class="h-3.5 w-3.5" />
 									<span>Setup & Legs</span>
 								</div>
+								{#if exp.config?.sub_strategies && exp.config.sub_strategies.length > 1}
+									<div class="space-y-1.5 font-mono text-[11px] mb-2">
+										{#each exp.config.sub_strategies as s}
+											<div class="rounded bg-purple-950/30 border border-purple-500/30 p-1.5 space-y-0.5">
+												<div class="flex items-center justify-between gap-2">
+													<span class="font-bold text-purple-300 font-sans">🧩 {s.name || s.id}</span>
+													<span class="text-emerald-300">{Math.round((s.allocation_pct ?? 0.5) * 100)}% Allokation</span>
+												</div>
+												{#if Array.isArray(s.activation_rules) && s.activation_rules.length > 0}
+													<div class="text-[10px] text-amber-300">Regime: {s.activation_rules.join(' & ')}</div>
+												{/if}
+											</div>
+										{/each}
+									</div>
+								{/if}
 								{#if exp.config?.legs && exp.config.legs.length > 0}
 									<div class="space-y-1.5 font-mono text-[11px]">
 										{#each exp.config.legs as leg}
@@ -6508,6 +7281,14 @@
 								<div class="flex items-center gap-1.5 ml-auto">
 									<button
 										type="button"
+										onclick={() => addExperimentAsSubStrategy(exp)}
+										title="Diesen Run als zusätzliche Sub-Strategie ins Studio hinzufügen"
+										class="rounded-lg border border-purple-500/40 bg-purple-600/20 px-2 py-1.5 text-[11px] font-semibold text-purple-300 hover:bg-purple-600 hover:text-white transition"
+									>
+										+ Sub
+									</button>
+									<button
+										type="button"
 										onclick={() => loadExperimentIntoStudio(exp)}
 										class="rounded-lg bg-sky-600/30 px-2.5 py-1.5 text-[11px] font-semibold text-sky-300 hover:bg-sky-600 hover:text-white transition"
 									>
@@ -6689,6 +7470,14 @@
 									<!-- Actions -->
 									<td class="p-2.5 text-right whitespace-nowrap">
 										<div class="flex items-center justify-end gap-1.5">
+											<button
+												type="button"
+												onclick={() => addExperimentAsSubStrategy(exp)}
+												title="Diesen Run als zusätzliche Sub-Strategie ins Studio hinzufügen"
+												class="rounded border border-purple-500/40 bg-purple-600/20 px-2 py-1 text-[11px] font-semibold text-purple-300 hover:bg-purple-600 hover:text-white transition font-sans"
+											>
+												+ Sub
+											</button>
 											<button
 												onclick={() => loadExperimentIntoStudio(exp)}
 												class="rounded bg-sky-600/30 px-2.5 py-1 text-[11px] font-semibold text-sky-400 hover:bg-sky-600 hover:text-white transition font-sans"

@@ -1057,6 +1057,10 @@ class KnowledgeStore:
                 matched.add("06_custom_policy")
             if any(k in fl for k in ("multi", "combo", "interaction", "playbook")):
                 matched.add("07_multi_factor")
+            if any(k in fl for k in ("composite", "allocation", "portfolio", "sub_strategies")):
+                matched.add("04_sizing_and_risk")
+                matched.add("05_regime_and_stress")
+                matched.add("07_multi_factor")
 
         return sorted(list(matched))
 
@@ -1066,19 +1070,26 @@ class KnowledgeStore:
         focus_areas: Optional[List[str]] = None,
         max_detailed_files: int = 6,
         max_index_chars: int = 12000,
+        constituent_strategies: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """
         Phase 1 Retrieval for Agent Sweep:
-        Reads only the deep `_index.md` files for the relevant domains of `strategy` (and `_global`),
-        plus any cross-referenced `related_strategies` entries, and loads full markdown bodies of
-        top priority open/contradicted hypotheses so the agent never repeats dead ends and continues
-        open loops seamlessly.
+        Reads only the deep `_index.md` files for the relevant domains of `strategy` (and `_global`,
+        plus any `constituent_strategies` of a Composite), plus any cross-referenced `related_strategies`
+        entries, and loads full markdown bodies of top priority open/contradicted hypotheses.
         """
         domains = self.map_focus_areas_to_domains(focus_areas)
         index_snippets: List[str] = []
         all_entries = self._scan_all_files()
 
-        for strat in [strategy, "_global"]:
+        target_strats = [strategy]
+        for cs in (constituent_strategies or []):
+            if cs and cs not in target_strats and cs != "_global":
+                target_strats.append(cs)
+        if "_global" not in target_strats:
+            target_strats.append("_global")
+
+        for strat in target_strats:
             for dom in domains:
                 for cat in ("hypotheses", "insights"):
                     entries = [
@@ -1094,8 +1105,8 @@ class KnowledgeStore:
         # Include cross-strategy entries tagged via `related_strategies`
         cross_entries = [
             e for e in all_entries
-            if e["strategy"] not in (strategy, "_global")
-            and strategy in (e.get("related_strategies") or [])
+            if e["strategy"] not in target_strats
+            and any(ts in (e.get("related_strategies") or []) for ts in target_strats if ts != "_global")
             and (e["primary_domain"] in domains or any(sd in domains for sd in (e.get("secondary_domains") or [])))
         ]
         if cross_entries:
@@ -1115,6 +1126,13 @@ class KnowledgeStore:
 
         # Automatically select top relevant entries (prioritizing Dead Ends & Open Explorations)
         matching_entries = self.search_entries(strategy=strategy, include_global=True)
+        for cs in (constituent_strategies or []):
+            if cs and cs not in (strategy, "_global"):
+                seen_ids = {e["id"] for e in matching_entries}
+                for ce in self.search_entries(strategy=cs, include_global=False):
+                    if ce["id"] not in seen_ids:
+                        matching_entries.append(ce)
+                        seen_ids.add(ce["id"])
         filtered_entries = [
             e for e in matching_entries
             if e["primary_domain"] in domains or any(sd in domains for sd in (e.get("secondary_domains") or []))

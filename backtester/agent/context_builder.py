@@ -69,6 +69,13 @@ def build_leaderboard_context(
                 cfg = r["config"]
 
             if isinstance(cfg, dict) and cfg:
+                subs = cfg.get("sub_strategies") or []
+                if isinstance(subs, list) and len(subs) > 1:
+                    sub_strs = [
+                        f"{s.get('name', 'Sub')} ({int(round(float(s.get('allocation_pct', 1.0)) * 100))}%)"
+                        for s in subs if isinstance(s, dict)
+                    ]
+                    setup_parts.append(f"Composite: {' + '.join(sub_strs)}")
                 legs = cfg.get("legs", [])
                 if isinstance(legs, list) and legs:
                     anchor = legs[0]
@@ -159,6 +166,20 @@ def summarize_config_for_history(cfg: Optional[Dict[str, Any]]) -> Dict[str, Any
     roll_rules = cfg.get("roll_rules") or []
     if roll_rules:
         summary["roll_rules"] = roll_rules
+    sub_strategies = cfg.get("sub_strategies") or []
+    if isinstance(sub_strategies, list) and len(sub_strategies) > 1:
+        summary["sub_strategies"] = [
+            {
+                "id": s.get("id"),
+                "name": s.get("name"),
+                "allocation_pct": s.get("allocation_pct", 1.0),
+                "max_margin_usage_pct": s.get("max_margin_usage_pct"),
+                "activation_rules": s.get("activation_rules") or [],
+                "force_exit_on_deactivate": bool(s.get("force_exit_on_deactivate", False)),
+                **summarize_config_for_history(s),
+            }
+            for s in sub_strategies if isinstance(s, dict)
+        ]
     return {k: v for k, v in summary.items() if v is not None}
 
 

@@ -19,7 +19,13 @@ Custom Rules Guidelines (PREFER THIS for market & indicator filters):
 - Examples:
   - `custom_entry_rules`: ["(price - sma(200)) / atr(14) < 13", "vix < 25", "close > sma(50)"]
   - `custom_exit_rules`: ["delta >= 0.30 and loss_pct > 20", "close < ema(21)"]
-- ALWAYS prefer declarative parameters and simple `custom_entry_rules` / `custom_exit_rules` instead of synthesizing a Python Composable Policy class, unless complex dynamic order execution (like rolling legs or dynamic contract sizing) is required."""
+- Composite Strategies (`sub_strategies` list of dicts):
+  - When combining 2+ strategies (parallel hedging or regime-switching), specify `sub_strategies` where each item has:
+    - `id` ("sub_1", "sub_2"), `name` (str), `allocation_pct` (0.0-1.0 budget weight), optional `max_margin_usage_pct` (float),
+    - `activation_rules` (list of rule expressions, e.g. `["vix < 25"]` or `["close < sma(200)"]`; empty `[]` = always active),
+    - `force_exit_on_deactivate` (bool: `false` = run-off open trades, `true` = immediately close when regime deactivates),
+    - Strategy definition: EITHER `source_run_id` (int Leaderboard `Run #ID` to load as template) OR explicit `legs`, `entry_filters`, `exit_rules`, `roll_rules`, `sizing_mode`, `risk_pct`.
+- ALWAYS prefer declarative parameters and simple `custom_entry_rules` / `custom_exit_rules` / `sub_strategies` instead of synthesizing a Python Composable Policy class, unless complex dynamic order execution (like rolling legs or dynamic contract sizing) is required."""
 
 SYSTEM_SCOUT_PROMPT = """You are a quantitative options research librarian.
 Your sole task is to scan compact domain knowledge indexes (entries tagged SUPPORTED, CONTRADICTED, or OPEN) and decide which 1-3 full dossiers (`Hxxx` or `Ixxx`) are relevant to inspect before formulating the next hypothesis.

@@ -47,7 +47,7 @@ from backtester.agent.sweep_runner import (
 from backtester.policies.sandbox import PreFlightValidator
 from backtester.experiment_store import ExperimentStore
 from backtester.knowledge_store import KnowledgeStore
-from backtester.strategy_classifier import classify_strategy
+from backtester.strategy_classifier import classify_strategy, extract_constituent_strategy_slugs
 from backtester.api import execute_backtest_with_metrics
 from backtester.portfolio import extract_trade_pnl
 from backtester.stress_tester import ShockStressTester
@@ -323,7 +323,11 @@ class StrategyAgentOrchestrator:
         else:
             try:
                 kb = self._get_kb_store(exp_store)
-                kb_ctx = kb.get_relevant_context_for_sweep(strategy=strat_slug, max_detailed_files=2)
+                kb_ctx = kb.get_relevant_context_for_sweep(
+                    strategy=strat_slug,
+                    max_detailed_files=2,
+                    constituent_strategies=extract_constituent_strategy_slugs(current_config),
+                )
                 deep_idx = kb_ctx.get("deep_indexes_markdown", "")
                 if deep_idx and "No prior knowledge entries" not in deep_idx:
                     kb_section = f"\nPrior Research Knowledge Base ({strat_slug} & _global — Dead-Ends & Guardrails First):\n{deep_idx[:2500]}\n"
@@ -811,7 +815,9 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
             reason = getattr(t, "exit_reason", "")
             entry = str(getattr(t, "entry_date", ""))
             exit_d = str(getattr(t, "exit_date", ""))
-            loss_summary.append(f"Trade {entry}->{exit_d}: PnL=${pnl:,.2f}, Exit={reason}")
+            strat_tag = getattr(t, "strategy_name", "")
+            prefix = f"[{strat_tag}] " if strat_tag and strat_tag != "Main" else ""
+            loss_summary.append(f"{prefix}Trade {entry}->{exit_d}: PnL=${pnl:,.2f}, Exit={reason}")
 
         prompt = CRITIQUE_PROMPT.format(
             hypothesis=hypothesis,
@@ -974,8 +980,13 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
                 next_recommended_hypotheses=["Refine stop loss and profit targets dynamically based on VIX"],
             )
 
-    def _prepare_clean_config(self, raw_cfg: Dict[str, Any], valid_keys: set) -> Dict[str, Any]:
-        return prepare_clean_config(raw_cfg, valid_keys)
+    def _prepare_clean_config(
+        self,
+        raw_cfg: Dict[str, Any],
+        valid_keys: set,
+        exp_store: Optional[ExperimentStore] = None,
+    ) -> Dict[str, Any]:
+        return prepare_clean_config(raw_cfg, valid_keys, exp_store=exp_store or self.exp_store)
 
     def _run_baseline_benchmark(
         self,

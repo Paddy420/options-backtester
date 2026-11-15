@@ -27,7 +27,7 @@ from backtester.api import execute_backtest_with_metrics
 from backtester.config import BacktestConfig, compute_config_hash
 from backtester.experiment_store import ExperimentStore
 from backtester.portfolio import extract_trade_pnl
-from backtester.strategy_classifier import classify_strategy
+from backtester.strategy_classifier import classify_strategy, extract_constituent_strategy_slugs
 from backtester.stress_tester import ShockStressTester
 
 logger = logging.getLogger(__name__)
@@ -52,6 +52,21 @@ def _should_promote_parent(
     return run_sharpe >= parent_sharpe
 
 
+def _call_prepare_clean_config(
+    agent: Any,
+    raw_cfg: Dict[str, Any],
+    valid_keys: set,
+    exp_store: Optional[ExperimentStore] = None,
+) -> Dict[str, Any]:
+    try:
+        sig = inspect.signature(agent._prepare_clean_config)
+        if "exp_store" in sig.parameters:
+            return agent._prepare_clean_config(raw_cfg, valid_keys, exp_store=exp_store)
+    except Exception:
+        pass
+    return agent._prepare_clean_config(raw_cfg, valid_keys)
+
+
 def run_baseline_benchmark(
     agent: Any,
     session_id: str,
@@ -72,7 +87,7 @@ def run_baseline_benchmark(
     base_cfg = None
     baseline_shocks: List[Dict[str, Any]] = []
     try:
-        clean_base_dict = agent._prepare_clean_config(base_config_dict, valid_keys)
+        clean_base_dict = _call_prepare_clean_config(agent, base_config_dict, valid_keys, exp_store=exp_store)
         base_cfg = BacktestConfig(**clean_base_dict)
         _, closed_trades, baseline_metrics = execute_backtest_fn(base_cfg)
     except Exception as e:
@@ -132,6 +147,7 @@ def run_baseline_benchmark(
         "policy_code": base_config_dict.get("policy_code"),
         "mutations": {},
         "shock_results": baseline_shocks,
+        "sub_strategy_metrics": baseline_metrics.get("sub_strategy_metrics"),
         "critique": None,
         "delta_vs_baseline": None,
     }
@@ -175,7 +191,7 @@ def _execute_and_stress_candidate(
     fast_rejected_zero_trades = False
 
     try:
-        clean_active_dict = agent._prepare_clean_config(active_cfg_dict, valid_keys)
+        clean_active_dict = _call_prepare_clean_config(agent, active_cfg_dict, valid_keys, exp_store=exp_store)
         try:
             cfg = BacktestConfig(**clean_active_dict)
         except Exception as cfg_err:
@@ -187,7 +203,7 @@ def _execute_and_stress_candidate(
                     repaired_overrides,
                     repaired_overrides.get("policy_code", synthesis.policy_code),
                 )
-                clean_active_dict = agent._prepare_clean_config(active_cfg_dict, valid_keys)
+                clean_active_dict = _call_prepare_clean_config(agent, active_cfg_dict, valid_keys, exp_store=exp_store)
             cfg = BacktestConfig(**clean_active_dict)
 
         cfg_hash = compute_config_hash(active_cfg_dict)
@@ -389,6 +405,7 @@ def run_autonomous_sweep(
     baseline_metrics = None
 
     base_strat_slug, base_strat_label = classify_strategy(base_config_dict)
+    constituent_slugs = extract_constituent_strategy_slugs(base_config_dict)
 
     leaderboard_context_str = ""
     try:
@@ -402,6 +419,7 @@ def run_autonomous_sweep(
         strategy=base_strat_slug,
         focus_areas=focus_areas,
         max_detailed_files=6,
+        constituent_strategies=constituent_slugs,
     )
     kb_indexes_str = kb_retrieval.get("deep_indexes_markdown", "")
     start_generation = max((int(r.get("iteration") or 0) for r in history_results), default=0)
@@ -818,6 +836,7 @@ def run_autonomous_sweep(
             "policy_code": effective_policy_code,
             "mutations": synthesis.config_overrides,
             "shock_results": shock_results,
+            "sub_strategy_metrics": metrics.get("sub_strategy_metrics"),
             "critique": critique.model_dump(),
             "delta_vs_baseline": delta_vs_baseline,
             "is_baseline": False,
