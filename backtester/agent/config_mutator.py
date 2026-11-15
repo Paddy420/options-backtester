@@ -22,6 +22,9 @@ VALID_CHAT_PARAM_KEYS = {
     "earn_interest", "custom_entry_rules", "custom_exit_rules",
     "min_entry_premium", "min_underlying_price", "sma_period", "atr_period",
     "distance_to_sma_atr_min", "distance_to_sma_atr_max",
+    "min_days_between_entries", "max_entries_per_week", "max_entries_per_month",
+    "cooldown_after_exit_days", "cooldown_after_loss_days",
+    "require_signal_reset", "min_spot_move_pct_since_last_entry",
     "start_date", "end_date", "slippage", "sharpe_frequency",
     "close_open_trades_on_end", "symbol", "policy_code",
     "fixed_contracts", "strategy_name",
@@ -48,6 +51,9 @@ def infer_domains_from_changes(
             elif kl in (
                 "entry_filters", "weekdays", "custom_entry_rules", "min_entry_premium",
                 "sma_period", "atr_period", "distance_to_sma_atr_min", "distance_to_sma_atr_max",
+                "min_days_between_entries", "max_entries_per_week", "max_entries_per_month",
+                "cooldown_after_exit_days", "cooldown_after_loss_days",
+                "require_signal_reset", "min_spot_move_pct_since_last_entry",
             ):
                 touched.add("02_entry_and_filters")
             elif kl in ("exit_rules", "roll_rules", "profit_target_pct", "stop_loss_pct", "dte_limit", "custom_exit_rules"):
@@ -108,6 +114,13 @@ def apply_config_overrides(
             "atr_period",
             "distance_to_sma_atr_min",
             "distance_to_sma_atr_max",
+            "min_days_between_entries",
+            "max_entries_per_week",
+            "max_entries_per_month",
+            "cooldown_after_exit_days",
+            "cooldown_after_loss_days",
+            "require_signal_reset",
+            "min_spot_move_pct_since_last_entry",
         ):
             merged_ef = dict(active_cfg_dict.get("entry_filters", {}))
             merged_ef[k] = v

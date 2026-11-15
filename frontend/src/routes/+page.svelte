@@ -273,6 +273,12 @@
 		return Number.isFinite(n) ? n : null;
 	}
 
+	function parseOptionalInt(v: any): number | null {
+		if (v === '' || v === null || v === undefined) return null;
+		const n = Math.trunc(Number(v));
+		return Number.isFinite(n) && n >= 1 ? n : null;
+	}
+
 	function serializeStudioEntryFilters() {
 		return {
 			weekdays: $state.snapshot(weekdays),
@@ -282,7 +288,14 @@
 			distance_to_sma_atr_min: parseOptionalFloat(distanceToSmaAtrMin),
 			distance_to_sma_atr_max: parseOptionalFloat(distanceToSmaAtrMax),
 			min_entry_premium: parseOptionalFloat(minEntryPremium),
-			custom_entry_rules: customEntryRulesText.split('\n').map((s) => s.trim()).filter(Boolean)
+			custom_entry_rules: customEntryRulesText.split('\n').map((s) => s.trim()).filter(Boolean),
+			min_days_between_entries: parseOptionalInt(minDaysBetweenEntries),
+			max_entries_per_week: parseOptionalInt(maxEntriesPerWeek),
+			max_entries_per_month: parseOptionalInt(maxEntriesPerMonth),
+			cooldown_after_exit_days: parseOptionalInt(cooldownAfterExitDays),
+			cooldown_after_loss_days: parseOptionalInt(cooldownAfterLossDays),
+			require_signal_reset: Boolean(requireSignalReset),
+			min_spot_move_pct_since_last_entry: parseOptionalFloat(minSpotMovePctSinceLastEntry)
 		};
 	}
 
@@ -826,6 +839,13 @@
 		atrPeriod = ef.atr_period ?? (options.resetMissingAdvanced ? 14 : atrPeriod);
 		distanceToSmaAtrMin = ef.distance_to_sma_atr_min ?? (options.resetMissingAdvanced ? null : distanceToSmaAtrMin);
 		distanceToSmaAtrMax = ef.distance_to_sma_atr_max ?? (options.resetMissingAdvanced ? null : distanceToSmaAtrMax);
+		minDaysBetweenEntries = ef.min_days_between_entries ?? (options.resetMissingAdvanced ? null : minDaysBetweenEntries);
+		maxEntriesPerWeek = ef.max_entries_per_week ?? (options.resetMissingAdvanced ? null : maxEntriesPerWeek);
+		maxEntriesPerMonth = ef.max_entries_per_month ?? (options.resetMissingAdvanced ? null : maxEntriesPerMonth);
+		cooldownAfterExitDays = ef.cooldown_after_exit_days ?? (options.resetMissingAdvanced ? null : cooldownAfterExitDays);
+		cooldownAfterLossDays = ef.cooldown_after_loss_days ?? (options.resetMissingAdvanced ? null : cooldownAfterLossDays);
+		requireSignalReset = ef.require_signal_reset ?? (options.resetMissingAdvanced ? false : requireSignalReset);
+		minSpotMovePctSinceLastEntry = ef.min_spot_move_pct_since_last_entry ?? (options.resetMissingAdvanced ? null : minSpotMovePctSinceLastEntry);
 
 		const er = cfg.exit_rules || {};
 		if (er.profit_target_pct !== undefined) profitTargetPct = er.profit_target_pct;
@@ -842,6 +862,13 @@
 			atrPeriod !== 14 ||
 			distanceToSmaAtrMin !== null ||
 			distanceToSmaAtrMax !== null ||
+			minDaysBetweenEntries !== null ||
+			maxEntriesPerWeek !== null ||
+			maxEntriesPerMonth !== null ||
+			cooldownAfterExitDays !== null ||
+			cooldownAfterLossDays !== null ||
+			requireSignalReset ||
+			minSpotMovePctSinceLastEntry !== null ||
 			sharpeFrequency !== 'DAILY' ||
 			closeOpenTradesOnEnd
 		) {
@@ -1033,6 +1060,14 @@
 	let atrPeriod = $state<number>(14);
 	let distanceToSmaAtrMin = $state<number | null>(null);
 	let distanceToSmaAtrMax = $state<number | null>(null);
+	// Entry-Stop / Throttling
+	let minDaysBetweenEntries = $state<number | null>(null);
+	let maxEntriesPerWeek = $state<number | null>(null);
+	let maxEntriesPerMonth = $state<number | null>(null);
+	let cooldownAfterExitDays = $state<number | null>(null);
+	let cooldownAfterLossDays = $state<number | null>(null);
+	let requireSignalReset = $state<boolean>(false);
+	let minSpotMovePctSinceLastEntry = $state<number | null>(null);
 	const weekdayLabels = [
 		{ id: 0, label: 'Mo' },
 		{ id: 1, label: 'Di' },
@@ -1243,6 +1278,41 @@
 			newModified['SMA/ATR Max'] = { oldValue: distanceToSmaAtrMax ?? '-', newValue: suggested.distance_to_sma_atr_max ?? '-' };
 			distanceToSmaAtrMax = suggested.distance_to_sma_atr_max;
 			if (distanceToSmaAtrMax !== null) showAdvancedConfig = true;
+		}
+		if (suggested.min_days_between_entries !== undefined) {
+			newModified['Min. Tage zwischen Entries'] = { oldValue: minDaysBetweenEntries ?? '-', newValue: suggested.min_days_between_entries ?? '-' };
+			minDaysBetweenEntries = suggested.min_days_between_entries;
+			if (minDaysBetweenEntries !== null) showAdvancedConfig = true;
+		}
+		if (suggested.max_entries_per_week !== undefined) {
+			newModified['Max. Entries / Woche'] = { oldValue: maxEntriesPerWeek ?? '-', newValue: suggested.max_entries_per_week ?? '-' };
+			maxEntriesPerWeek = suggested.max_entries_per_week;
+			if (maxEntriesPerWeek !== null) showAdvancedConfig = true;
+		}
+		if (suggested.max_entries_per_month !== undefined) {
+			newModified['Max. Entries / Monat'] = { oldValue: maxEntriesPerMonth ?? '-', newValue: suggested.max_entries_per_month ?? '-' };
+			maxEntriesPerMonth = suggested.max_entries_per_month;
+			if (maxEntriesPerMonth !== null) showAdvancedConfig = true;
+		}
+		if (suggested.cooldown_after_exit_days !== undefined) {
+			newModified['Cooldown nach Exit'] = { oldValue: cooldownAfterExitDays ?? '-', newValue: suggested.cooldown_after_exit_days ?? '-' };
+			cooldownAfterExitDays = suggested.cooldown_after_exit_days;
+			if (cooldownAfterExitDays !== null) showAdvancedConfig = true;
+		}
+		if (suggested.cooldown_after_loss_days !== undefined) {
+			newModified['Cooldown nach Verlust'] = { oldValue: cooldownAfterLossDays ?? '-', newValue: suggested.cooldown_after_loss_days ?? '-' };
+			cooldownAfterLossDays = suggested.cooldown_after_loss_days;
+			if (cooldownAfterLossDays !== null) showAdvancedConfig = true;
+		}
+		if (suggested.require_signal_reset !== undefined) {
+			newModified['Signal-Reset erforderlich'] = { oldValue: requireSignalReset ? 'Ja' : 'Nein', newValue: suggested.require_signal_reset ? 'Ja' : 'Nein' };
+			requireSignalReset = Boolean(suggested.require_signal_reset);
+			if (requireSignalReset) showAdvancedConfig = true;
+		}
+		if (suggested.min_spot_move_pct_since_last_entry !== undefined) {
+			newModified['Min. Kursbewegung (%)'] = { oldValue: minSpotMovePctSinceLastEntry ?? '-', newValue: suggested.min_spot_move_pct_since_last_entry ?? '-' };
+			minSpotMovePctSinceLastEntry = suggested.min_spot_move_pct_since_last_entry;
+			if (minSpotMovePctSinceLastEntry !== null) showAdvancedConfig = true;
 		}
 		if (suggested.sharpe_frequency !== undefined) {
 			newModified['Sharpe Frequenz'] = { oldValue: sharpeFrequency, newValue: suggested.sharpe_frequency };
@@ -1829,6 +1899,13 @@
 				distanceToSmaAtrMax: s.entry_filters?.distance_to_sma_atr_max ?? null,
 				minEntryPremium: s.entry_filters?.min_entry_premium ?? null,
 				customEntryRules: s.entry_filters?.custom_entry_rules || [],
+				minDaysBetweenEntries: s.entry_filters?.min_days_between_entries ?? null,
+				maxEntriesPerWeek: s.entry_filters?.max_entries_per_week ?? null,
+				maxEntriesPerMonth: s.entry_filters?.max_entries_per_month ?? null,
+				cooldownAfterExitDays: s.entry_filters?.cooldown_after_exit_days ?? null,
+				cooldownAfterLossDays: s.entry_filters?.cooldown_after_loss_days ?? null,
+				requireSignalReset: Boolean(s.entry_filters?.require_signal_reset),
+				minSpotMovePctSinceLastEntry: s.entry_filters?.min_spot_move_pct_since_last_entry ?? null,
 				profitTargetPct: s.exit_rules?.profit_target_pct !== undefined ? s.exit_rules.profit_target_pct : profitTargetPct,
 				stopLossPct: s.exit_rules?.stop_loss_pct !== undefined ? s.exit_rules.stop_loss_pct : stopLossPct,
 				dteLimit: s.exit_rules?.dte_limit !== undefined ? s.exit_rules.dte_limit : dteLimit,
@@ -1936,6 +2013,13 @@
 					distanceToSmaAtrMax: c.entry_filters?.distance_to_sma_atr_max ?? null,
 					minEntryPremium: c.entry_filters?.min_entry_premium ?? null,
 					customEntryRules: c.entry_filters?.custom_entry_rules || [],
+					minDaysBetweenEntries: c.entry_filters?.min_days_between_entries ?? null,
+					maxEntriesPerWeek: c.entry_filters?.max_entries_per_week ?? null,
+					maxEntriesPerMonth: c.entry_filters?.max_entries_per_month ?? null,
+					cooldownAfterExitDays: c.entry_filters?.cooldown_after_exit_days ?? null,
+					cooldownAfterLossDays: c.entry_filters?.cooldown_after_loss_days ?? null,
+					requireSignalReset: Boolean(c.entry_filters?.require_signal_reset),
+					minSpotMovePctSinceLastEntry: c.entry_filters?.min_spot_move_pct_since_last_entry ?? null,
 					profitTargetPct: c.exit_rules?.profit_target_pct !== undefined ? c.exit_rules.profit_target_pct : profitTargetPct,
 					stopLossPct: c.exit_rules?.stop_loss_pct !== undefined ? c.exit_rules.stop_loss_pct : stopLossPct,
 					dteLimit: c.exit_rules?.dte_limit !== undefined ? c.exit_rules.dte_limit : dteLimit,
@@ -1974,6 +2058,13 @@
 			distanceToSmaAtrMax: parseOptionalFloat(distanceToSmaAtrMax),
 			minEntryPremium: parseOptionalFloat(minEntryPremium),
 			customEntryRules: customEntryRulesText.split('\n').map((s) => s.trim()).filter(Boolean),
+			minDaysBetweenEntries: parseOptionalInt(minDaysBetweenEntries),
+			maxEntriesPerWeek: parseOptionalInt(maxEntriesPerWeek),
+			maxEntriesPerMonth: parseOptionalInt(maxEntriesPerMonth),
+			cooldownAfterExitDays: parseOptionalInt(cooldownAfterExitDays),
+			cooldownAfterLossDays: parseOptionalInt(cooldownAfterLossDays),
+			requireSignalReset: Boolean(requireSignalReset),
+			minSpotMovePctSinceLastEntry: parseOptionalFloat(minSpotMovePctSinceLastEntry),
 			profitTargetPct: parseOptionalFloat(profitTargetPct),
 			stopLossPct: parseOptionalFloat(stopLossPct),
 			dteLimit: dteLimit === null || dteLimit === undefined ? null : Math.max(0, Number(dteLimit)),
@@ -2025,7 +2116,14 @@
 					distance_to_sma_atr_min: b.distanceToSmaAtrMin,
 					distance_to_sma_atr_max: b.distanceToSmaAtrMax,
 					min_entry_premium: b.minEntryPremium,
-					custom_entry_rules: b.customEntryRules
+					custom_entry_rules: b.customEntryRules,
+					min_days_between_entries: b.minDaysBetweenEntries ?? null,
+					max_entries_per_week: b.maxEntriesPerWeek ?? null,
+					max_entries_per_month: b.maxEntriesPerMonth ?? null,
+					cooldown_after_exit_days: b.cooldownAfterExitDays ?? null,
+					cooldown_after_loss_days: b.cooldownAfterLossDays ?? null,
+					require_signal_reset: Boolean(b.requireSignalReset),
+					min_spot_move_pct_since_last_entry: b.minSpotMovePctSinceLastEntry ?? null
 				},
 				exit_rules: {
 					profit_target_pct: b.profitTargetPct,
@@ -2312,7 +2410,14 @@
 				distance_to_sma_atr_min: baselineCfg.distanceToSmaAtrMin,
 				distance_to_sma_atr_max: baselineCfg.distanceToSmaAtrMax,
 				min_entry_premium: baselineCfg.minEntryPremium,
-				custom_entry_rules: baselineCfg.customEntryRules
+				custom_entry_rules: baselineCfg.customEntryRules,
+				min_days_between_entries: baselineCfg.minDaysBetweenEntries ?? null,
+				max_entries_per_week: baselineCfg.maxEntriesPerWeek ?? null,
+				max_entries_per_month: baselineCfg.maxEntriesPerMonth ?? null,
+				cooldown_after_exit_days: baselineCfg.cooldownAfterExitDays ?? null,
+				cooldown_after_loss_days: baselineCfg.cooldownAfterLossDays ?? null,
+				require_signal_reset: Boolean(baselineCfg.requireSignalReset),
+				min_spot_move_pct_since_last_entry: baselineCfg.minSpotMovePctSinceLastEntry ?? null
 			},
 			exit_rules: {
 				profit_target_pct: baselineCfg.profitTargetPct,
@@ -4703,6 +4808,97 @@
 													bind:value={distanceToSmaAtrMax}
 													class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-white placeholder-slate-500"
 												/>
+											</div>
+										</div>
+
+										<div class="border-t border-slate-800/80 pt-2">
+											<div class="text-[10px] font-semibold uppercase tracking-wider text-sky-400 mb-1.5">
+												Entry-Stop / Frequenz-Begrenzung (Kalendertage)
+											</div>
+											<div class="grid grid-cols-2 sm:grid-cols-3 gap-2">
+												<div>
+													<label for="adv-min-days-entries" class="block text-[10px] font-medium text-slate-400">Min. Tage zw. Entries</label>
+													<input
+														id="adv-min-days-entries"
+														type="number"
+														min="1"
+														step="1"
+														placeholder="Aus"
+														bind:value={minDaysBetweenEntries}
+														class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-white placeholder-slate-500"
+													/>
+												</div>
+												<div>
+													<label for="adv-max-entries-week" class="block text-[10px] font-medium text-slate-400">Max Entries / Woche</label>
+													<input
+														id="adv-max-entries-week"
+														type="number"
+														min="1"
+														step="1"
+														placeholder="Aus"
+														bind:value={maxEntriesPerWeek}
+														class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-white placeholder-slate-500"
+													/>
+												</div>
+												<div>
+													<label for="adv-max-entries-month" class="block text-[10px] font-medium text-slate-400">Max Entries / Monat</label>
+													<input
+														id="adv-max-entries-month"
+														type="number"
+														min="1"
+														step="1"
+														placeholder="Aus"
+														bind:value={maxEntriesPerMonth}
+														class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-white placeholder-slate-500"
+													/>
+												</div>
+												<div>
+													<label for="adv-cooldown-exit" class="block text-[10px] font-medium text-slate-400">Cooldown nach Exit (d)</label>
+													<input
+														id="adv-cooldown-exit"
+														type="number"
+														min="1"
+														step="1"
+														placeholder="Aus"
+														bind:value={cooldownAfterExitDays}
+														class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-white placeholder-slate-500"
+													/>
+												</div>
+												<div>
+													<label for="adv-cooldown-loss" class="block text-[10px] font-medium text-slate-400">Cooldown nach Verlust (d)</label>
+													<input
+														id="adv-cooldown-loss"
+														type="number"
+														min="1"
+														step="1"
+														placeholder="Aus"
+														bind:value={cooldownAfterLossDays}
+														class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-white placeholder-slate-500"
+													/>
+												</div>
+												<div>
+													<label for="adv-min-spot-move" class="block text-[10px] font-medium text-slate-400">Min. Kursbewegung (%)</label>
+													<input
+														id="adv-min-spot-move"
+														type="number"
+														min="0"
+														step="0.5"
+														placeholder="Aus"
+														bind:value={minSpotMovePctSinceLastEntry}
+														class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-white placeholder-slate-500"
+													/>
+												</div>
+											</div>
+											<div class="flex items-center gap-2 pt-2">
+												<input
+													type="checkbox"
+													id="adv-require-signal-reset"
+													bind:checked={requireSignalReset}
+													class="rounded border-slate-700 bg-slate-950 text-sky-600 focus:ring-sky-500"
+												/>
+												<label for="adv-require-signal-reset" class="text-[11px] text-slate-300 cursor-pointer">
+													Signal-Reset erforderlich (Flankenerkennung nach Entry)
+												</label>
 											</div>
 										</div>
 
@@ -7346,6 +7542,48 @@
 										<div>
 											<span class="text-slate-400">SMA/ATR:</span>
 											<span class="text-slate-200 ml-1 font-mono">SMA({exp.config.entry_filters.sma_period || 50}) / ATR({exp.config.entry_filters.atr_period || 14})</span>
+										</div>
+									{/if}
+									{#if exp.config?.entry_filters?.min_days_between_entries}
+										<div>
+											<span class="text-slate-400">Entry-Abstand:</span>
+											<span class="text-slate-200 ml-1 font-mono">min. {exp.config.entry_filters.min_days_between_entries}d</span>
+										</div>
+									{/if}
+									{#if exp.config?.entry_filters?.max_entries_per_week}
+										<div>
+											<span class="text-slate-400">Max / Woche:</span>
+											<span class="text-slate-200 ml-1 font-mono">{exp.config.entry_filters.max_entries_per_week}</span>
+										</div>
+									{/if}
+									{#if exp.config?.entry_filters?.max_entries_per_month}
+										<div>
+											<span class="text-slate-400">Max / Monat:</span>
+											<span class="text-slate-200 ml-1 font-mono">{exp.config.entry_filters.max_entries_per_month}</span>
+										</div>
+									{/if}
+									{#if exp.config?.entry_filters?.cooldown_after_exit_days}
+										<div>
+											<span class="text-slate-400">Exit-Cooldown:</span>
+											<span class="text-slate-200 ml-1 font-mono">{exp.config.entry_filters.cooldown_after_exit_days}d</span>
+										</div>
+									{/if}
+									{#if exp.config?.entry_filters?.cooldown_after_loss_days}
+										<div>
+											<span class="text-slate-400">Verlust-Cooldown:</span>
+											<span class="text-slate-200 ml-1 font-mono">{exp.config.entry_filters.cooldown_after_loss_days}d</span>
+										</div>
+									{/if}
+									{#if exp.config?.entry_filters?.min_spot_move_pct_since_last_entry !== undefined && exp.config?.entry_filters?.min_spot_move_pct_since_last_entry !== null}
+										<div>
+											<span class="text-slate-400">Min. Kursabstand:</span>
+											<span class="text-slate-200 ml-1 font-mono">{exp.config.entry_filters.min_spot_move_pct_since_last_entry}%</span>
+										</div>
+									{/if}
+									{#if exp.config?.entry_filters?.require_signal_reset}
+										<div>
+											<span class="text-slate-400">Signal-Reset:</span>
+											<span class="text-sky-300 ml-1 font-mono">Aktiv</span>
 										</div>
 									{/if}
 									{#if exp.config?.entry_filters?.custom_entry_rules && exp.config.entry_filters.custom_entry_rules.length > 0}

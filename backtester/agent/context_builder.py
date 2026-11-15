@@ -158,8 +158,20 @@ def summarize_config_for_history(cfg: Optional[Dict[str, Any]]) -> Dict[str, Any
     clean_ef = {
         k: v
         for k, v in ef.items()
-        if k in ("weekdays", "custom_entry_rules", "min_entry_premium", "min_underlying_price")
-        and v not in (None, [], {})
+        if k in (
+            "weekdays",
+            "custom_entry_rules",
+            "min_entry_premium",
+            "min_underlying_price",
+            "min_days_between_entries",
+            "max_entries_per_week",
+            "max_entries_per_month",
+            "cooldown_after_exit_days",
+            "cooldown_after_loss_days",
+            "require_signal_reset",
+            "min_spot_move_pct_since_last_entry",
+        )
+        and v not in (None, [], {}, False)
     }
     if clean_ef:
         summary["entry_filters"] = clean_ef
