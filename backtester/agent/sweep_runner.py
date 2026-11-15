@@ -711,6 +711,7 @@ def run_autonomous_sweep(
             closed_trades=closed_trades,
             shock_results=shock_results,
             config_hash=cfg_hash,
+            mutations=synthesis.config_overrides,
         )
         if not skipped_backtest and "error" not in metrics:
             seen_config_hashes[cfg_hash] = {
