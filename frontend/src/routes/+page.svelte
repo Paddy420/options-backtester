@@ -2024,6 +2024,112 @@
 		sweepStatus = `Mutation aus Gen ${r.iteration} als neue Ausgangsbasis gesetzt!`;
 	}
 
+	function parseMaybeJson(val: unknown): unknown {
+		if (typeof val === 'string') {
+			const trimmed = val.trim();
+			if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+				try {
+					const parsed = JSON.parse(trimmed);
+					if (parsed !== null && typeof parsed === 'object') {
+						return parsed;
+					}
+				} catch {
+					// Not valid JSON
+				}
+			}
+		}
+		return val;
+	}
+
+	function isPlainObject(val: unknown): val is Record<string, unknown> {
+		return val !== null && typeof val === 'object' && !Array.isArray(val);
+	}
+
+	function deepEqualValues(a: unknown, b: unknown): boolean {
+		const na = parseMaybeJson(a);
+		const nb = parseMaybeJson(b);
+		if (Object.is(na, nb)) return true;
+		if (typeof na !== typeof nb || na === null || nb === null) return false;
+		if (Array.isArray(na) && Array.isArray(nb)) {
+			if (na.length !== nb.length) return false;
+			return na.every((item, idx) => deepEqualValues(item, nb[idx]));
+		}
+		if (isPlainObject(na) && isPlainObject(nb)) {
+			const keysA = Object.keys(na);
+			const keysB = Object.keys(nb);
+			if (keysA.length !== keysB.length) return false;
+			return keysA.every((k) => k in nb && deepEqualValues(na[k], nb[k]));
+		}
+		return false;
+	}
+
+	type MutationDiffEntry = {
+		path: string;
+		oldVal?: unknown;
+		newVal: unknown;
+		removed?: boolean;
+	};
+
+	function collectMinimalDiffs(oldRaw: unknown, newRaw: unknown, path: string, out: MutationDiffEntry[]) {
+		const oldVal = parseMaybeJson(oldRaw);
+		const newVal = parseMaybeJson(newRaw);
+		if (deepEqualValues(oldVal, newVal)) return;
+
+		if (isPlainObject(oldVal) && isPlainObject(newVal)) {
+			for (const k of Object.keys(newVal)) {
+				const nextPath = path ? `${path}.${k}` : k;
+				if (!(k in oldVal)) {
+					out.push({ path: nextPath, newVal: newVal[k] });
+				} else if (!deepEqualValues(oldVal[k], newVal[k])) {
+					collectMinimalDiffs(oldVal[k], newVal[k], nextPath, out);
+				}
+			}
+			for (const k of Object.keys(oldVal)) {
+				if (!(k in newVal)) {
+					const nextPath = path ? `${path}.${k}` : k;
+					out.push({ path: nextPath, oldVal: oldVal[k], newVal: undefined, removed: true });
+				}
+			}
+			return;
+		}
+
+		if (Array.isArray(oldVal) && Array.isArray(newVal) && oldVal.length === newVal.length) {
+			for (let i = 0; i < newVal.length; i++) {
+				if (!deepEqualValues(oldVal[i], newVal[i])) {
+					const itemObj = newVal[i];
+					const label = isPlainObject(itemObj) && typeof itemObj.name === 'string' && itemObj.name
+						? `${i}:${itemObj.name}`
+						: `${i}`;
+					collectMinimalDiffs(oldVal[i], newVal[i], `${path}[${label}]`, out);
+				}
+			}
+			return;
+		}
+
+		out.push({ path, oldVal, newVal });
+	}
+
+	function getDisplayMutations(r: any): MutationDiffEntry[] {
+		if (!r?.mutations || typeof r.mutations !== 'object') return [];
+		const entries = Object.entries(r.mutations);
+		if (entries.length === 0) return [];
+
+		const parentRun = r.parent_run_id !== null && r.parent_run_id !== undefined
+			? sweepResults.find((item) => item?.run_id !== undefined && item?.run_id !== null && Number(item.run_id) === Number(r.parent_run_id))
+			: null;
+		const parentCfg = parentRun?.config && typeof parentRun.config === 'object' ? parentRun.config : null;
+
+		const out: MutationDiffEntry[] = [];
+		for (const [key, val] of entries) {
+			if (parentCfg) {
+				collectMinimalDiffs(parentCfg[key], val, key, out);
+			} else {
+				out.push({ path: key, newVal: val });
+			}
+		}
+		return out;
+	}
+
 	function formatMutationValue(val: unknown): { isJson: boolean; text: string } {
 		if (val !== null && typeof val === 'object') {
 			try {
@@ -6502,26 +6608,37 @@
 										</div>
 									{/if}
 
-									<!-- Mutated Parameters Pill Tags & Pretty-Printed JSON -->
+									<!-- Mutated Parameters Pill Tags & Pretty-Printed JSON (Minimal Diff) -->
 									{#if r.mutations && Object.keys(r.mutations).length > 0}
-										<div class="mb-3 bg-slate-900/60 p-2.5 rounded-lg border border-slate-800/80 space-y-2">
-											<span class="block text-[10px] text-slate-500 font-semibold uppercase tracking-wider">Mutationen:</span>
-											<div class="flex flex-wrap items-start gap-1.5">
-												{#each Object.entries(r.mutations) as [key, val]}
-													{@const formatted = formatMutationValue(val)}
-													{#if formatted.isJson}
-														<div class="w-full rounded bg-sky-950/60 border border-sky-800/60 p-2 text-[10px] font-mono text-sky-300">
-															<strong class="block mb-1 text-sky-200">{key}:</strong>
-															<pre class="max-h-64 overflow-auto rounded bg-slate-950/90 p-2 text-[10px] leading-relaxed font-mono text-sky-200 border border-sky-900/50 whitespace-pre-wrap break-words">{formatted.text}</pre>
-														</div>
-													{:else}
-														<span class="rounded bg-sky-950/80 border border-sky-800/60 px-2 py-0.5 text-[10px] font-mono text-sky-300">
-															<strong>{key}:</strong> {formatted.text}
-														</span>
-													{/if}
-												{/each}
+										{@const displayMutations = getDisplayMutations(r)}
+										{#if displayMutations.length > 0}
+											<div class="mb-3 bg-slate-900/60 p-2.5 rounded-lg border border-slate-800/80 space-y-2">
+												<span class="block text-[10px] text-slate-500 font-semibold uppercase tracking-wider">Mutationen:</span>
+												<div class="flex flex-wrap items-start gap-1.5">
+													{#each displayMutations as diff}
+														{@const formatted = formatMutationValue(diff.newVal)}
+														{#if diff.removed}
+															<span class="rounded bg-rose-950/60 border border-rose-800/60 px-2 py-0.5 text-[10px] font-mono text-rose-300">
+																<strong>{diff.path}:</strong> <span class="line-through text-rose-400/80">{formatMutationValue(diff.oldVal).text}</span> &rarr; (entfernt)
+															</span>
+														{:else if formatted.isJson}
+															<div class="w-full rounded bg-sky-950/60 border border-sky-800/60 p-2 text-[10px] font-mono text-sky-300">
+																<strong class="block mb-1 text-sky-200">{diff.path}:</strong>
+																<pre class="max-h-64 overflow-auto rounded bg-slate-950/90 p-2 text-[10px] leading-relaxed font-mono text-sky-200 border border-sky-900/50 whitespace-pre-wrap break-words">{formatted.text}</pre>
+															</div>
+														{:else}
+															<span class="rounded bg-sky-950/80 border border-sky-800/60 px-2 py-0.5 text-[10px] font-mono text-sky-300">
+																<strong>{diff.path}:</strong>
+																{#if diff.oldVal !== undefined && !isPlainObject(diff.oldVal) && !Array.isArray(diff.oldVal)}
+																	<span class="text-slate-400">{String(diff.oldVal)} &rarr;</span>
+																{/if}
+																<span class="text-sky-200 font-semibold">{formatted.text}</span>
+															</span>
+														{/if}
+													{/each}
+												</div>
 											</div>
-										</div>
+										{/if}
 									{/if}
 
 									{#if r.sub_strategy_metrics && Object.keys(r.sub_strategy_metrics).length > 1}
