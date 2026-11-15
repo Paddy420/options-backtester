@@ -962,4 +962,96 @@ def test_sweep_streams_summaries_and_preserves_partial_results_on_cancel(tmp_pat
     assert top_best[0]["session_id"] == s_id
 
 
+def test_sweep_couples_stress_test_initial_capital_across_parent_branches(tmp_path, monkeypatch):
+    import json
+    from backtester.agent.orchestrator import StrategyAgentOrchestrator
+
+    db_file = str(tmp_path / "exp.db")
+    kb = KnowledgeStore(base_dir=str(tmp_path / "kb"), db_path=db_file)
+    exp = ExperimentStore(db_path=db_file)
+
+    # Prior session run in DB had $100,000 initial_capital
+    old_sess = exp.create_session("Old 100k run")
+    old_hypo = exp.save_hypothesis(old_sess, "Old naked put", "Old", generation=1)
+    old_cfg = {
+        "symbol": "SPX",
+        "start_date": "2023-01-01",
+        "end_date": "2023-02-01",
+        "initial_capital": 100000.0,
+        "index_file_path": str(tmp_path / "index.parquet"),
+        "options_dir": str(tmp_path / "options"),
+        "legs": [{"action": "SELL", "option_type": "P", "target_delta": 0.20, "target_dte": 30, "contracts": 1}],
+    }
+    old_run_id = exp.save_run_result(
+        hypothesis_id=old_hypo,
+        config_dict=old_cfg,
+        policy_code=None,
+        metrics={"sharpe_ratio": 1.5, "cagr": 12.0, "max_drawdown_pct": -10.0, "total_trades": 8},
+        closed_trades=[],
+        shock_results=[],
+    )
+
+    orch = StrategyAgentOrchestrator(api_key="", kb_store=kb, exp_store=exp, allow_offline_mock=True)
+    observed_backtest_caps = []
+    observed_stress_caps = []
+
+    def mock_backtest(cfg):
+        observed_backtest_caps.append(cfg.initial_capital)
+        return (
+            [{"date": "2023-01-02"}],
+            [{"pnl": 200.0, "entry_date": "2023-01-02", "exit_date": "2023-01-03"}],
+            {"sharpe_ratio": 1.6, "cagr": 14.0, "max_drawdown_pct": -8.0, "win_rate": 0.85, "total_trades": 6},
+        )
+
+    def mock_stress(self, cfg):
+        observed_stress_caps.append(cfg.initial_capital)
+        return [
+            {
+                "shock_name": "COVID-19 Crash 2020",
+                "start_date": "2020-02-19",
+                "end_date": "2020-04-30",
+                "initial_capital": cfg.initial_capital,
+                "max_drawdown_pct": -22.5,
+                "return_pct": -12.0,
+                "trades_count": 4,
+                "status": "COMPLETED",
+            }
+        ]
+
+    def mock_gemini(prompt, response_schema=None):
+        if response_schema == HypothesisProposal:
+            return json.dumps({
+                "hypothesis_text": "Branch from old run but try 0.16 delta",
+                "economic_rationale": "Lower delta tail risk",
+                "parent_run_id": old_run_id,
+                "suggested_changes": {"target_delta": 0.16, "initial_capital": 100000.0},
+            })
+        return orch._offline_fallback_response(prompt)
+
+    monkeypatch.setattr("backtester.agent.orchestrator.execute_backtest_with_metrics", mock_backtest)
+    monkeypatch.setattr("backtester.agent.orchestrator.ShockStressTester.evaluate_strategy", mock_stress)
+    orch._call_gemini = mock_gemini
+
+    new_sess = exp.create_session("New 1M sweep")
+    base_1m_cfg = dict(old_cfg)
+    base_1m_cfg["initial_capital"] = 1000000.0
+
+    results = orch.run_autonomous_sweep(
+        session_id=new_sess,
+        goal="Optimize on $1M capital",
+        base_config_dict=base_1m_cfg,
+        max_iterations=1,
+        store=exp,
+        include_baseline=True,
+    )
+
+    assert len(results) == 2
+    assert observed_backtest_caps == [1000000.0, 1000000.0]
+    assert observed_stress_caps == [1000000.0, 1000000.0]
+    assert results[0]["shock_results"][0]["initial_capital"] == 1000000.0
+    assert results[1]["config"]["initial_capital"] == 1000000.0
+    assert results[1]["shock_results"][0]["initial_capital"] == 1000000.0
+
+
+
 

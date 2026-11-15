@@ -4407,11 +4407,16 @@
 										<Flame class="h-4 w-4" />
 									</div>
 									<div class="min-w-0">
-										<h3 class="text-xs font-bold uppercase tracking-wider text-slate-200">
-											Historischer Schock-Stresstest (Gauntlet)
-										</h3>
+										<div class="flex flex-wrap items-center gap-2">
+											<h3 class="text-xs font-bold uppercase tracking-wider text-slate-200">
+												Historischer Schock-Stresstest (Gauntlet)
+											</h3>
+											<span class="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
+												Basis: ${Number(stressTestResults[0]?.initial_capital || initialCapital).toLocaleString()} Startkapital
+											</span>
+										</div>
 										<p class="text-[11px] text-slate-400">
-											Tail-Risk-Prüfung über 3 Krisenregime unabhängig vom gewählten Backtest-Zeitraum
+											Tail-Risk-Prüfung über 3 Krisenregime (gekoppelt an das Startkapital des Backtests)
 										</p>
 									</div>
 								</div>

@@ -40,8 +40,9 @@ class ShockStressTester:
     def __init__(self, shock_periods: Optional[List[Dict[str, Any]]] = None):
         self.shock_periods = shock_periods or STANDARD_SHOCK_PERIODS
 
-    def evaluate_strategy(self, base_config: BacktestConfig) -> List[Dict[str, Any]]:
+    def evaluate_strategy(self, base_config: BacktestConfig, initial_capital: Optional[float] = None) -> List[Dict[str, Any]]:
         results = []
+        coupled_capital = float(initial_capital if (initial_capital is not None and initial_capital > 0) else base_config.initial_capital)
         policy_prototype = None
         if getattr(base_config, "policy_code", None):
             from backtester.policies.sandbox import PreFlightValidator
@@ -54,10 +55,11 @@ class ShockStressTester:
             p_start = period["start_date"]
             p_end = period["end_date"]
 
-            # Create sliced config
+            # Create sliced config strictly coupled to the backtest's initial_capital
             cfg_dict = base_config.model_dump()
             cfg_dict["start_date"] = p_start
             cfg_dict["end_date"] = p_end
+            cfg_dict["initial_capital"] = coupled_capital
 
             try:
                 stress_cfg = BacktestConfig(**cfg_dict)
@@ -70,6 +72,7 @@ class ShockStressTester:
                         "shock_name": shock_name,
                         "start_date": str(p_start),
                         "end_date": str(p_end),
+                        "initial_capital": round(coupled_capital, 2),
                         "max_drawdown_pct": 0.0,
                         "return_pct": 0.0,
                         "trades_count": 0,
@@ -87,6 +90,7 @@ class ShockStressTester:
                     "shock_name": shock_name,
                     "start_date": str(p_start),
                     "end_date": str(p_end),
+                    "initial_capital": round(float(stress_cfg.initial_capital), 2),
                     "max_drawdown_pct": round(metrics.get("max_drawdown_pct", 0.0), 2),
                     "return_pct": round(metrics.get("total_return_pct", 0.0), 2),
                     "trades_count": len(closed_trades) + len(engine.portfolio.active_trades),
@@ -98,6 +102,7 @@ class ShockStressTester:
                     "shock_name": shock_name,
                     "start_date": str(p_start),
                     "end_date": str(p_end),
+                    "initial_capital": round(coupled_capital, 2),
                     "max_drawdown_pct": 0.0,
                     "return_pct": 0.0,
                     "trades_count": 0,
