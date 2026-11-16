@@ -1038,6 +1038,51 @@ class ExperimentStore:
                 "deleted_run_ids": deleted_ids,
             }
 
+    def find_corrupt_pricing_runs(self, min_return_pct: float = 1000.0) -> List[Dict[str, Any]]:
+        """
+        Identify stored runs that contain trades entered on 2024-12-24 (broken EOD quotes)
+        or single trades with extreme anomalous returns (return_pct >= min_return_pct).
+        """
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT ts.run_id, ts.trade_id, ts.entry_date, ts.exit_date, ts.pnl, ts.return_pct,
+                       r.cagr, r.total_return_pct, r.total_trades,
+                       h.session_id, h.hypothesis_text,
+                       sc.config_json
+                FROM trade_summaries ts
+                JOIN run_metrics r ON ts.run_id = r.id
+                JOIN hypotheses h ON r.hypothesis_id = h.id
+                LEFT JOIN strategy_configs sc ON h.id = sc.hypothesis_id
+                WHERE ts.entry_date = '2024-12-24' OR ts.return_pct >= ?
+                ORDER BY ts.run_id ASC, ts.pnl DESC
+                """,
+                (float(min_return_pct),),
+            ).fetchall()
+
+            grouped: Dict[int, Dict[str, Any]] = {}
+            for row in rows:
+                r_id = int(row["run_id"])
+                if r_id not in grouped:
+                    grouped[r_id] = {
+                        "run_id": r_id,
+                        "session_id": row["session_id"],
+                        "hypothesis_text": row["hypothesis_text"],
+                        "cagr": row["cagr"],
+                        "total_return_pct": row["total_return_pct"],
+                        "total_trades": row["total_trades"],
+                        "config_json": row["config_json"],
+                        "suspicious_trades": [],
+                    }
+                grouped[r_id]["suspicious_trades"].append({
+                    "trade_id": row["trade_id"],
+                    "entry_date": row["entry_date"],
+                    "exit_date": row["exit_date"],
+                    "pnl": row["pnl"],
+                    "return_pct": row["return_pct"],
+                })
+            return list(grouped.values())
+
     def get_lab_session_snapshot(self, session_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """Reconstruct a specific (or the latest) Lab session, its runs, and chat messages from SQLite."""
         with self._get_connection() as conn:

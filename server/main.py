@@ -655,6 +655,88 @@ def prune_zero_trade_experiments():
     result = store.prune_zero_trade_runs()
     return {"status": "SUCCESS", **result}
 
+@app.post("/api/experiments/recheck-corrupt-runs")
+def recheck_corrupt_runs(
+    dry_run: bool = True,
+    action: str = "recalculate",
+    min_return_pct: float = 1000.0,
+):
+    """
+    Scan stored runs for 2024-12-24 entries or extreme single-trade return outliers,
+    and optionally recalculate them in-place with the fixed engine or delete them.
+    """
+    if action not in ("recalculate", "delete"):
+        raise HTTPException(status_code=400, detail="action must be 'recalculate' or 'delete'")
+
+    affected = store.find_corrupt_pricing_runs(min_return_pct=min_return_pct)
+    summary = [
+        {
+            "run_id": r["run_id"],
+            "session_id": r["session_id"],
+            "hypothesis_text": r["hypothesis_text"],
+            "old_cagr": r["cagr"],
+            "old_total_return_pct": r["total_return_pct"],
+            "old_total_trades": r["total_trades"],
+            "suspicious_trades": r["suspicious_trades"],
+        }
+        for r in affected
+    ]
+
+    if dry_run:
+        return {
+            "status": "DRY_RUN",
+            "affected_count": len(summary),
+            "affected_runs": summary,
+        }
+
+    if action == "delete":
+        deleted_ids = [r["run_id"] for r in affected if store.delete_run(r["run_id"])]
+        return {
+            "status": "DELETED",
+            "deleted_count": len(deleted_ids),
+            "deleted_run_ids": deleted_ids,
+        }
+
+    recalculated = []
+    skipped = []
+    for r in affected:
+        run_id = r["run_id"]
+        raw_cfg = r.get("config_json")
+        if not raw_cfg:
+            skipped.append({"run_id": run_id, "reason": "Missing config_json"})
+            continue
+        try:
+            cfg_dict = json.loads(raw_cfg) if isinstance(raw_cfg, str) else raw_cfg
+            cfg = _prepare_backtest_config(BacktestConfig(**cfg_dict))
+            _, closed_trades, metrics = execute_backtest_with_metrics(cfg)
+            run_metrics = {
+                **metrics,
+                "start_date": metrics.get("start_date") or str(cfg.start_date),
+                "end_date": metrics.get("end_date") or str(cfg.end_date),
+                "ending_equity": metrics.get("ending_equity", metrics.get("final_equity", 0.0)),
+                "win_rate": metrics.get("win_rate", (metrics.get("win_rate_pct", 0.0) / 100.0) if "win_rate_pct" in metrics else 0.0),
+            }
+            store.update_run_result(run_id=run_id, metrics=run_metrics, closed_trades=closed_trades)
+            recalculated.append({
+                "run_id": run_id,
+                "old_cagr": r["cagr"],
+                "new_cagr": metrics.get("cagr", metrics.get("annualized_return_pct")),
+                "old_total_return_pct": r["total_return_pct"],
+                "new_total_return_pct": metrics.get("total_return_pct"),
+                "old_total_trades": r["total_trades"],
+                "new_total_trades": metrics.get("total_trades", len(closed_trades)),
+            })
+        except Exception as e:
+            logger.error(f"Failed to recalculate run {run_id}: {e}")
+            skipped.append({"run_id": run_id, "reason": str(e)})
+
+    return {
+        "status": "RECALCULATED",
+        "recalculated_count": len(recalculated),
+        "recalculated": recalculated,
+        "skipped": skipped,
+    }
+
 # ---------------------------------------------------------------------------
 # Historical Data Management & ThetaData Merge Endpoints
 # ---------------------------------------------------------------------------
