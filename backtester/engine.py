@@ -11,6 +11,56 @@ from backtester.portfolio import Portfolio, Leg, Trade
 logger = logging.getLogger(__name__)
 
 
+def _resolve_valid_mid(row_dict: Dict[str, Any], option_type: str, spot_price: float) -> Optional[float]:
+    """
+    Resolve a valid option mid price from bid/ask (only if at least one side > 0)
+    or fall back to last > 0, and reject deep-ITM quotes priced below 90% of intrinsic value.
+    """
+    bid = row_dict.get("bid")
+    ask = row_dict.get("ask")
+    mid: Optional[float] = None
+
+    if bid is not None and ask is not None and bid >= 0 and ask >= 0 and (bid > 0 or ask > 0):
+        mid = (bid + ask) / 2.0
+    elif row_dict.get("last") is not None and row_dict.get("last") > 0:
+        mid = float(row_dict["last"])
+
+    if mid is None or mid <= 0.0:
+        return None
+
+    strike = float(row_dict.get("strike") or 0.0)
+    if spot_price > 0.0 and strike > 0.0:
+        intrinsic = max(0.0, spot_price - strike) if option_type == "C" else max(0.0, strike - spot_price)
+        if intrinsic > 10.0 and mid < 0.50:
+            return None
+
+    return mid
+
+
+def _filter_plausible_contracts(df_exp: pl.DataFrame, option_type: str, spot_price: float) -> pl.DataFrame:
+    """Filter out zero-price and placeholder deep-ITM quotes before contract selection."""
+    has_last = "last" in df_exp.columns
+    price_cond = (pl.col("bid") > 0.0) | (pl.col("ask") > 0.0)
+    if has_last:
+        price_cond = price_cond | (pl.col("last") > 0.0)
+    df_filtered = df_exp.filter(price_cond)
+
+    if df_filtered.height == 0 or spot_price <= 0.0:
+        return df_filtered
+
+    mid_expr = (
+        pl.when((pl.col("bid") >= 0.0) & (pl.col("ask") >= 0.0) & ((pl.col("bid") > 0.0) | (pl.col("ask") > 0.0)))
+        .then((pl.col("bid") + pl.col("ask")) / 2.0)
+        .otherwise(pl.col("last") if has_last else pl.lit(0.0))
+    )
+    intrinsic_expr = (
+        pl.max_horizontal(pl.lit(0.0), pl.lit(spot_price) - pl.col("strike"))
+        if option_type == "C"
+        else pl.max_horizontal(pl.lit(0.0), pl.col("strike") - pl.lit(spot_price))
+    )
+    return df_filtered.filter((intrinsic_expr <= 10.0) | (mid_expr >= 0.50))
+
+
 class SubStrategyRuntime:
     """Encapsulates runtime state, signals, rules, and policies for a single strategy unit (standalone or composite slot)."""
 
@@ -890,13 +940,12 @@ class BacktestEngine:
                 # Find closest expiration to previous leg's expiration (same expiration)
                 closest_expire = selected_legs_data[-1]["row"]["expire_date"]
                 
-                # Filter by selected expiration
-                df_exp = df_leg.filter(pl.col("expire_date") == closest_expire)
-                # Filter out zero-price options (data errors)
-                price_cond = (pl.col("bid") > 0.0) | (pl.col("ask") > 0.0)
-                if "last" in df_exp.columns:
-                    price_cond = price_cond | (pl.col("last") > 0.0)
-                df_exp = df_exp.filter(price_cond)
+                # Filter by selected expiration and remove zero-price / arbitrage-violating quotes
+                df_exp = _filter_plausible_contracts(
+                    df_leg.filter(pl.col("expire_date") == closest_expire),
+                    leg_cfg.option_type,
+                    spot_price,
+                )
                 
                 if df_exp.height == 0:
                     leg_matching_failed = True
@@ -916,13 +965,12 @@ class BacktestEngine:
                 else:
                     closest_expire = min(expirations, key=lambda d: abs((d - quote_date).days - leg_cfg.target_dte))
                 
-                # Filter by selected expiration
-                df_exp = df_leg.filter(pl.col("expire_date") == closest_expire)
-                # Filter out zero-price options (data errors)
-                price_cond = (pl.col("bid") > 0.0) | (pl.col("ask") > 0.0)
-                if "last" in df_exp.columns:
-                    price_cond = price_cond | (pl.col("last") > 0.0)
-                df_exp = df_exp.filter(price_cond)
+                # Filter by selected expiration and remove zero-price / arbitrage-violating quotes
+                df_exp = _filter_plausible_contracts(
+                    df_leg.filter(pl.col("expire_date") == closest_expire),
+                    leg_cfg.option_type,
+                    spot_price,
+                )
                 
                 # Enforce strike ordering constraints relative to previously selected legs
                 if leg_cfg.target_delta is not None:
@@ -947,10 +995,13 @@ class BacktestEngine:
                                 elif j_delta < i_delta:
                                     df_exp = df_exp.filter(pl.col("strike") < j_strike)
                 
-                # Filter out null/nan deltas
+                # Require valid deltas when matching by target_delta (do not fall back to arbitrary strikes)
                 df_exp_valid = df_exp.filter(pl.col("delta").is_not_null() & pl.col("delta").is_not_nan())
                 if df_exp_valid.height == 0:
-                    df_exp_valid = df_exp  # Fallback
+                    if leg_cfg.target_delta is not None:
+                        leg_matching_failed = True
+                        break
+                    df_exp_valid = df_exp
                     
                 if df_exp_valid.height == 0:
                     leg_matching_failed = True
@@ -966,16 +1017,8 @@ class BacktestEngine:
                 break
                 
             row_dict = best_row.row(0, named=True)
-            
-            # Get mid price
-            bid = row_dict.get("bid")
-            ask = row_dict.get("ask")
-            mid = 0.0
-            if bid is not None and ask is not None and bid >= 0 and ask >= 0:
-                mid = (bid + ask) / 2.0
-            elif row_dict.get("last") is not None:
-                mid = row_dict.get("last")
-            else:
+            mid = _resolve_valid_mid(row_dict, leg_cfg.option_type, spot_price)
+            if mid is None:
                 leg_matching_failed = True
                 break
                 
@@ -1259,14 +1302,9 @@ class BacktestEngine:
                     return None
                     
                 row_dict = df_match.row(0, named=True)
-                bid = row_dict.get("bid")
-                ask = row_dict.get("ask")
-                mid = 0.0
-                if bid is not None and ask is not None and bid >= 0 and ask >= 0:
-                    mid = (bid + ask) / 2.0
-                elif row_dict.get("last") is not None:
-                    mid = row_dict.get("last")
-                else:
+                spot_day = float(df_day["underlying_last"][0]) if df_day.height > 0 else 0.0
+                mid = _resolve_valid_mid(row_dict, leg.option_type, spot_day)
+                if mid is None:
                     return None
                     
                 new_leg = Leg(
