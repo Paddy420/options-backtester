@@ -3277,13 +3277,20 @@
 		if (cfg.legs && Array.isArray(cfg.legs) && cfg.legs.length > 0) {
 			if (cfg.legs.length === 1) {
 				const l = cfg.legs[0];
-				const dte = l.target_dte ?? 30;
-				const delta = l.target_delta ? `${Math.round(Math.abs(l.target_delta) * 100)}Δ` : '';
-				const opt = l.option_type === 'P' ? 'Put' : 'Call';
-				pills.push({
-					label: `${dte} DTE${delta ? ` · ${delta}` : ''} ${opt}`,
-					cls: 'bg-sky-500/10 text-sky-300 border-sky-500/30'
-				});
+				if (l.option_type === 'UNDERLYING') {
+					pills.push({
+						label: `${l.action || 'BUY'} Underlying`,
+						cls: 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
+					});
+				} else {
+					const dte = l.target_dte ?? 30;
+					const delta = l.target_delta ? `${Math.round(Math.abs(l.target_delta) * 100)}Δ` : '';
+					const opt = l.option_type === 'P' ? 'Put' : 'Call';
+					pills.push({
+						label: `${dte} DTE${delta ? ` · ${delta}` : ''} ${opt}`,
+						cls: 'bg-sky-500/10 text-sky-300 border-sky-500/30'
+					});
+				}
 			} else if (cfg.legs.length === 2) {
 				const shortLeg = cfg.legs.find((l: any) => l.action === 'SELL') || cfg.legs[0];
 				const longLeg = cfg.legs.find((l: any) => l.action === 'BUY') || cfg.legs[1];
@@ -6294,12 +6301,12 @@
 																				{leg.action}
 																			</td>
 																			<td class="py-1 pr-2">
-																				<span class="rounded px-1 py-0.5 text-[9px] font-semibold {leg.option_type === 'P' ? 'bg-rose-500/15 text-rose-300' : 'bg-emerald-500/15 text-emerald-300'}">
-																					{leg.option_type === 'P' ? 'PUT' : 'CALL'}
+																				<span class="rounded px-1 py-0.5 text-[9px] font-semibold {leg.option_type === 'P' ? 'bg-rose-500/15 text-rose-300' : leg.option_type === 'UNDERLYING' ? 'bg-sky-500/15 text-sky-300' : 'bg-emerald-500/15 text-emerald-300'}">
+																					{leg.option_type === 'P' ? 'PUT' : leg.option_type === 'UNDERLYING' ? 'UNDERLYING' : 'CALL'}
 																				</span>
 																			</td>
-																			<td class="py-1 pr-2 font-semibold text-white">{Number(leg.strike).toFixed(0)}</td>
-																			<td class="py-1 pr-2 text-slate-400">{leg.expire_date}</td>
+																			<td class="py-1 pr-2 font-semibold text-white">{leg.strike !== null && leg.strike !== undefined ? Number(leg.strike).toFixed(0) : '-'}</td>
+																			<td class="py-1 pr-2 text-slate-400">{leg.expire_date ?? '-'}</td>
 																			<td class="py-1 pr-2">{leg.contracts}x</td>
 																			<td class="py-1 pr-2">${Number(leg.entry_price).toFixed(2)}</td>
 																			<td class="py-1 pr-2">
@@ -6565,17 +6572,19 @@
 												<span class="font-bold {leg.action === 'SELL' ? 'text-amber-400' : 'text-sky-400'}">
 													{leg.action}
 												</span>
-												<span class="rounded px-1 text-[10px] font-semibold {leg.option_type === 'P' ? 'bg-rose-500/20 text-rose-400' : 'bg-emerald-500/20 text-emerald-400'}">
-													{leg.option_type === 'P' ? 'PUT' : 'CALL'}
+												<span class="rounded px-1 text-[10px] font-semibold {leg.option_type === 'P' ? 'bg-rose-500/20 text-rose-400' : leg.option_type === 'UNDERLYING' ? 'bg-sky-500/20 text-sky-400' : 'bg-emerald-500/20 text-emerald-400'}">
+													{leg.option_type === 'P' ? 'PUT' : leg.option_type === 'UNDERLYING' ? 'UNDERLYING' : 'CALL'}
 												</span>
-												<span class="text-slate-300">
-													{#if i > 0 && leg.mode === 'OFFSET' && leg.strike_offset !== undefined && leg.strike_offset !== null}
-														{leg.strike_offset > 0 ? `+${leg.strike_offset}` : leg.strike_offset} pt
-													{:else}
-														{(leg.target_delta ?? 0.20) * 100}Δ
-													{/if}
-												</span>
-												<span class="text-[10px] text-slate-500">@{leg.target_dte}d</span>
+												{#if leg.option_type !== 'UNDERLYING'}
+													<span class="text-slate-300">
+														{#if i > 0 && leg.mode === 'OFFSET' && leg.strike_offset !== undefined && leg.strike_offset !== null}
+															{leg.strike_offset > 0 ? `+${leg.strike_offset}` : leg.strike_offset} pt
+														{:else}
+															{(leg.target_delta ?? 0.20) * 100}Δ
+														{/if}
+													</span>
+													<span class="text-[10px] text-slate-500">@{leg.target_dte}d</span>
+												{/if}
 											</div>
 										{/each}
 									</div>
@@ -7663,16 +7672,18 @@
 													<span class="font-bold {leg.action === 'SELL' ? 'text-rose-400' : 'text-emerald-400'}">
 														{leg.action}
 													</span>
-													<span class="text-slate-200">{leg.option_type === 'P' ? 'PUT' : 'CALL'}</span>
+													<span class="text-slate-200">{leg.option_type === 'P' ? 'PUT' : leg.option_type === 'UNDERLYING' ? 'UNDERLYING' : 'CALL'}</span>
 													<span class="text-slate-400">({leg.contracts || 1}x)</span>
 												</div>
 												<div class="text-right text-[10px] text-slate-300">
-													{#if leg.strike_offset !== undefined && leg.strike_offset !== null}
-														<span>Offset: {leg.strike_offset > 0 ? `+${leg.strike_offset}` : leg.strike_offset}</span>
-													{:else if leg.target_delta}
-														<span>Delta: {leg.target_delta}</span>
+													{#if leg.option_type !== 'UNDERLYING'}
+														{#if leg.strike_offset !== undefined && leg.strike_offset !== null}
+															<span>Offset: {leg.strike_offset > 0 ? `+${leg.strike_offset}` : leg.strike_offset}</span>
+														{:else if leg.target_delta}
+															<span>Delta: {leg.target_delta}</span>
+														{/if}
+														<span class="text-slate-500 ml-1">&bull; {leg.target_dte} DTE</span>
 													{/if}
-													<span class="text-slate-500 ml-1">&bull; {leg.target_dte} DTE</span>
 												</div>
 											</div>
 										{/each}

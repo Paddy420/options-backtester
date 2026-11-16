@@ -142,8 +142,8 @@ def execute_backtest_with_metrics(
 class LegResult(BaseModel):
     action: str
     option_type: str
-    strike: float
-    expire_date: date
+    strike: Optional[float] = None
+    expire_date: Optional[date] = None
     entry_price: float
     exit_price: Optional[float] = None
     contracts: int
