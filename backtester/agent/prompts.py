@@ -3,7 +3,8 @@ System prompts and domain templates for the Options Strategy Agent.
 """
 
 _SHARED_CONFIG_AND_RULES_GUIDELINES = """Strategy Parameters & Legs Guidelines:
-- Anchor leg (leg 1): `target_delta` (0.0-1.0, e.g. 0.20), `action` ("SELL"|"BUY"), `option_type` ("P"|"C"), `target_dte` (e.g. 45), `contracts` (int).
+- Anchor leg (leg 1): `target_delta` (0.0-1.0, e.g. 0.20), `action` ("SELL"|"BUY"), `option_type` ("P"|"C"|"UNDERLYING"), `target_dte` (e.g. 45), `contracts` (int).
+- Underlying / Spot Equity Sub-Strategy: set `option_type: "UNDERLYING"` (1 leg, multiplier = 1.0 share, integer shares only). Do NOT mix `UNDERLYING` and option legs in the same sub-strategy, and omit `target_delta`, `strike_offset`, `target_dte`, `dte_limit`, `min_entry_premium`, and `roll_rules` (logic-gated). `profit_target_pct` and `stop_loss_pct` are relative to position cost (or `null` for Buy & Hold / rule-based exits).
 - Wing / Spread legs (leg > 1): defined by EITHER `target_delta` OR `strike_offset` (points relative to previous leg's strike, e.g. -25 for a 25-pt put spread, +25 for a call spread).
 - Sizing & Margin: `sizing_mode` ("RISK_PCT"|"STATIC"), `risk_pct` (e.g. 0.015), `margin_mode` ("REG_T"|"CASH_SECURED"), `max_margin_usage_pct` (e.g. 0.80), `earn_interest` (bool).
 - Exit rules: `profit_target_pct` (fraction of credit, e.g. 0.50), `stop_loss_pct` (multiple of credit, e.g. 2.00 = 200% loss), `dte_limit` (int).

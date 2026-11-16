@@ -154,3 +154,39 @@ def test_engine_underlying_substrategy_end_to_end(tmp_path):
     assert trade.exit_reason == "Regime Deactivated"
     # Entry 110 -> Exit 95 => -15 * 45 = -675
     assert trade.realized_pnl == pytest.approx(-675.0)
+
+
+def test_agent_config_mutator_and_sanitizer_for_underlying(tmp_path):
+    from backtester.agent.config_mutator import apply_config_overrides, prepare_clean_config
+
+    index_csv = tmp_path / "index.csv"
+    index_csv.write_text("date,close,high,low,open\n2025-01-02,100.0,101.0,99.0,100.0\n")
+    options_dir = tmp_path / "options"
+    options_dir.mkdir()
+
+    base_cfg = {
+        "symbol": "SPY",
+        "start_date": "2025-01-02",
+        "end_date": "2025-01-03",
+        "initial_capital": 10000.0,
+        "index_file_path": str(index_csv),
+        "options_dir": str(options_dir),
+        "legs": [{"action": "BUY", "option_type": "UNDERLYING", "contracts": 1}],
+        "exit_rules": {"profit_target_pct": None, "stop_loss_pct": None, "dte_limit": 2},
+        "roll_rules": [{"trigger_event": "DTE", "trigger_value": 21.0, "roll_action": "ROLL_OUT", "target_dte": 30}],
+    }
+
+    # Mutating target_dte / target_delta must NOT corrupt UNDERLYING legs
+    mutated = apply_config_overrides(base_cfg, {"target_dte": 45, "target_delta": 0.25, "stop_loss_pct": 0.10})
+    assert mutated["legs"][0]["option_type"] == "UNDERLYING"
+    assert mutated["exit_rules"]["stop_loss_pct"] == 0.10
+
+    # prepare_clean_config must logic-gate roll_rules, dte_limit, target_delta, target_dte
+    clean = prepare_clean_config(mutated, set(BacktestConfig.model_fields.keys()))
+    assert clean["legs"][0]["target_delta"] is None
+    assert clean["legs"][0]["target_dte"] is None
+    assert clean["roll_rules"] == []
+    assert clean["exit_rules"]["dte_limit"] is None
+    validated = BacktestConfig(**clean)
+    assert validated.legs[0].option_type == "UNDERLYING"
+

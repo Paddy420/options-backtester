@@ -167,7 +167,7 @@ def apply_config_overrides(
             active_cfg_dict["roll_rules"] = _coerce_dict_list(v)
         elif k in ("target_delta", "target_dte", "strike_offset") and "legs" in active_cfg_dict:
             new_legs = copy.deepcopy(active_cfg_dict["legs"])
-            if new_legs and len(new_legs) > 0:
+            if new_legs and len(new_legs) > 0 and not all(str(l.get("option_type", "")).upper() == "UNDERLYING" for l in new_legs):
                 if k == "target_delta":
                     new_delta = float(v)
                     for idx, leg in enumerate(new_legs):
@@ -247,12 +247,28 @@ def apply_config_overrides(
     return active_cfg_dict
 
 
+def _is_underlying_unit(legs: List[Any]) -> bool:
+    return bool(legs) and all(
+        isinstance(l, dict) and str(l.get("option_type", "")).upper() == "UNDERLYING"
+        for l in legs
+    )
+
+
 def _sanitize_legs_list(raw_legs: List[Any]) -> List[Any]:
     clean_legs = []
     for idx, leg in enumerate(raw_legs or []):
         if isinstance(leg, dict):
             l_copy = dict(leg)
             mode = l_copy.pop("mode", None)
+            if str(l_copy.get("option_type", "")).upper() == "UNDERLYING":
+                l_copy["option_type"] = "UNDERLYING"
+                l_copy["target_delta"] = None
+                l_copy["strike_offset"] = None
+                l_copy["target_dte"] = None
+                if not l_copy.get("contracts") or l_copy.get("contracts") < 1:
+                    l_copy["contracts"] = 1
+                clean_legs.append(l_copy)
+                continue
             if idx == 0:
                 l_copy["target_delta"] = l_copy.get("target_delta") or 0.20
                 l_copy["strike_offset"] = None
@@ -334,6 +350,11 @@ def prepare_clean_config(raw_cfg: Dict[str, Any], valid_keys: set, exp_store: Op
             s_dict["exit_rules"] = _coerce_dict(s_dict.get("exit_rules"))
             s_dict["activation_rules"] = list(s_dict.get("activation_rules") or [])
             s_dict["roll_rules"] = _coerce_dict_list(s_dict.get("roll_rules"))
+            if _is_underlying_unit(s_dict["legs"]):
+                s_dict["roll_rules"] = []
+                s_dict["exit_rules"]["dte_limit"] = None
+                if "min_entry_premium" in s_dict["entry_filters"]:
+                    s_dict["entry_filters"]["min_entry_premium"] = None
             if "sizing_mode" not in s_dict or not s_dict["sizing_mode"]:
                 s_dict["sizing_mode"] = cfg.get("sizing_mode", "STATIC")
             if "risk_pct" not in s_dict or s_dict["risk_pct"] is None:
@@ -342,6 +363,13 @@ def prepare_clean_config(raw_cfg: Dict[str, Any], valid_keys: set, exp_store: Op
         cfg["sub_strategies"] = clean_subs
         if not cfg["legs"] and clean_subs and clean_subs[0].get("legs"):
             cfg["legs"] = copy.deepcopy(clean_subs[0]["legs"])
+
+    if _is_underlying_unit(cfg.get("legs") or []):
+        cfg["roll_rules"] = []
+        if isinstance(cfg.get("exit_rules"), dict):
+            cfg["exit_rules"]["dte_limit"] = None
+        if isinstance(cfg.get("entry_filters"), dict) and "min_entry_premium" in cfg["entry_filters"]:
+            cfg["entry_filters"]["min_entry_premium"] = None
 
     return {k: v for k, v in cfg.items() if k in valid_keys}
 

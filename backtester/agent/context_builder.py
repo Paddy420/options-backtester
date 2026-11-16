@@ -79,14 +79,17 @@ def build_leaderboard_context(
                 legs = cfg.get("legs", [])
                 if isinstance(legs, list) and legs:
                     anchor = legs[0]
-                    tdte = anchor.get("target_dte")
-                    tdelta = anchor.get("target_delta")
-                    if tdte is not None:
-                        setup_parts.append(f"{tdte} DTE")
-                    if tdelta is not None:
-                        setup_parts.append(f"Delta {tdelta}")
-                    if len(legs) > 1 and legs[1].get("strike_offset") is not None:
-                        setup_parts.append(f"Offset {legs[1]['strike_offset']} Pt")
+                    if str(anchor.get("option_type", "")).upper() == "UNDERLYING":
+                        setup_parts.append(f"{anchor.get('action', 'BUY')} UNDERLYING")
+                    else:
+                        tdte = anchor.get("target_dte")
+                        tdelta = anchor.get("target_delta")
+                        if tdte is not None:
+                            setup_parts.append(f"{tdte} DTE")
+                        if tdelta is not None:
+                            setup_parts.append(f"Delta {tdelta}")
+                        if len(legs) > 1 and legs[1].get("strike_offset") is not None:
+                            setup_parts.append(f"Offset {legs[1]['strike_offset']} Pt")
 
                 exit_rules = cfg.get("exit_rules", {})
                 if isinstance(exit_rules, dict):
