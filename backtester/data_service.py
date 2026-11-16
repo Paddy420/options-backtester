@@ -784,5 +784,122 @@ class DataService:
             "message": f"{df.height} OHLCV-Handelstage für {sym} ({df['quote_date'].min()} bis {df['quote_date'].max()}) erfolgreich gespeichert."
         }
 
+    def get_option_chain(
+        self,
+        quote_date: str,
+        symbol: str = "SPX",
+        expire_date: Optional[str] = None,
+        option_type: Optional[str] = None,
+        min_strike: Optional[float] = None,
+        max_strike: Optional[float] = None,
+        limit: int = 200,
+    ) -> Dict[str, Any]:
+        """Read-only inspection of raw option chain contracts for a specific quote_date."""
+        import math
+        from datetime import date as dt_date
+        from backtester.data_manager import DataManager
+
+        sym = symbol.upper()
+        target_date = dt_date.fromisoformat(quote_date.strip())
+        target_expire = dt_date.fromisoformat(expire_date.strip()) if expire_date else None
+        opt_filter = option_type.strip().upper()[:1] if option_type else None
+        if opt_filter and opt_filter not in ("C", "P"):
+            raise ValueError(f"Invalid option_type '{option_type}'. Expected 'C' or 'P'.")
+
+        safe_limit = max(1, min(int(limit), 2000))
+        parquet_dir = os.path.join(self.base_data_dir, sym, "parquet")
+        file_path = DataManager(parquet_dir)._find_parquet_file(target_date.year)
+
+        df_lazy = pl.scan_parquet(file_path)
+        schema = df_lazy.collect_schema()
+
+        for date_col in ("quote_date", "expire_date"):
+            if date_col not in schema:
+                continue
+            col_type = schema.get(date_col)
+            if col_type == pl.Date or str(col_type).startswith("Datetime"):
+                df_lazy = df_lazy.with_columns(pl.col(date_col).cast(pl.Date))
+            elif col_type in (pl.Utf8, pl.String):
+                df_lazy = df_lazy.with_columns(
+                    pl.col(date_col).str.strptime(pl.Date, "%Y-%m-%d", strict=False)
+                    .fill_null(pl.col(date_col).str.strptime(pl.Date, "%Y%m%d", strict=False))
+                    .alias(date_col)
+                )
+            else:
+                df_lazy = df_lazy.with_columns(
+                    pl.col(date_col).cast(pl.String).str.strptime(pl.Date, "%Y%m%d", strict=False).alias(date_col)
+                )
+
+        if "option_type" in schema:
+            df_lazy = df_lazy.with_columns(
+                pl.col("option_type").cast(pl.String).str.to_uppercase().str.slice(0, 1).alias("option_type")
+            )
+
+        df_day = df_lazy.filter(pl.col("quote_date") == target_date).collect()
+        if df_day.height == 0:
+            return {
+                "symbol": sym,
+                "quote_date": target_date.isoformat(),
+                "underlying_last": None,
+                "expirations": [],
+                "total_matching_rows": 0,
+                "returned_rows": 0,
+                "contracts": [],
+            }
+
+        underlying_last = None
+        if "underlying_last" in df_day.columns:
+            val = df_day["underlying_last"].drop_nulls().head(1)
+            if len(val) > 0:
+                u = float(val[0])
+                underlying_last = None if math.isnan(u) else u
+
+        expirations = []
+        if "expire_date" in df_day.columns:
+            expirations = [
+                d.isoformat() if hasattr(d, "isoformat") else str(d)
+                for d in df_day["expire_date"].drop_nulls().unique().sort().to_list()
+            ]
+
+        df_filtered = df_day
+        if target_expire is not None and "expire_date" in df_filtered.columns:
+            df_filtered = df_filtered.filter(pl.col("expire_date") == target_expire)
+        if opt_filter is not None and "option_type" in df_filtered.columns:
+            df_filtered = df_filtered.filter(pl.col("option_type") == opt_filter)
+        if min_strike is not None and "strike" in df_filtered.columns:
+            df_filtered = df_filtered.filter(pl.col("strike") >= float(min_strike))
+        if max_strike is not None and "strike" in df_filtered.columns:
+            df_filtered = df_filtered.filter(pl.col("strike") <= float(max_strike))
+
+        sort_cols = [c for c in ("expire_date", "option_type", "strike") if c in df_filtered.columns]
+        if sort_cols:
+            df_filtered = df_filtered.sort(sort_cols)
+
+        total_matching = df_filtered.height
+        rows = df_filtered.head(safe_limit).to_dicts()
+
+        clean_rows = []
+        for row in rows:
+            clean_row = {}
+            for k, v in row.items():
+                if hasattr(v, "isoformat"):
+                    clean_row[k] = v.isoformat()
+                elif isinstance(v, float) and (math.isnan(v) or math.isinf(v)):
+                    clean_row[k] = None
+                else:
+                    clean_row[k] = v
+            clean_rows.append(clean_row)
+
+        return {
+            "symbol": sym,
+            "quote_date": target_date.isoformat(),
+            "underlying_last": underlying_last,
+            "expirations": expirations,
+            "total_matching_rows": total_matching,
+            "returned_rows": len(clean_rows),
+            "contracts": clean_rows,
+        }
+
+
 
 

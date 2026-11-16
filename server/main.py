@@ -666,6 +666,34 @@ def get_data_status(symbol: str = "SPX"):
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+@app.get("/api/data/chain")
+def get_data_chain(
+    quote_date: str,
+    symbol: str = "SPX",
+    expire_date: Optional[str] = None,
+    option_type: Optional[str] = None,
+    min_strike: Optional[float] = None,
+    max_strike: Optional[float] = None,
+    limit: int = 200,
+):
+    try:
+        return data_service.get_option_chain(
+            quote_date=quote_date,
+            symbol=symbol,
+            expire_date=expire_date,
+            option_type=option_type,
+            min_strike=min_strike,
+            max_strike=max_strike,
+            limit=limit,
+        )
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"Error reading option chain for {symbol} on {quote_date}: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
 @app.post("/api/data/download-index")
 def download_index_data(symbol: str = "SPX", start_date: str = "2010-01-01"):
     try:
