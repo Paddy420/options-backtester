@@ -21,6 +21,8 @@ STRATEGY_ARCHETYPES: Dict[str, str] = {
     "naked_call": "Naked Call",
     "long_put": "Long Put",
     "long_call": "Long Call",
+    "long_underlying": "Long Underlying",
+    "short_underlying": "Short Underlying",
     "put_credit_spread": "Put Credit Spread",
     "call_credit_spread": "Call Credit Spread",
     "put_debit_spread": "Put Debit Spread",
@@ -146,6 +148,10 @@ def classify_strategy(config_or_legs: Union[Dict[str, Any], List[Any], Any]) -> 
             return "long_put", STRATEGY_ARCHETYPES["long_put"]
         if act == "BUY" and otype == "C":
             return "long_call", STRATEGY_ARCHETYPES["long_call"]
+        if act == "BUY" and otype == "UNDERLYING":
+            return "long_underlying", STRATEGY_ARCHETYPES["long_underlying"]
+        if act == "SELL" and otype == "UNDERLYING":
+            return "short_underlying", STRATEGY_ARCHETYPES["short_underlying"]
         return "custom", STRATEGY_ARCHETYPES["custom"]
 
     if n == 2:

@@ -24,21 +24,23 @@ def extract_trade_return_pct(trade: Any) -> float:
     return float(ret_val or 0.0)
 
 class Leg:
-    def __init__(self, action: Literal["BUY", "SELL"], option_type: Literal["C", "P"], 
-                 strike: float, expire_date: date, entry_price: float, contracts: int = 1):
+    def __init__(self, action: Literal["BUY", "SELL"], option_type: Literal["C", "P", "UNDERLYING"], 
+                 strike: Optional[float], expire_date: Optional[date], entry_price: float, contracts: int = 1,
+                 multiplier: Optional[float] = None):
         self.action = action
         self.option_type = option_type
         self.strike = strike
         self.expire_date = expire_date
         self.entry_price = entry_price
         self.contracts = contracts
+        self.multiplier = multiplier if multiplier is not None else (1.0 if option_type == "UNDERLYING" else 100.0)
         
         # Live state
         self.current_price = entry_price
         self.exit_price = None
         
         # Greeks (live/latest)
-        self.delta = 0.0
+        self.delta = 1.0 if option_type == "UNDERLYING" else 0.0
         self.gamma = 0.0
         self.theta = 0.0
         self.vega = 0.0
@@ -46,9 +48,21 @@ class Leg:
 
     def update_price(self, quote_date: date, df_day: pl.DataFrame, chain_lookup: Optional[dict] = None) -> bool:
         """
-        Updates the option's current price and Greeks from the daily options chain.
+        Updates the option's (or underlying's) current price and Greeks from the daily market data.
         Returns True if successful, False if the contract was not found.
         """
+        if self.option_type == "UNDERLYING":
+            if df_day.height > 0 and "underlying_last" in df_day.columns:
+                spot = df_day["underlying_last"][0]
+                if spot is not None and spot > 0:
+                    self.current_price = float(spot)
+            self.delta = 1.0
+            self.gamma = 0.0
+            self.theta = 0.0
+            self.vega = 0.0
+            self.implied_volatility = 0.0
+            return True
+
         row = None
         if chain_lookup is not None:
             row = chain_lookup.get((self.strike, self.expire_date, self.option_type))
@@ -111,7 +125,7 @@ class Leg:
         Returns the absolute P&L in USD for this leg.
         """
         price = self.exit_price if self.exit_price is not None else self.current_price
-        multiplier = 100.0 * self.contracts
+        multiplier = self.multiplier * self.contracts
         if self.action == "BUY":
             return (price - self.entry_price) * multiplier
         else:
@@ -121,7 +135,7 @@ class Leg:
         """
         Returns the liquidating M2M value of the leg (positive if asset/long, negative if liability/short).
         """
-        multiplier = 100.0 * self.contracts
+        multiplier = self.multiplier * self.contracts
         if self.action == "BUY":
             return self.current_price * multiplier
         else:
@@ -131,7 +145,7 @@ class Leg:
         """
         Returns the entry net value of the leg (positive if asset/long, negative if liability/short).
         """
-        multiplier = 100.0 * self.contracts
+        multiplier = self.multiplier * self.contracts
         if self.action == "BUY":
             return self.entry_price * multiplier
         else:
@@ -142,13 +156,15 @@ class Leg:
         Returns the net cash flow value upon exit.
         """
         price = self.exit_price if self.exit_price is not None else self.current_price
-        multiplier = 100.0 * self.contracts
+        multiplier = self.multiplier * self.contracts
         if self.action == "BUY":
             return price * multiplier
         else:
             return -price * multiplier
 
     def get_dte(self, quote_date: date) -> int:
+        if self.expire_date is None:
+            return 0
         return (self.expire_date - quote_date).days
 
 
@@ -185,9 +201,22 @@ def calculate_legs_margin(legs: List[Leg], margin_mode: str, spot_price: float) 
     if not legs:
         return 0.0
 
-    longs: List[List[Any]] = [[l, l.contracts] for l in legs if l.action == "BUY" and l.contracts > 0]
-    shorts: List[List[Any]] = [[l, l.contracts] for l in legs if l.action == "SELL" and l.contracts > 0]
     margin = 0.0
+    option_legs: List[Leg] = []
+    for l in legs:
+        if l.contracts <= 0:
+            continue
+        if l.option_type == "UNDERLYING":
+            px = spot_price if (l.action == "SELL" and spot_price > 0) else _leg_price(l)
+            margin += px * getattr(l, "multiplier", 1.0) * l.contracts
+        else:
+            option_legs.append(l)
+
+    if not option_legs:
+        return margin
+
+    longs: List[List[Any]] = [[l, l.contracts] for l in option_legs if l.action == "BUY"]
+    shorts: List[List[Any]] = [[l, l.contracts] for l in option_legs if l.action == "SELL"]
 
     # 1. Same-expiration vertical spreads, grouped by expiration for Iron Condor pairing
     verticals_by_exp: dict[date, dict[str, List[Tuple[float, int]]]] = {}
@@ -351,13 +380,18 @@ class Trade:
         """
         return self.closed_legs_pnl + sum(leg.get_pnl() for leg in self.legs)
 
+    @property
+    def has_option_legs(self) -> bool:
+        return any(leg.option_type in ("C", "P") for leg in self.legs)
+
     def get_dte(self, quote_date: date) -> int:
         """
-        Returns the minimum DTE among all active legs in the trade.
+        Returns the minimum DTE among all active option legs in the trade.
         """
-        if not self.legs:
+        dtes = [leg.get_dte(quote_date) for leg in self.legs if leg.option_type != "UNDERLYING" and leg.expire_date is not None]
+        if not dtes:
             return 0
-        return min(leg.get_dte(quote_date) for leg in self.legs)
+        return min(dtes)
 
     def get_net_delta(self) -> float:
         # Sum delta scaled by action and contracts
@@ -393,8 +427,8 @@ class Trade:
             self.exit_reason = f"Stop Loss ({stop_loss_pct * 100:.0f}%)"
             return True
 
-        # 3. DTE Limit Check
-        if dte_limit is not None:
+        # 3. DTE Limit Check (option legs only)
+        if dte_limit is not None and self.has_option_legs:
             dte = self.get_dte(quote_date)
             if dte <= dte_limit:
                 self.exit_reason = f"DTE Limit ({dte} <= {dte_limit})"

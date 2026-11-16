@@ -48,8 +48,8 @@ class StandardExitPolicy:
             if trade.get_m2m_pnl() <= loss_limit:
                 return [CloseTradeAction(reason=f"Stop Loss ({self.stop_loss_pct * 100:.0f}%)")]
 
-        # 3. DTE Limit Check
-        if self.dte_limit is not None and trade.get_dte(quote_date) <= self.dte_limit:
+        # 3. DTE Limit Check (option legs only)
+        if self.dte_limit is not None and getattr(trade, "has_option_legs", True) and trade.get_dte(quote_date) <= self.dte_limit:
             return [CloseTradeAction(reason=f"DTE Limit ({self.dte_limit})")]
 
         return []

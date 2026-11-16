@@ -8,19 +8,39 @@ class LegConfig(BaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
 
     action: Literal["BUY", "SELL"]
-    option_type: Literal["C", "P"]
+    option_type: Literal["C", "P", "UNDERLYING"]
     target_delta: Optional[float] = Field(None, description="Target delta (absolute value between 0.0 and 1.0)")
     strike_offset: Optional[float] = Field(None, description="Strike offset relative to previous leg (in index points)")
-    target_dte: int = Field(..., description="Target Days to Expiration (DTE)")
-    contracts: int = Field(1, ge=1, description="Number of contracts to trade for this leg")
+    target_dte: Optional[int] = Field(30, description="Target Days to Expiration (DTE)")
+    contracts: int = Field(1, ge=1, description="Number of contracts (or shares for UNDERLYING) to trade for this leg")
 
     @model_validator(mode="after")
     def validate_delta_or_offset(self) -> 'LegConfig':
+        if self.option_type == "UNDERLYING":
+            return self
+        if self.target_dte is None:
+            raise ValueError("target_dte must be specified for option legs.")
         if self.target_delta is None and self.strike_offset is None:
             raise ValueError("Either target_delta or strike_offset must be specified.")
         if self.target_delta is not None and self.strike_offset is not None:
             raise ValueError("Cannot specify both target_delta and strike_offset.")
         return self
+
+
+def _validate_strategy_unit_legs(legs: List[LegConfig], roll_rules: List[Any]) -> None:
+    """Validates leg composition and logic-gates option-only rules for UNDERLYING units."""
+    if not legs:
+        return
+    has_underlying = any(l.option_type == "UNDERLYING" for l in legs)
+    has_options = any(l.option_type in ("C", "P") for l in legs)
+    if has_underlying and has_options:
+        raise ValueError("Cannot mix UNDERLYING legs with option legs in the same strategy or sub-strategy.")
+    if has_underlying:
+        if roll_rules:
+            raise ValueError("roll_rules are not supported for UNDERLYING strategies.")
+        return
+    if legs[0].strike_offset is not None:
+        raise ValueError("The first option leg cannot have a strike_offset. It must be defined by target_delta.")
 
 class EntryFilters(BaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
@@ -99,9 +119,7 @@ class SubStrategyConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_legs(self) -> 'SubStrategyConfig':
-        if self.legs:
-            if self.legs[0].strike_offset is not None:
-                raise ValueError("The first option leg cannot have a strike_offset. It must be defined by target_delta.")
+        _validate_strategy_unit_legs(self.legs, self.roll_rules)
         return self
 
 
@@ -132,9 +150,7 @@ class BacktestConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_legs(self) -> 'BacktestConfig':
-        if self.legs:
-            if self.legs[0].strike_offset is not None:
-                raise ValueError("The first option leg cannot have a strike_offset. It must be defined by target_delta.")
+        _validate_strategy_unit_legs(self.legs, self.roll_rules)
         return self
 
 
@@ -152,7 +168,7 @@ def _canonicalize_strategy_unit(unit_dict: Dict[str, Any]) -> Dict[str, Any]:
             "action": str(l_dict.get("action", "")).upper(),
             "option_type": str(l_dict.get("option_type", "")).upper(),
             "contracts": int(l_dict.get("contracts", 1)),
-            "target_dte": int(l_dict.get("target_dte", 30)),
+            "target_dte": int(l_dict["target_dte"]) if l_dict.get("target_dte") is not None else None,
             "target_delta": round(float(l_dict["target_delta"]), 4) if l_dict.get("target_delta") is not None else None,
             "strike_offset": round(float(l_dict["strike_offset"]), 2) if l_dict.get("strike_offset") is not None else None,
         })

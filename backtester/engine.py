@@ -466,24 +466,28 @@ class BacktestEngine:
             # Pre-filter batch lookup for all active legs on this day to eliminate repeated O(N) table scans
             chain_lookup = None
             if self.portfolio.active_trades and df_day.height > 0:
-                active_legs = [leg for t in self.portfolio.active_trades for leg in t.legs]
+                active_legs = [
+                    leg for t in self.portfolio.active_trades for leg in t.legs
+                    if leg.option_type != "UNDERLYING" and leg.strike is not None and leg.expire_date is not None
+                ]
                 active_strikes = list({leg.strike for leg in active_legs})
                 active_expirations = list({leg.expire_date for leg in active_legs})
-                matched_df = df_day.filter(
-                    pl.col("strike").is_in(active_strikes) & 
-                    pl.col("expire_date").is_in(active_expirations)
-                )
-                if matched_df.height > 0:
-                    chain_lookup = {}
-                    for row in matched_df.to_dicts():
-                        opt_char = str(row["option_type"])[:1].upper()
-                        chain_lookup[(row["strike"], row["expire_date"], opt_char)] = row
+                if active_strikes and active_expirations:
+                    matched_df = df_day.filter(
+                        pl.col("strike").is_in(active_strikes) & 
+                        pl.col("expire_date").is_in(active_expirations)
+                    )
+                    if matched_df.height > 0:
+                        chain_lookup = {}
+                        for row in matched_df.to_dicts():
+                            opt_char = str(row["option_type"])[:1].upper()
+                            chain_lookup[(row["strike"], row["expire_date"], opt_char)] = row
 
             # Iterate on a copy of the list since we mutate the original list during exit_trade/roll_trade
             for trade in list(self.portfolio.active_trades):
                 sub = self._get_sub_runtime_for_trade(trade)
-                # Check for physical expiration (contracts expire at EOD)
-                if trade.get_dte(quote_date) <= 0:
+                # Check for physical expiration (option contracts expire at EOD)
+                if trade.has_option_legs and trade.get_dte(quote_date) <= 0:
                     spot_price = df_day["underlying_last"][0] if df_day.height > 0 else trade.underlying_last
                     for leg in trade.legs:
                         # Set to intrinsic value at expiration
@@ -743,8 +747,9 @@ class BacktestEngine:
                         quote_date, df_day, spot_price, sub.cfg.legs, sub=sub
                     )
                     if selected_legs is not None:
-                        # Minimum Entry Premium check (points per contract after slippage)
-                        if sub.cfg.entry_filters.min_entry_premium is not None:
+                        # Minimum Entry Premium check (option strategies only; logic-gated for UNDERLYING)
+                        has_opt = any(leg.option_type != "UNDERLYING" for leg in selected_legs)
+                        if has_opt and sub.cfg.entry_filters.min_entry_premium is not None:
                             net_prem_after_slippage = 0.0
                             for leg in selected_legs:
                                 if leg.action == "BUY":
@@ -917,6 +922,17 @@ class BacktestEngine:
         
         is_normalized = df_day.height > 0 and len(str(df_day["option_type"][0])) == 1
         for leg_cfg in legs_cfg:
+            if leg_cfg.option_type == "UNDERLYING":
+                if spot_price <= 0:
+                    leg_matching_failed = True
+                    break
+                selected_legs_data.append({
+                    "cfg": leg_cfg,
+                    "row": {"strike": None, "expire_date": None, "delta": 1.0},
+                    "mid": float(spot_price),
+                })
+                continue
+
             # Filter by option type (fast path when normalized)
             if is_normalized:
                 df_leg = df_day.filter(pl.col("option_type") == leg_cfg.option_type)
@@ -1062,6 +1078,10 @@ class BacktestEngine:
                     cfg = leg_data["cfg"]
                     row = leg_data["row"]
                     mid = leg_data["mid"]
+                    if cfg.option_type == "UNDERLYING":
+                        sl = sub.cfg.exit_rules.stop_loss_pct
+                        risk_per_contract += (spot_price * sl) if (sl is not None and sl > 0) else spot_price
+                        continue
                     strike = row["strike"]
                     if cfg.action == "BUY":
                         risk_per_contract += mid * 100.0
@@ -1083,7 +1103,11 @@ class BacktestEngine:
             if risk_per_contract > 0.0:
                 allocated_equity = self.portfolio.get_total_equity() * sub.cfg.allocation_pct
                 raw_contracts = allocated_equity * sub.cfg.risk_pct / risk_per_contract
-                contracts = int(raw_contracts)
+                if any(d["cfg"].option_type == "UNDERLYING" for d in selected_legs_data) and spot_price > 0:
+                    max_affordable = int(allocated_equity / spot_price)
+                    contracts = min(int(raw_contracts), max_affordable)
+                else:
+                    contracts = int(raw_contracts)
                 if contracts < 1:
                     allocation_exceeded = True
                 contracts = max(1, contracts)
@@ -1121,6 +1145,8 @@ class BacktestEngine:
         """
         Evaluates roll rules for a trade. Returns the triggered RollRule, or None.
         """
+        if not getattr(trade, "has_option_legs", True):
+            return None
         sub = sub or self._get_sub_runtime_for_trade(trade)
         roll_rules = getattr(sub.cfg, "roll_rules", [])
         if not roll_rules:

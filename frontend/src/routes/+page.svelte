@@ -139,7 +139,7 @@
 	}
 
 	function buildRollRules(): any[] {
-		if (!useRolling) return [];
+		if (!useRolling || isUnderlyingStrategy) return [];
 		return [buildPrimaryRollRule(), ...additionalRollRules.map((r) => ({ ...r }))];
 	}
 
@@ -195,11 +195,11 @@
 	// Option Legs Definition
 	interface OptionLeg {
 		action: 'BUY' | 'SELL';
-		option_type: 'C' | 'P';
+		option_type: 'C' | 'P' | 'UNDERLYING';
 		mode?: 'DELTA' | 'OFFSET';
 		target_delta?: number;
 		strike_offset?: number;
-		target_dte: number;
+		target_dte?: number | null;
 		contracts: number;
 	}
 
@@ -207,6 +207,20 @@
 		{ action: 'SELL', option_type: 'P', mode: 'DELTA', target_delta: 0.20, target_dte: 30, contracts: 1 },
 		{ action: 'BUY', option_type: 'P', mode: 'OFFSET', strike_offset: -25, target_dte: 30, contracts: 1 }
 	]);
+
+	let isUnderlyingStrategy = $derived(
+		legs.length > 0 && legs.every((l) => l.option_type === 'UNDERLYING')
+	);
+
+	function switchToUnderlyingMode(action: 'BUY' | 'SELL' = 'BUY') {
+		legs = [{ action, option_type: 'UNDERLYING', target_dte: null, contracts: 1 }];
+		profitTargetPct = null;
+		stopLossPct = null;
+		dteLimit = null;
+		minEntryPremium = null;
+		useRolling = false;
+		selectedPreset = 'CUSTOM';
+	}
 
 	async function loadSavedStrategies() {
 		try {
@@ -250,6 +264,16 @@
 
 	function serializeLegsForConfig(rawLegs: any[]): any[] {
 		return (rawLegs || []).map((leg, idx) => {
+			if (leg.option_type === 'UNDERLYING') {
+				return {
+					action: leg.action || 'BUY',
+					option_type: 'UNDERLYING',
+					target_dte: null,
+					target_delta: null,
+					strike_offset: null,
+					contracts: Math.max(1, Number(leg.contracts ?? 1))
+				};
+			}
 			const obj: any = {
 				action: leg.action || 'BUY',
 				option_type: leg.option_type || 'P',
@@ -287,7 +311,7 @@
 			atr_period: Math.max(1, Number(atrPeriod) || 14),
 			distance_to_sma_atr_min: parseOptionalFloat(distanceToSmaAtrMin),
 			distance_to_sma_atr_max: parseOptionalFloat(distanceToSmaAtrMax),
-			min_entry_premium: parseOptionalFloat(minEntryPremium),
+			min_entry_premium: isUnderlyingStrategy ? null : parseOptionalFloat(minEntryPremium),
 			custom_entry_rules: customEntryRulesText.split('\n').map((s) => s.trim()).filter(Boolean),
 			min_days_between_entries: parseOptionalInt(minDaysBetweenEntries),
 			max_entries_per_week: parseOptionalInt(maxEntriesPerWeek),
@@ -303,7 +327,7 @@
 		return {
 			profit_target_pct: parseOptionalFloat(profitTargetPct),
 			stop_loss_pct: parseOptionalFloat(stopLossPct),
-			dte_limit: dteLimit === null || dteLimit === undefined ? null : Math.max(0, Number(dteLimit)),
+			dte_limit: isUnderlyingStrategy || dteLimit === null || dteLimit === undefined ? null : Math.max(0, Number(dteLimit)),
 			custom_exit_rules: customExitRulesText.split('\n').map((s) => s.trim()).filter(Boolean)
 		};
 	}
@@ -603,9 +627,9 @@
 
 	function buildPresetSlotConfig(preset: string): Partial<SubStrategySlot> {
 		let presetLegs: OptionLeg[] = [];
-		let tp = 0.50;
-		let sl = 2.00;
-		let dteExit = 2;
+		let tp: number | null = 0.50;
+		let sl: number | null = 2.00;
+		let dteExit: number | null = 2;
 		let label = preset.replace(/_/g, ' ');
 		if (preset === 'BULL_PUT_SPREAD') {
 			label = 'Bull Put Spread';
@@ -642,6 +666,14 @@
 			tp = 1.50;
 			sl = 0.50;
 			dteExit = 14;
+		} else if (preset === 'UNDERLYING') {
+			label = 'Underlying (Buy & Hold)';
+			presetLegs = [
+				{ action: 'BUY', option_type: 'UNDERLYING', target_dte: null, contracts: 1 }
+			];
+			tp = null;
+			sl = null;
+			dteExit = null;
 		} else {
 			label = 'Naked Put';
 			presetLegs = [
@@ -4308,7 +4340,7 @@
 							</div>
 							<button
 								onclick={addLeg}
-								disabled={legs.length >= 4}
+								disabled={legs.length >= 4 || isUnderlyingStrategy}
 								class="flex items-center gap-1 rounded bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-300 hover:bg-slate-700 hover:text-white transition disabled:opacity-40"
 							>
 								<Plus class="h-3.5 w-3.5" />
@@ -4351,12 +4383,14 @@
 										</button>
 									</div>
 
-									<!-- Option Type PUT/CALL -->
+									<!-- Option Type PUT/CALL/UNDERLYING -->
 									<div class="flex items-center rounded-md border border-slate-700 bg-slate-900 p-0.5">
 										<button
 											type="button"
 											onclick={() => {
 												leg.option_type = 'P';
+												if (leg.target_dte === null || leg.target_dte === undefined) leg.target_dte = 30;
+												if (idx === 0 && (leg.target_delta === undefined || leg.target_delta === null)) leg.target_delta = 0.20;
 												selectedPreset = 'CUSTOM';
 											}}
 											class="rounded px-2.5 py-1 text-[11px] font-bold transition {leg.option_type === 'P'
@@ -4369,6 +4403,8 @@
 											type="button"
 											onclick={() => {
 												leg.option_type = 'C';
+												if (leg.target_dte === null || leg.target_dte === undefined) leg.target_dte = 30;
+												if (idx === 0 && (leg.target_delta === undefined || leg.target_delta === null)) leg.target_delta = 0.20;
 												selectedPreset = 'CUSTOM';
 											}}
 											class="rounded px-2.5 py-1 text-[11px] font-bold transition {leg.option_type === 'C'
@@ -4377,9 +4413,21 @@
 										>
 											CALL (C)
 										</button>
+										{#if idx === 0}
+											<button
+												type="button"
+												onclick={() => switchToUnderlyingMode(leg.action)}
+												class="rounded px-2.5 py-1 text-[11px] font-bold transition {leg.option_type === 'UNDERLYING'
+													? 'bg-emerald-600 text-white'
+													: 'text-slate-400 hover:text-white'}"
+											>
+												UNDERLYING
+											</button>
+										{/if}
 									</div>
 
-									{#if idx === 0}
+									{#if leg.option_type !== 'UNDERLYING'}
+										{#if idx === 0}
 										<!-- Target Delta for Anchor Leg -->
 										<div class="flex items-center gap-1.5">
 											<span class="text-[10px] font-medium text-slate-400">Target Delta:</span>
@@ -4459,10 +4507,11 @@
 											class="w-16 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-center font-mono text-xs text-white focus:border-sky-500 focus:outline-none"
 										/>
 									</div>
+									{/if}
 
-									<!-- Contracts -->
+									<!-- Contracts / Ratio -->
 									<div class="flex items-center gap-1.5">
-										<span class="text-[10px] font-medium text-slate-400">Ratio:</span>
+										<span class="text-[10px] font-medium text-slate-400">{leg.option_type === 'UNDERLYING' ? 'Shares (Ratio):' : 'Ratio:'}</span>
 										<input
 											type="number"
 											min="1"
@@ -4678,7 +4727,7 @@
 							</div>
 
 							<!-- Exit Rules: Profit Target & Stop Loss -->
-							<div class="grid grid-cols-3 gap-2 mt-3 border-t border-slate-800/80 pt-3 text-xs">
+							<div class="grid {isUnderlyingStrategy ? 'grid-cols-2' : 'grid-cols-3'} gap-2 mt-3 border-t border-slate-800/80 pt-3 text-xs">
 								<div>
 									<label for="studio-profit-target" class="block text-[10px] font-medium text-slate-400">Profit Target</label>
 									<input
@@ -4705,6 +4754,7 @@
 									/>
 									<span class="text-[9px] text-slate-500 text-center block mt-0.5">{stopLossPct !== null && stopLossPct !== undefined ? `${(stopLossPct * 100).toFixed(0)}%` : 'Aus'}</span>
 								</div>
+								{#if !isUnderlyingStrategy}
 								<div>
 									<label for="studio-dte-exit" class="block text-[10px] font-medium text-slate-400">DTE Exit</label>
 									<input
@@ -4718,6 +4768,7 @@
 									/>
 									<span class="text-[9px] text-slate-500 text-center block mt-0.5">{dteLimit !== null && dteLimit !== undefined ? `≤ ${dteLimit} DTE` : 'Bis Verfall'}</span>
 								</div>
+								{/if}
 							</div>
 
 							<!-- Custom Rules (Simple indicator expressions for Entry & Exit) -->
@@ -4856,6 +4907,7 @@
 													class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-white placeholder-slate-500"
 												/>
 											</div>
+											{#if !isUnderlyingStrategy}
 											<div>
 												<label for="adv-min-premium" class="block text-[10px] font-medium text-slate-400">Min Entry Prämie ($)</label>
 												<input
@@ -4868,6 +4920,7 @@
 													class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-white placeholder-slate-500"
 												/>
 											</div>
+											{/if}
 											<div>
 												<label for="adv-sharpe-freq" class="block text-[10px] font-medium text-slate-400">Sharpe Frequenz</label>
 												<select
@@ -5037,7 +5090,8 @@
 						</div>
 					</div>
 
-					<!-- Section 2.5: Option Rolling Rules -->
+					<!-- Section 2.5: Option Rolling Rules (logic-gated for UNDERLYING) -->
+					{#if !isUnderlyingStrategy}
 					<div class="rounded-xl border border-slate-800 bg-slate-900/80 p-4 shadow-xl">
 						<div class="flex items-center justify-between">
 							<div class="flex items-center gap-2">
@@ -5339,6 +5393,7 @@
 							</div>
 						{/if}
 					</div>
+					{/if}
 
 					<!-- Section 3: Composable Python Policy Drawer -->
 					<div class="rounded-xl border border-slate-800 bg-slate-900/80 p-4 shadow-xl">
