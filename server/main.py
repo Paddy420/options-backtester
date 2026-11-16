@@ -660,6 +660,8 @@ def recheck_corrupt_runs(
     dry_run: bool = True,
     action: str = "recalculate",
     min_return_pct: float = 1000.0,
+    limit: int = 0,
+    run_ids: Optional[str] = None,
 ):
     """
     Scan stored runs for 2024-12-24 entries or extreme single-trade return outliers,
@@ -669,6 +671,13 @@ def recheck_corrupt_runs(
         raise HTTPException(status_code=400, detail="action must be 'recalculate' or 'delete'")
 
     affected = store.find_corrupt_pricing_runs(min_return_pct=min_return_pct)
+    if run_ids:
+        wanted = {int(x.strip()) for x in run_ids.split(",") if x.strip()}
+        affected = [r for r in affected if r["run_id"] in wanted]
+    total_affected = len(affected)
+    if limit and limit > 0:
+        affected = affected[:limit]
+
     summary = [
         {
             "run_id": r["run_id"],
@@ -685,7 +694,8 @@ def recheck_corrupt_runs(
     if dry_run:
         return {
             "status": "DRY_RUN",
-            "affected_count": len(summary),
+            "affected_count": total_affected,
+            "returned_count": len(summary),
             "affected_runs": summary,
         }
 
