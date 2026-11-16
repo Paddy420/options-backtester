@@ -290,6 +290,7 @@ def _finalize_sweep_review(
     exp_store: ExperimentStore,
     kb_store: Any,
     progress_callback: Optional[Callable[[Dict[str, Any]], None]],
+    leaderboard_context: Optional[str] = None,
 ) -> Tuple[SessionReview, bool]:
     """Runs Phase 4 SessionReview, persists best-run selection, and finalizes KB handover/insights."""
     valid_runs = [r for r in history_results if r.get("run_id") and not r.get("error")]
@@ -321,6 +322,8 @@ def _finalize_sweep_review(
         }
         if "existing_insights" in review_sig.parameters:
             review_kwargs["existing_insights"] = existing_insights_str
+        if "leaderboard_context" in review_sig.parameters:
+            review_kwargs["leaderboard_context"] = leaderboard_context
         session_review = agent.review_and_finalize_session(**review_kwargs)
         review_fallback_used = bool(getattr(agent, "last_parse_error", None))
     except Exception as rev_err:
@@ -753,12 +756,24 @@ def run_autonomous_sweep(
                 progress_callback({"iteration": iteration + 1, "status": "CRITIQUING", "sharpe": metrics.get("sharpe_ratio", 0.0)})
             loss_trades = [t for t in closed_trades if extract_trade_pnl(t) < 0]
             try:
-                critique = agent.critique_results(
-                    hypothesis=hypo.hypothesis_text,
-                    metrics=metrics,
-                    shock_results=shock_results,
-                    loss_trades=loss_trades,
-                )
+                critique_sig = inspect.signature(agent.critique_results)
+                critique_kwargs: Dict[str, Any] = {
+                    "hypothesis": hypo.hypothesis_text,
+                    "metrics": metrics,
+                    "shock_results": shock_results,
+                    "loss_trades": loss_trades,
+                }
+                optional_critique_ctx = {
+                    "goal": goal,
+                    "strategy_config": active_cfg_dict,
+                    "baseline_metrics": baseline_metrics,
+                    "session_history": history_results,
+                    "leaderboard_context": leaderboard_context_str,
+                }
+                for param_name, param_val in optional_critique_ctx.items():
+                    if param_name in critique_sig.parameters:
+                        critique_kwargs[param_name] = param_val
+                critique = agent.critique_results(**critique_kwargs)
                 if agent.last_parse_error:
                     iteration_fallbacks.append(agent.last_parse_error)
             except Exception as api_err:
@@ -808,6 +823,7 @@ def run_autonomous_sweep(
         )
 
         run_trades = int(metrics.get("total_trades", len(closed_trades)) or 0)
+        bench_dict = metrics.get("benchmark") if isinstance(metrics.get("benchmark"), dict) else {}
         result_summary = {
             "iteration": iteration + 1,
             "hypothesis_id": hypo_id,
@@ -826,6 +842,8 @@ def run_autonomous_sweep(
             "max_drawdown_pct": metrics.get("max_drawdown_pct", 0.0),
             "win_rate": metrics.get("win_rate", 0.0),
             "total_trades": run_trades,
+            "time_in_market_pct": metrics.get("time_in_market_pct"),
+            "active_days_benchmark": bench_dict.get("active_days_benchmark"),
             "verdict": verdict_str,
             "error": metrics.get("error"),
             "api_error": iteration_api_error,
@@ -910,6 +928,7 @@ def run_autonomous_sweep(
             exp_store=exp_store,
             kb_store=kb_store,
             progress_callback=progress_callback,
+            leaderboard_context=leaderboard_context_str,
         )
     elif history_results and _is_cancelled() and exp_store:
         valid_runs = [

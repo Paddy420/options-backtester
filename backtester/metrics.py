@@ -2,6 +2,33 @@ from typing import List, Dict, Any, Optional
 import polars as pl
 import numpy as np
 
+def _compute_masked_return_stats(
+    daily_rets: np.ndarray,
+    rfrs: np.ndarray,
+    mask: np.ndarray,
+) -> Dict[str, float]:
+    """Computes compounded return, annualized CAGR, and Sharpe for a boolean mask of daily returns."""
+    n = int(np.sum(mask))
+    if n == 0 or len(daily_rets) == 0:
+        return {"days": n, "return_pct": 0.0, "cagr": 0.0, "sharpe": 0.0}
+    sel_rets = daily_rets[mask]
+    compounded = float(np.prod(1.0 + sel_rets) - 1.0)
+    cagr = ((1.0 + compounded) ** (252.0 / n) - 1.0) if (1.0 + compounded) > 0 else -1.0
+    sharpe = 0.0
+    if n > 1:
+        sel_rfr = rfrs[mask]
+        excess = sel_rets - (sel_rfr / 252.0)
+        vol = float(np.std(excess, ddof=1))
+        if vol > 0:
+            sharpe = float(np.mean(excess) / vol * np.sqrt(252.0))
+    return {
+        "days": n,
+        "return_pct": round(compounded * 100.0, 2),
+        "cagr": round(float(cagr) * 100.0, 2),
+        "sharpe": round(sharpe, 2),
+    }
+
+
 def calculate_benchmark_metrics(
     daily_records: List[Dict[str, Any]],
     initial_capital: float,
@@ -105,6 +132,64 @@ def calculate_benchmark_metrics(
         benchmark_dict["sortino_delta"] = round(float(strat_sortino - benchmark_dict["sortino_ratio"]), 2)
         benchmark_dict["max_drawdown_delta"] = round(float(strat_max_dd - benchmark_dict["max_drawdown_pct"]), 2)
         benchmark_dict["volatility_delta"] = round(float(strat_vol - benchmark_dict["annualized_volatility_pct"]), 2)
+
+    # Regime- & Exposure-Aware Benchmarking (active days + VIX regime segmentation)
+    if len(daily_rets) > 0:
+        rfr_ret_arr = np.array(rfrs[1:], dtype=float)
+        strat_equities = [float(r.get("equity") or initial_capital) for r in daily_records]
+        strat_eq_arr = np.array(strat_equities, dtype=float)
+        if len(strat_eq_arr) > 1:
+            strat_rets = np.where(strat_eq_arr[:-1] > 0, np.diff(strat_eq_arr) / strat_eq_arr[:-1], 0.0)
+        else:
+            strat_rets = np.zeros_like(daily_rets)
+
+        active_flags = np.array([(r.get("active_trades_count") or 0) > 0 for r in daily_records], dtype=bool)
+        active_ret_mask = active_flags[1:]
+        active_days_count = int(np.sum(active_flags))
+        if active_days_count > 0 and np.any(active_ret_mask):
+            bnh_active = _compute_masked_return_stats(daily_rets, rfr_ret_arr, active_ret_mask)
+            strat_active = _compute_masked_return_stats(strat_rets, rfr_ret_arr, active_ret_mask)
+            benchmark_dict["active_days_benchmark"] = {
+                "active_days": active_days_count,
+                "time_in_market_pct": round(active_days_count / trading_days * 100.0, 2),
+                "benchmark_return_pct": bnh_active["return_pct"],
+                "benchmark_cagr_while_invested": bnh_active["cagr"],
+                "benchmark_sharpe_while_invested": bnh_active["sharpe"],
+                "strategy_return_pct_while_invested": strat_active["return_pct"],
+                "strategy_cagr_while_invested": strat_active["cagr"],
+                "strategy_sharpe_while_invested": strat_active["sharpe"],
+                "alpha_while_invested_pct": round(strat_active["return_pct"] - bnh_active["return_pct"], 2),
+            }
+
+        vix_vals = [r.get("vix") for r in daily_records]
+        if any(v is not None for v in vix_vals):
+            vix_ret_arr = np.array([float(v) if v is not None else np.nan for v in vix_vals[1:]], dtype=float)
+            vix_all_arr = np.array([float(v) if v is not None else np.nan for v in vix_vals], dtype=float)
+            buckets = [
+                ("vix_lt_15", (vix_all_arr < 15.0), (vix_ret_arr < 15.0)),
+                ("vix_15_25", (vix_all_arr >= 15.0) & (vix_all_arr < 25.0), (vix_ret_arr >= 15.0) & (vix_ret_arr < 25.0)),
+                ("vix_gte_25", (vix_all_arr >= 25.0), (vix_ret_arr >= 25.0)),
+            ]
+            vix_breakdown: Dict[str, Any] = {}
+            for label, day_mask, ret_mask in buckets:
+                day_count = int(np.sum(day_mask))
+                if day_count == 0:
+                    continue
+                bucket_active = int(np.sum(active_flags & day_mask))
+                bnh_seg = _compute_masked_return_stats(daily_rets, rfr_ret_arr, ret_mask)
+                strat_seg = _compute_masked_return_stats(strat_rets, rfr_ret_arr, ret_mask)
+                vix_breakdown[label] = {
+                    "days": day_count,
+                    "pct_of_period": round(day_count / trading_days * 100.0, 2),
+                    "strategy_active_days": bucket_active,
+                    "strategy_time_in_market_pct": round(bucket_active / day_count * 100.0, 2),
+                    "strategy_return_pct": strat_seg["return_pct"],
+                    "strategy_sharpe": strat_seg["sharpe"],
+                    "benchmark_return_pct": bnh_seg["return_pct"],
+                    "benchmark_sharpe": bnh_seg["sharpe"],
+                }
+            if vix_breakdown:
+                benchmark_dict["vix_regime_breakdown"] = vix_breakdown
 
     return benchmark_dict
 
@@ -277,6 +362,11 @@ def calculate_portfolio_metrics(daily_records: List[Dict[str, Any]], initial_cap
         }
     )
 
+    active_days_count = sum(1 for r in daily_records if (r.get("active_trades_count") or 0) > 0)
+    time_in_market_pct = round(active_days_count / trading_days * 100.0, 2) if trading_days > 0 else 0.0
+    margin_utils = [float(r.get("margin_utilization_pct") or 0.0) for r in daily_records]
+    avg_margin_util = round(sum(margin_utils) / len(margin_utils), 2) if margin_utils else 0.0
+
     metrics_res = {
         "initial_capital": initial_capital,
         "final_equity": final_equity,
@@ -288,6 +378,9 @@ def calculate_portfolio_metrics(daily_records: List[Dict[str, Any]], initial_cap
         "sortino_ratio": float(sortino),
         "max_drawdown_pct": max_dd * 100.0,
         "trading_days": trading_days,
+        "active_days": active_days_count,
+        "time_in_market_pct": time_in_market_pct,
+        "avg_margin_utilization_pct": avg_margin_util,
         "return_on_capital_at_risk_pct": return_on_car * 100.0,
         "sharpe_ratio_on_capital_at_risk": sharpe_car,
         "max_drawdown_on_capital_at_risk_pct": max_dd_car * 100.0

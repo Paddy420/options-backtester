@@ -805,9 +805,15 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
         metrics: Dict[str, Any],
         shock_results: List[Dict[str, Any]],
         loss_trades: List[Any],
+        goal: Optional[str] = None,
+        strategy_config: Optional[Dict[str, Any]] = None,
+        baseline_metrics: Optional[Dict[str, Any]] = None,
+        session_history: Optional[List[Dict[str, Any]]] = None,
+        leaderboard_context: Optional[str] = None,
     ) -> StrategyCritique:
         """
-        Analyzes performance metrics, tail events, and loss clusters to generate critique and follow-up hypotheses.
+        Analyzes performance metrics, tail events, and loss clusters in context of the
+        research mandate, active regime filters, and prior Lab runs.
         """
         loss_summary = []
         for t in loss_trades[:5]:
@@ -819,9 +825,61 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
             prefix = f"[{strat_tag}] " if strat_tag and strat_tag != "Main" else ""
             loss_summary.append(f"{prefix}Trade {entry}->{exit_d}: PnL=${pnl:,.2f}, Exit={reason}")
 
+        cfg_summary = summarize_config_for_history(strategy_config) if strategy_config else {}
+        if isinstance(strategy_config, dict):
+            ef = strategy_config.get("entry_filters") if isinstance(strategy_config.get("entry_filters"), dict) else {}
+            er = strategy_config.get("exit_rules") if isinstance(strategy_config.get("exit_rules"), dict) else {}
+            custom_entry = strategy_config.get("custom_entry_rules") or ef.get("custom_entry_rules")
+            custom_exit = strategy_config.get("custom_exit_rules") or er.get("custom_exit_rules")
+            if custom_entry:
+                cfg_summary["custom_entry_rules"] = custom_entry
+            if custom_exit:
+                cfg_summary["custom_exit_rules"] = custom_exit
+            if strategy_config.get("sub_strategies"):
+                cfg_summary["sub_strategies_activation"] = [
+                    {
+                        "id": s.get("id"),
+                        "name": s.get("name"),
+                        "activation_rules": s.get("activation_rules"),
+                        "force_exit_on_deactivate": s.get("force_exit_on_deactivate"),
+                    }
+                    for s in (strategy_config.get("sub_strategies") or [])
+                    if isinstance(s, dict)
+                ]
+
+        prior_ctx: Dict[str, Any] = {}
+        if baseline_metrics:
+            prior_ctx["session_baseline"] = {
+                k: baseline_metrics.get(k)
+                for k in ("sharpe_ratio", "sortino_ratio", "cagr", "max_drawdown_pct", "win_rate", "total_trades", "time_in_market_pct")
+                if k in baseline_metrics
+            }
+        if session_history:
+            prior_ctx["previous_session_runs"] = [
+                {
+                    "iteration": r.get("iteration"),
+                    "run_id": r.get("run_id"),
+                    "is_baseline": r.get("is_baseline", False),
+                    "hypothesis": r.get("hypothesis"),
+                    "mutations": r.get("mutations"),
+                    "sharpe_ratio": r.get("sharpe_ratio"),
+                    "cagr": r.get("cagr"),
+                    "max_drawdown_pct": r.get("max_drawdown_pct"),
+                    "total_trades": r.get("total_trades"),
+                    "time_in_market_pct": r.get("time_in_market_pct"),
+                    "verdict": r.get("verdict"),
+                }
+                for r in session_history[-6:]
+            ]
+        if leaderboard_context:
+            prior_ctx["leaderboard_benchmarks"] = leaderboard_context
+
         prompt = CRITIQUE_PROMPT.format(
+            goal=goal or "Not specified (evaluate on general risk-adjusted merit).",
+            strategy_config_summary=json.dumps(cfg_summary, indent=2, default=str) if cfg_summary else "Not provided.",
             hypothesis=hypothesis,
             metrics_summary=json.dumps(metrics, indent=2, default=str),
+            prior_runs_context=json.dumps(prior_ctx, indent=2, default=str) if prior_ctx else "No prior runs recorded yet.",
             shock_summary=json.dumps(shock_results, indent=2, default=str),
             loss_trades_summary="\n".join(loss_summary) if loss_summary else "No major losses.",
         )
@@ -886,6 +944,7 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
         iterations_executed: int,
         max_iterations: int,
         existing_insights: Optional[str] = None,
+        leaderboard_context: Optional[str] = None,
     ) -> SessionReview:
         """
         Conducts Phase 4 Session Review & Handover with VETO authority over the Sharpe heuristic.
@@ -919,6 +978,9 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
                 "max_drawdown_pct": r.get("max_drawdown_pct"),
                 "win_rate": r.get("win_rate"),
                 "total_trades": r.get("total_trades", 0),
+                "time_in_market_pct": r.get("time_in_market_pct"),
+                "active_days_benchmark": r.get("active_days_benchmark"),
+                "delta_vs_baseline": r.get("delta_vs_baseline"),
                 "verdict": r.get("verdict"),
                 "shock_results": r.get("shock_results"),
                 "mutations": r.get("mutations"),
@@ -938,6 +1000,7 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
             goal=goal,
             base_config=json.dumps(base_config or {}, default=str),
             baseline_metrics=json.dumps(baseline_metrics or {}, default=str),
+            leaderboard_context=leaderboard_context or "None recorded.",
             session_history=json.dumps(compact_history, indent=2, default=str),
             candidate_id=cand_id if cand_id is not None else "None",
             candidate_sharpe=f"{cand_sharpe:.2f}" if cand_id is not None else "0.00",
