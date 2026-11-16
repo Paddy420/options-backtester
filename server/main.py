@@ -121,22 +121,18 @@ def health():
         "agent_last_error": getattr(orchestrator, "last_api_error", None),
     }
 
-def _prepare_backtest_config(config: BacktestConfig) -> BacktestConfig:
-    """Resolves relative data paths against REPO_ROOT, hydrates source_run_id templates, and ensures OHLC index history is synced."""
-    idx_path, opt_dir = resolve_relative_data_paths(
-        config.index_file_path,
-        config.options_dir,
-        repo_root=REPO_ROOT,
-    )
-    cfg_dict = config.model_dump()
-    changed = False
-    if idx_path != config.index_file_path or opt_dir != config.options_dir:
-        cfg_dict["index_file_path"] = idx_path
-        cfg_dict["options_dir"] = opt_dir
-        changed = True
-
+def _hydrate_sub_strategies(cfg_dict: Dict[str, Any]) -> bool:
+    """Hydrates sub_strategies with missing legs from referenced source_run_id templates."""
+    if not isinstance(cfg_dict, dict):
+        return False
     raw_subs = cfg_dict.get("sub_strategies") or []
+    if not isinstance(raw_subs, list) or not raw_subs:
+        return False
+
+    changed = False
     for idx, s in enumerate(raw_subs):
+        if not isinstance(s, dict):
+            continue
         src_id = s.get("source_run_id")
         if src_id and not s.get("legs"):
             src_cfg = store.get_run_config_by_id(int(src_id))
@@ -157,6 +153,29 @@ def _prepare_backtest_config(config: BacktestConfig) -> BacktestConfig:
                 if s.get("name") in (None, "", f"Strategie {idx + 1}", f"Strategy {idx + 1}") and src_cfg.get("strategy_name"):
                     s["name"] = src_cfg["strategy_name"]
                 changed = True
+
+    if not cfg_dict.get("legs") and raw_subs and isinstance(raw_subs[0], dict) and raw_subs[0].get("legs"):
+        cfg_dict["legs"] = raw_subs[0]["legs"]
+        changed = True
+    return changed
+
+
+def _prepare_backtest_config(config: BacktestConfig) -> BacktestConfig:
+    """Resolves relative data paths against REPO_ROOT, hydrates source_run_id templates, and ensures OHLC index history is synced."""
+    idx_path, opt_dir = resolve_relative_data_paths(
+        config.index_file_path,
+        config.options_dir,
+        repo_root=REPO_ROOT,
+    )
+    cfg_dict = config.model_dump()
+    changed = False
+    if idx_path != config.index_file_path or opt_dir != config.options_dir:
+        cfg_dict["index_file_path"] = idx_path
+        cfg_dict["options_dir"] = opt_dir
+        changed = True
+
+    if _hydrate_sub_strategies(cfg_dict):
+        changed = True
 
     if changed:
         config = BacktestConfig(**cfg_dict)
@@ -477,6 +496,7 @@ def get_top_experiments(
         if "config_json" in r and isinstance(r["config_json"], str):
             try:
                 r["config"] = json.loads(r["config_json"])
+                _hydrate_sub_strategies(r["config"])
             except Exception:
                 r["config"] = {}
     return rows

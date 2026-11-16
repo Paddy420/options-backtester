@@ -189,6 +189,7 @@ def _execute_and_stress_candidate(
     skipped_backtest = False
     deduplicated_from_run_id: Optional[int] = None
     fast_rejected_zero_trades = False
+    persisted_cfg_dict = active_cfg_dict
 
     try:
         clean_active_dict = _call_prepare_clean_config(agent, active_cfg_dict, valid_keys, exp_store=exp_store)
@@ -206,7 +207,8 @@ def _execute_and_stress_candidate(
                 clean_active_dict = _call_prepare_clean_config(agent, active_cfg_dict, valid_keys, exp_store=exp_store)
             cfg = BacktestConfig(**clean_active_dict)
 
-        cfg_hash = compute_config_hash(active_cfg_dict)
+        persisted_cfg_dict = cfg.model_dump(mode="json")
+        cfg_hash = compute_config_hash(persisted_cfg_dict)
         cached_run = seen_config_hashes.get(cfg_hash)
         if cached_run is None and hasattr(exp_store, "find_run_by_config_hash"):
             db_dup = exp_store.find_run_by_config_hash(cfg_hash)
@@ -262,7 +264,7 @@ def _execute_and_stress_candidate(
             logger.warning(f"Stress test failed: {e}")
 
     return {
-        "active_cfg_dict": active_cfg_dict,
+        "active_cfg_dict": persisted_cfg_dict,
         "cfg_hash": cfg_hash,
         "daily_records": daily_records,
         "closed_trades": closed_trades,

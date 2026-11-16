@@ -487,6 +487,60 @@ class SimpleExit:
                 self.assertEqual(latest_resp_2.status_code, 200)
                 self.assertEqual(latest_resp_2.json()["config"]["initial_capital"], 250000.0)
 
+    def test_top_experiments_hydrates_composite_source_run_ids(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_store = ExperimentStore(db_path=os.path.join(tmpdir, "test_hydrate_api.db"))
+            s_id = tmp_store.create_session("Hydrate Test")
+            h_src = tmp_store.save_hypothesis(s_id, "Source Bear Call", generation=1)
+            r_src = tmp_store.save_run_result(
+                hypothesis_id=h_src,
+                config_dict={
+                    "symbol": "SPX",
+                    "legs": [
+                        {"action": "SELL", "option_type": "C", "target_delta": 0.20, "target_dte": 30, "contracts": 1},
+                        {"action": "BUY", "option_type": "C", "strike_offset": 25.0, "target_dte": 30, "contracts": 1},
+                    ],
+                    "entry_filters": {"weekdays": [0, 2, 4]},
+                    "exit_rules": {"profit_target_pct": 0.65, "stop_loss_pct": 1.5, "dte_limit": 2},
+                    "sizing_mode": "RISK_PCT",
+                    "risk_pct": 0.02,
+                },
+                policy_code=None,
+                metrics={"sharpe_ratio": 1.2, "total_trades": 10},
+                closed_trades=[],
+            )
+            h_comp = tmp_store.save_hypothesis(s_id, "Composite Run", generation=2)
+            r_comp = tmp_store.save_run_result(
+                hypothesis_id=h_comp,
+                config_dict={
+                    "symbol": "SPX",
+                    "legs": [],
+                    "sub_strategies": [
+                        {"id": "sub_1", "name": "Bear Call Slot", "source_run_id": r_src, "allocation_pct": 0.6, "legs": []},
+                        {
+                            "id": "sub_2",
+                            "name": "Hedge Slot",
+                            "allocation_pct": 0.4,
+                            "legs": [{"action": "BUY", "option_type": "P", "target_delta": 0.05, "target_dte": 60, "contracts": 1}],
+                        },
+                    ],
+                },
+                policy_code=None,
+                metrics={"sharpe_ratio": 1.9, "total_trades": 15},
+                closed_trades=[],
+            )
+
+            with patch("server.main.store", tmp_store):
+                top_resp = self.auth_client.get("/api/experiments/top?limit=10")
+                self.assertEqual(top_resp.status_code, 200)
+                comp_row = next(r for r in top_resp.json() if r["run_id"] == r_comp)
+                subs = comp_row["config"]["sub_strategies"]
+                self.assertEqual(len(subs[0]["legs"]), 2)
+                self.assertEqual(subs[0]["legs"][0]["option_type"], "C")
+                self.assertEqual(subs[0]["entry_filters"]["weekdays"], [0, 2, 4])
+                self.assertEqual(subs[0]["exit_rules"]["profit_target_pct"], 0.65)
+                self.assertEqual(len(comp_row["config"]["legs"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
