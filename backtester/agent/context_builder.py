@@ -41,6 +41,8 @@ def build_leaderboard_context(
 
             sharpe = r.get("sharpe_ratio")
             sharpe_str = f"{sharpe:.2f}" if isinstance(sharpe, (int, float)) else "N/A"
+            sortino = r.get("sortino_ratio")
+            sortino_str = f"{sortino:.2f}" if isinstance(sortino, (int, float)) else "N/A"
             cagr = r.get("cagr")
             cagr_str = f"{cagr:.1f}%" if isinstance(cagr, (int, float)) else "N/A"
             max_dd = r.get("max_drawdown_pct")
@@ -52,6 +54,18 @@ def build_leaderboard_context(
             else:
                 win_rate_str = "N/A"
             trades = r.get("total_trades", "-")
+
+            shock_str = ""
+            shocks = r.get("shock_results") or []
+            if isinstance(shocks, list) and shocks:
+                worst_shock = min(
+                    shocks,
+                    key=lambda s: float(s.get("max_drawdown_pct") if s.get("max_drawdown_pct") is not None else 0.0),
+                )
+                ws_dd = worst_shock.get("max_drawdown_pct")
+                ws_name = worst_shock.get("shock_name", "Shock")
+                if isinstance(ws_dd, (int, float)):
+                    shock_str = f", WorstShock {ws_name} {ws_dd:.1f}%"
 
             desc = r.get("hypothesis_text") or "Standard Setup"
             start_d = r.get("start_date") or ""
@@ -120,7 +134,7 @@ def build_leaderboard_context(
 
             lines.append(
                 f"{idx}. Run #{run_id} ({source}{gen_str}{period_str}): "
-                f"Sharpe {sharpe_str}, CAGR {cagr_str}, MaxDD {max_dd_str}, WinRate {win_rate_str} ({trades} Trades)"
+                f"Sharpe {sharpe_str}, Sortino {sortino_str}, CAGR {cagr_str}, MaxDD {max_dd_str}, WinRate {win_rate_str} ({trades} Trades{shock_str})"
                 f"{setup_summary} - \"{desc}\""
             )
         return "\n".join(lines)

@@ -2717,6 +2717,19 @@
 	);
 	let lineageCache = $state<Record<string, any[]>>({});
 	let lineageLoading = $state<Record<string, boolean>>({});
+	let selectedCompareRunIds = $state<number[]>([]);
+	let isCompareMatrixOpen = $state(true);
+	let regimeLoadingMap = $state<Record<number, boolean>>({});
+	let isLeaderboardChatOpen = $state(false);
+	let leaderboardChatMessages = $state<{ role: 'user' | 'assistant'; text: string; mode?: string }[]>([]);
+	let leaderboardChatInput = $state('');
+	let isLeaderboardChatLoading = $state(false);
+	let leaderboardChatScrollArea = $state<HTMLDivElement | null>(null);
+	let selectedCompareRuns = $derived(
+		selectedCompareRunIds
+			.map((id) => topExperiments.find((e) => Number(e.run_id) === Number(id)))
+			.filter(Boolean)
+	);
 	let healthStatus = $state<{ status: string; agent_live: boolean; model: string; agent_last_error: string | null } | null>(null);
 
 	// Knowledge Base (LLM-Wiki) State
@@ -3234,11 +3247,141 @@
 		}
 	}
 
-	function toggleExpandRow(id: any, hypothesisId?: string) {
+	async function ensureRegimeForRuns(runIds: number[]) {
+		const missing = runIds.filter((rid) => {
+			if (!rid || regimeLoadingMap[rid]) return false;
+			const exp = topExperiments.find((e) => Number(e.run_id) === Number(rid));
+			return exp && !exp.regime_summary;
+		});
+		if (missing.length === 0) return;
+
+		const nextLoading = { ...regimeLoadingMap };
+		for (const rid of missing) nextLoading[rid] = true;
+		regimeLoadingMap = nextLoading;
+
+		try {
+			const res = await fetch('/api/leaderboard/regime-analysis', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ run_ids: missing })
+			});
+			if (res.ok) {
+				const data = await res.json();
+				const regimes = data?.regimes || {};
+				topExperiments = topExperiments.map((exp) => {
+					const rid = Number(exp.run_id);
+					const regRes = regimes[String(rid)];
+					if (regRes && regRes.regime_summary) {
+						return { ...exp, regime_summary: regRes.regime_summary, has_regime_cache: true };
+					}
+					return exp;
+				});
+			}
+		} catch (e) {
+			console.warn('Could not load regime analysis:', e);
+		} finally {
+			const doneLoading = { ...regimeLoadingMap };
+			for (const rid of missing) doneLoading[rid] = false;
+			regimeLoadingMap = doneLoading;
+		}
+	}
+
+	function toggleCompareRun(runId: any) {
+		const rid = Number(runId);
+		if (!rid || Number.isNaN(rid)) return;
+		if (selectedCompareRunIds.includes(rid)) {
+			selectedCompareRunIds = selectedCompareRunIds.filter((id) => id !== rid);
+		} else {
+			selectedCompareRunIds = [...selectedCompareRunIds, rid];
+			if (selectedCompareRunIds.length >= 2) {
+				isCompareMatrixOpen = true;
+				ensureRegimeForRuns(selectedCompareRunIds);
+			}
+		}
+	}
+
+	function getWorstShock(exp: any): { name: string; dd: number } | null {
+		const shocks = exp?.shock_results;
+		if (!Array.isArray(shocks) || shocks.length === 0) return null;
+		let worst = shocks[0];
+		for (const s of shocks) {
+			if (Number(s?.max_drawdown_pct ?? 0) < Number(worst?.max_drawdown_pct ?? 0)) {
+				worst = s;
+			}
+		}
+		return {
+			name: String(worst?.shock_name || 'Shock'),
+			dd: Number(worst?.max_drawdown_pct ?? 0)
+		};
+	}
+
+	async function sendLeaderboardChat(promptOverride?: string) {
+		const msg = (promptOverride ?? leaderboardChatInput).trim();
+		if (!msg || isLeaderboardChatLoading) return;
+		if (!promptOverride) leaderboardChatInput = '';
+		isLeaderboardChatOpen = true;
+		leaderboardChatMessages = [...leaderboardChatMessages, { role: 'user', text: msg }];
+		isLeaderboardChatLoading = true;
+
+		try {
+			const res = await fetch('/api/leaderboard/chat', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({
+					message: msg,
+					chat_history: leaderboardChatMessages.slice(0, -1).map((m) => ({
+						role: m.role,
+						content: m.text
+					})),
+					filters: {
+						source: leaderboardSource,
+						strategy: leaderboardStrategy,
+						best_only: leaderboardBestOnly,
+						start_date: leaderboardStartDate || null,
+						end_date: leaderboardEndDate || null,
+						min_days: leaderboardMinDays,
+						sort_by: selectedSort,
+						limit: leaderboardLimit
+					},
+					visible_run_ids: topExperiments.map((e) => Number(e.run_id)).filter((n) => !Number.isNaN(n) && n > 0),
+					selected_run_ids: selectedCompareRunIds
+				})
+			});
+			const data = await res.json();
+			if (!res.ok) {
+				leaderboardChatMessages = [
+					...leaderboardChatMessages,
+					{ role: 'assistant', text: `⚠️ Fehler: ${data?.detail || res.statusText}` }
+				];
+			} else {
+				leaderboardChatMessages = [
+					...leaderboardChatMessages,
+					{ role: 'assistant', text: data?.reply || 'Keine Antwort erhalten.', mode: data?.mode }
+				];
+			}
+		} catch (e: any) {
+			leaderboardChatMessages = [
+				...leaderboardChatMessages,
+				{ role: 'assistant', text: `⚠️ Verbindungsfehler: ${e?.message || e}` }
+			];
+		} finally {
+			isLeaderboardChatLoading = false;
+			setTimeout(() => {
+				if (leaderboardChatScrollArea) {
+					leaderboardChatScrollArea.scrollTop = leaderboardChatScrollArea.scrollHeight;
+				}
+			}, 30);
+		}
+	}
+
+	function toggleExpandRow(id: any, hypothesisId?: string, runId?: number) {
 		const willExpand = expandedExpId !== id;
 		expandedExpId = willExpand ? id : null;
 		if (willExpand && hypothesisId) {
 			fetchHypothesisLineage(hypothesisId);
+		}
+		if (willExpand && runId) {
+			ensureRegimeForRuns([Number(runId)]);
 		}
 	}
 
@@ -7475,6 +7618,7 @@
 									class="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 sm:py-1 text-xs text-white"
 								>
 									<option value="sharpe_ratio">Sharpe Ratio</option>
+									<option value="sortino_ratio">Sortino Ratio</option>
 									<option value="cagr">CAGR (%)</option>
 									<option value="max_drawdown_pct">Niedrigster MaxDD</option>
 									<option value="win_rate">Win Rate (%)</option>
@@ -7496,6 +7640,21 @@
 									<option value={100}>100</option>
 								</select>
 							</div>
+
+							<!-- Leaderboard Chat Toggle -->
+							<button
+								type="button"
+								onclick={() => (isLeaderboardChatOpen = !isLeaderboardChatOpen)}
+								class="flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 sm:py-1 text-xs font-semibold transition {isLeaderboardChatOpen ? 'border-sky-500 bg-sky-600 text-white' : 'border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800'}"
+							>
+								<Bot class="h-3.5 w-3.5 {isLeaderboardChatOpen ? 'text-white' : 'text-sky-400'}" />
+								<span>Chat</span>
+								{#if selectedCompareRuns.length >= 2}
+									<span class="rounded-full bg-emerald-500/20 border border-emerald-400/40 px-1.5 py-0.5 text-[9px] font-bold text-emerald-200 leading-none">
+										{selectedCompareRuns.length} Runs
+									</span>
+								{/if}
+							</button>
 						</div>
 					</div>
 
@@ -7860,6 +8019,64 @@
 							</div>
 						</div>
 
+						<!-- Regime-Aufschlüsselung (VIX & Trend SMA200 + Active Days) -->
+						{#if (exp.run_id && regimeLoadingMap[Number(exp.run_id)]) || exp.regime_summary}
+							{@const regSum = exp.regime_summary}
+							{@const isRegLoading = exp.run_id ? regimeLoadingMap[Number(exp.run_id)] : false}
+							<div class="rounded-lg border border-slate-800 bg-slate-950/75 p-3 space-y-2.5">
+								<div class="flex flex-wrap items-center justify-between gap-2">
+									<div class="font-bold text-cyan-400 flex items-center gap-1.5 text-[11px] uppercase tracking-wider">
+										<TrendingUp class="h-3.5 w-3.5" />
+										<span>Regime-Performance (Tages- / Halte-Ebene)</span>
+									</div>
+									{#if regSum?.active_days_benchmark}
+										<div class="flex flex-wrap items-center gap-2 font-mono text-[10px] text-slate-300">
+											<span class="rounded bg-slate-900 border border-slate-800 px-2 py-0.5">
+												Investiert: <strong class="text-white">{regSum.active_days_benchmark.time_in_market_pct}%</strong>
+											</span>
+											<span class="rounded bg-slate-900 border border-slate-800 px-2 py-0.5">
+												Sharpe (investiert): <strong class="text-cyan-400">{regSum.active_days_benchmark.strategy_sharpe_while_invested}</strong>
+												<span class="text-slate-500"> vs SPX {regSum.active_days_benchmark.benchmark_sharpe_while_invested}</span>
+											</span>
+										</div>
+									{/if}
+								</div>
+
+								{#if isRegLoading && !regSum}
+									<div class="flex items-center gap-2 text-xs text-slate-400 py-2">
+										<RefreshCw class="h-3.5 w-3.5 animate-spin text-cyan-400" />
+										<span>Berechne Regime-Aufschlüsselung (VIX &amp; SMA200)...</span>
+									</div>
+								{:else if regSum}
+									<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2">
+										{#each [
+											{ key: 'vix_lt_15', label: 'VIX < 15 (Ruhig)', src: regSum.vix_regime_breakdown?.vix_lt_15 },
+											{ key: 'vix_15_25', label: 'VIX 15–25 (Normal)', src: regSum.vix_regime_breakdown?.vix_15_25 },
+											{ key: 'vix_gte_25', label: 'VIX ≥ 25 (Stress)', src: regSum.vix_regime_breakdown?.vix_gte_25 },
+											{ key: 'above_sma200', label: '≥ SMA200 (Bull)', src: regSum.trend_regime_breakdown?.above_sma200 },
+											{ key: 'below_sma200', label: '< SMA200 (Bear)', src: regSum.trend_regime_breakdown?.below_sma200 }
+										] as regItem}
+											{#if regItem.src}
+												<div class="rounded border border-slate-800 bg-slate-900/90 p-2 space-y-1">
+													<div class="flex items-center justify-between gap-1">
+														<span class="font-semibold text-[11px] text-slate-200 truncate">{regItem.label}</span>
+														<span class="font-mono text-[10px] text-slate-500">{regItem.src.strategy_time_in_market_pct}% aktiv</span>
+													</div>
+													<div class="flex items-center justify-between font-mono text-[11px] pt-1 border-t border-slate-800/80">
+														<span class="{regItem.src.strategy_return_pct >= 0 ? 'text-emerald-400 font-bold' : 'text-rose-400 font-bold'}">
+															{regItem.src.strategy_return_pct >= 0 ? '+' : ''}{regItem.src.strategy_return_pct}%
+														</span>
+														<span class="text-sky-400">SR {regItem.src.strategy_sharpe}</span>
+														<span class="text-rose-400">DD {regItem.src.strategy_max_drawdown_pct ?? 0}%</span>
+													</div>
+												</div>
+											{/if}
+										{/each}
+									</div>
+								{/if}
+							</div>
+						{/if}
+
 						<!-- Shock Stress Tests (falls vorhanden) -->
 						{#if exp.shock_results && exp.shock_results.length > 0}
 							<div class="rounded-lg border border-slate-800 bg-slate-950/75 p-3 space-y-2">
@@ -7956,6 +8173,238 @@
 					</div>
 				{/snippet}
 
+				<!-- Sticky/Compact Selection Action Bar & N-Run Comparison Matrix -->
+				{#if selectedCompareRunIds.length > 0}
+					<div class="rounded-xl border border-emerald-500/40 bg-slate-900/95 p-3 shadow-lg space-y-3">
+						<div class="flex flex-wrap items-center justify-between gap-2">
+							<div class="flex flex-wrap items-center gap-2 text-xs">
+								<Scale class="h-4 w-4 text-emerald-400" />
+								<span class="font-bold text-slate-100">
+									{selectedCompareRuns.length} {selectedCompareRuns.length === 1 ? 'Run' : 'Runs'} ausgewählt
+								</span>
+								<div class="flex flex-wrap items-center gap-1 font-mono text-[10px]">
+									{#each selectedCompareRuns as sExp}
+										<span class="inline-flex items-center gap-1 rounded bg-emerald-500/15 border border-emerald-500/30 px-1.5 py-0.5 text-emerald-300">
+											#{sExp.run_id}
+											<button
+												type="button"
+												onclick={() => toggleCompareRun(sExp.run_id)}
+												class="hover:text-white"
+												title="Entfernen"
+											>
+												<X class="h-2.5 w-2.5" />
+											</button>
+										</span>
+									{/each}
+								</div>
+								{#if selectedCompareRuns.length === 1}
+									<span class="text-[11px] text-slate-400">Noch mindestens 1 Run für den Vergleich anhaken</span>
+								{/if}
+							</div>
+							<div class="flex flex-wrap items-center gap-1.5">
+								{#if selectedCompareRuns.length >= 2}
+									<button
+										type="button"
+										onclick={() => (isCompareMatrixOpen = !isCompareMatrixOpen)}
+										class="rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-700 transition"
+									>
+										{isCompareMatrixOpen ? 'Matrix einklappen' : 'Matrix öffnen'}
+									</button>
+									<button
+										type="button"
+										onclick={() => {
+											isLeaderboardChatOpen = true;
+											if (leaderboardChatMessages.length === 0) {
+												sendLeaderboardChat(`Vergleiche die ausgewählten Runs (${selectedCompareRuns.map((r) => '#' + r.run_id).join(', ')}) inkl. Sortino, Shock-Tests und Regime-Stabilität.`);
+											}
+										}}
+										class="flex items-center gap-1 rounded-lg bg-sky-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-sky-500 transition"
+									>
+										<Bot class="h-3.5 w-3.5" />
+										<span>Im Chat vergleichen</span>
+									</button>
+								{/if}
+								<button
+									type="button"
+									onclick={() => (selectedCompareRunIds = [])}
+									class="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-400 hover:text-white transition"
+								>
+									Auswahl leeren
+								</button>
+							</div>
+						</div>
+
+						<!-- Kompakte N-Run Vergleichs-Matrix -->
+						{#if selectedCompareRuns.length >= 2 && isCompareMatrixOpen}
+							{@const bestSharpe = Math.max(...selectedCompareRuns.map((r) => Number(r.sharpe_ratio ?? -999)))}
+							{@const bestSortino = Math.max(...selectedCompareRuns.map((r) => Number(r.sortino_ratio ?? -999)))}
+							{@const bestDd = Math.max(...selectedCompareRuns.map((r) => Number(r.max_drawdown_pct ?? -999)))}
+
+							<!-- Mobile Compact Comparison Cards (< md) -->
+							<div class="md:hidden space-y-2">
+								{#each selectedCompareRuns as cExp}
+									{@const cPills = getCoreParamPills(cExp)}
+									{@const wShock = getWorstShock(cExp)}
+									{@const reg = cExp.regime_summary}
+									{@const isRegBusy = cExp.run_id ? regimeLoadingMap[Number(cExp.run_id)] : false}
+									<div class="rounded-lg border border-slate-800 bg-slate-950/90 p-2.5 space-y-2 text-[11px]">
+										<div class="flex items-center justify-between gap-2">
+											<span class="font-mono font-bold text-slate-100">Run #{cExp.run_id} <span class="text-slate-400 font-normal">({cExp.strategy_label || cExp.strategy_type})</span></span>
+											{#if wShock}
+												<span class="font-mono text-[10px] text-rose-400">Worst Shock: {wShock.dd.toFixed(1)}%</span>
+											{/if}
+										</div>
+										{#if cPills.length > 0}
+											<div class="flex flex-wrap gap-1 font-mono text-[9px]">
+												{#each cPills as p}
+													<span class="rounded border px-1 py-0.5 {p.cls}">{p.label}</span>
+												{/each}
+											</div>
+										{/if}
+										<div class="grid grid-cols-5 gap-1 rounded bg-slate-900/90 p-1.5 text-center font-mono text-[10px]">
+											<div>
+												<span class="block font-sans text-[8px] text-slate-500">Sharpe</span>
+												<span class="font-bold {Number(cExp.sharpe_ratio) === bestSharpe ? 'text-emerald-300 underline' : 'text-sky-400'}">{Number(cExp.sharpe_ratio ?? 0).toFixed(2)}</span>
+											</div>
+											<div>
+												<span class="block font-sans text-[8px] text-slate-500">Sortino</span>
+												<span class="font-bold {Number(cExp.sortino_ratio) === bestSortino ? 'text-emerald-300 underline' : 'text-cyan-400'}">{Number(cExp.sortino_ratio ?? 0).toFixed(2)}</span>
+											</div>
+											<div>
+												<span class="block font-sans text-[8px] text-slate-500">CAGR</span>
+												<span class="font-bold text-emerald-400">{Number(cExp.cagr ?? 0).toFixed(1)}%</span>
+											</div>
+											<div>
+												<span class="block font-sans text-[8px] text-slate-500">MaxDD</span>
+												<span class="font-bold {Number(cExp.max_drawdown_pct) === bestDd ? 'text-emerald-300 underline' : 'text-rose-400'}">{Number(cExp.max_drawdown_pct ?? 0).toFixed(1)}%</span>
+											</div>
+											<div>
+												<span class="block font-sans text-[8px] text-slate-500">Win</span>
+												<span class="font-bold text-amber-400">{((cExp.win_rate > 1 ? cExp.win_rate : (cExp.win_rate ?? 0) * 100)).toFixed(0)}%</span>
+											</div>
+										</div>
+										{#if isRegBusy && !reg}
+											<div class="text-[10px] text-cyan-400 flex items-center gap-1.5">
+												<RefreshCw class="h-3 w-3 animate-spin" />
+												<span>Lade Regime-Daten...</span>
+											</div>
+										{:else if reg}
+											<div class="grid grid-cols-3 gap-1 font-mono text-[9px] text-slate-300">
+												<div class="rounded bg-slate-900 p-1 border border-slate-800/80">
+													<span class="block text-slate-500">VIX &lt; 15</span>
+													<span>{reg.vix_regime_breakdown?.vix_lt_15 ? `${reg.vix_regime_breakdown.vix_lt_15.strategy_return_pct}% (SR ${reg.vix_regime_breakdown.vix_lt_15.strategy_sharpe})` : '-'}</span>
+												</div>
+												<div class="rounded bg-slate-900 p-1 border border-slate-800/80">
+													<span class="block text-slate-500">VIX ≥ 25</span>
+													<span class="text-rose-300">{reg.vix_regime_breakdown?.vix_gte_25 ? `${reg.vix_regime_breakdown.vix_gte_25.strategy_return_pct}% (DD ${reg.vix_regime_breakdown.vix_gte_25.strategy_max_drawdown_pct ?? 0}%)` : '-'}</span>
+												</div>
+												<div class="rounded bg-slate-900 p-1 border border-slate-800/80">
+													<span class="block text-slate-500">&lt; SMA200</span>
+													<span>{reg.trend_regime_breakdown?.below_sma200 ? `${reg.trend_regime_breakdown.below_sma200.strategy_return_pct}% (DD ${reg.trend_regime_breakdown.below_sma200.strategy_max_drawdown_pct ?? 0}%)` : '-'}</span>
+												</div>
+											</div>
+										{/if}
+									</div>
+								{/each}
+							</div>
+
+							<!-- Desktop Compact Comparison Matrix (>= md) -->
+							<div class="hidden md:block overflow-x-auto rounded-lg border border-slate-800 bg-slate-950/90">
+								<table class="w-full text-left text-[11px] font-mono">
+									<thead class="bg-slate-900/90 text-[10px] uppercase text-slate-400 border-b border-slate-800 font-sans">
+										<tr>
+											<th class="p-2">Run</th>
+											<th class="p-2">Parameter-DNA</th>
+											<th class="p-2">Sharpe</th>
+											<th class="p-2">Sortino</th>
+											<th class="p-2">CAGR</th>
+											<th class="p-2">Max DD</th>
+											<th class="p-2">Win</th>
+											<th class="p-2">Worst Shock</th>
+											<th class="p-2">VIX &lt; 15</th>
+											<th class="p-2">VIX ≥ 25</th>
+											<th class="p-2">&lt; SMA200</th>
+										</tr>
+									</thead>
+									<tbody class="divide-y divide-slate-800/80">
+										{#each selectedCompareRuns as cExp}
+											{@const cPills = getCoreParamPills(cExp)}
+											{@const wShock = getWorstShock(cExp)}
+											{@const reg = cExp.regime_summary}
+											{@const isRegBusy = cExp.run_id ? regimeLoadingMap[Number(cExp.run_id)] : false}
+											<tr class="hover:bg-slate-900/60">
+												<td class="p-2 font-bold text-slate-100 whitespace-nowrap">
+													#{cExp.run_id}
+													<span class="block font-sans text-[9px] font-normal text-slate-400">{cExp.strategy_label || cExp.strategy_type}</span>
+												</td>
+												<td class="p-2 font-sans">
+													<div class="flex flex-wrap gap-1 font-mono text-[9px]">
+														{#each cPills as p}
+															<span class="rounded border px-1 py-0.5 {p.cls}">{p.label}</span>
+														{/each}
+													</div>
+												</td>
+												<td class="p-2 font-bold {Number(cExp.sharpe_ratio) === bestSharpe ? 'text-emerald-300 underline' : 'text-sky-400'}">
+													{Number(cExp.sharpe_ratio ?? 0).toFixed(2)}
+												</td>
+												<td class="p-2 font-bold {Number(cExp.sortino_ratio) === bestSortino ? 'text-emerald-300 underline' : 'text-cyan-400'}">
+													{Number(cExp.sortino_ratio ?? 0).toFixed(2)}
+												</td>
+												<td class="p-2 text-emerald-400">{Number(cExp.cagr ?? 0).toFixed(1)}%</td>
+												<td class="p-2 {Number(cExp.max_drawdown_pct) === bestDd ? 'text-emerald-300 underline font-bold' : 'text-rose-400'}">
+													{Number(cExp.max_drawdown_pct ?? 0).toFixed(1)}%
+												</td>
+												<td class="p-2 text-amber-400">{((cExp.win_rate > 1 ? cExp.win_rate : (cExp.win_rate ?? 0) * 100)).toFixed(0)}%</td>
+												<td class="p-2 whitespace-nowrap">
+													{#if wShock}
+														<span class="text-rose-400 font-bold">{wShock.dd.toFixed(1)}%</span>
+														<span class="block text-[9px] font-sans text-slate-500 truncate max-w-[110px]" title={wShock.name}>{wShock.name}</span>
+													{:else}
+														<span class="text-slate-600">-</span>
+													{/if}
+												</td>
+												<td class="p-2 whitespace-nowrap">
+													{#if isRegBusy && !reg}
+														<RefreshCw class="h-3 w-3 animate-spin text-cyan-400" />
+													{:else if reg?.vix_regime_breakdown?.vix_lt_15}
+														{@const v15 = reg.vix_regime_breakdown.vix_lt_15}
+														<span class="{v15.strategy_return_pct >= 0 ? 'text-emerald-400' : 'text-rose-400'}">{v15.strategy_return_pct >= 0 ? '+' : ''}{v15.strategy_return_pct}%</span>
+														<span class="block text-[9px] text-slate-400">SR {v15.strategy_sharpe} &bull; {v15.strategy_time_in_market_pct}%</span>
+													{:else}
+														<span class="text-slate-600">-</span>
+													{/if}
+												</td>
+												<td class="p-2 whitespace-nowrap">
+													{#if isRegBusy && !reg}
+														<RefreshCw class="h-3 w-3 animate-spin text-cyan-400" />
+													{:else if reg?.vix_regime_breakdown?.vix_gte_25}
+														{@const v25 = reg.vix_regime_breakdown.vix_gte_25}
+														<span class="{v25.strategy_return_pct >= 0 ? 'text-emerald-400' : 'text-rose-400'}">{v25.strategy_return_pct >= 0 ? '+' : ''}{v25.strategy_return_pct}%</span>
+														<span class="block text-[9px] text-rose-400/80">DD {v25.strategy_max_drawdown_pct ?? 0}%</span>
+													{:else}
+														<span class="text-slate-600">-</span>
+													{/if}
+												</td>
+												<td class="p-2 whitespace-nowrap">
+													{#if isRegBusy && !reg}
+														<RefreshCw class="h-3 w-3 animate-spin text-cyan-400" />
+													{:else if reg?.trend_regime_breakdown?.below_sma200}
+														{@const b200 = reg.trend_regime_breakdown.below_sma200}
+														<span class="{b200.strategy_return_pct >= 0 ? 'text-emerald-400' : 'text-rose-400'}">{b200.strategy_return_pct >= 0 ? '+' : ''}{b200.strategy_return_pct}%</span>
+														<span class="block text-[9px] text-slate-400">DD {b200.strategy_max_drawdown_pct ?? 0}%</span>
+													{:else}
+														<span class="text-slate-600">-</span>
+													{/if}
+												</td>
+											</tr>
+										{/each}
+									</tbody>
+								</table>
+							</div>
+						{/if}
+					</div>
+				{/if}
+
 				<!-- Mobile Card View (< md) -->
 				<div class="md:hidden space-y-3">
 					{#each topExperiments as exp}
@@ -7964,14 +8413,22 @@
 						{@const pills = getCoreParamPills(exp)}
 						{@const periodStart = exp.start_date || exp.config?.start_date}
 						{@const periodEnd = exp.end_date || exp.config?.end_date}
-						<div class="rounded-xl border border-slate-800 bg-slate-900/85 p-3.5 shadow-lg space-y-3">
+						{@const isChecked = exp.run_id ? selectedCompareRunIds.includes(Number(exp.run_id)) : false}
+						<div class="rounded-xl border {isChecked ? 'border-emerald-500/60 bg-slate-900' : 'border-slate-800 bg-slate-900/85'} p-3.5 shadow-lg space-y-3">
 							<!-- Top Badges -->
 							<div class="flex flex-wrap items-center justify-between gap-2">
 								<div class="flex flex-wrap items-center gap-1.5">
 									{#if exp.run_id}
-										<span class="rounded bg-slate-950/90 border border-slate-700 px-1.5 py-0.5 font-mono text-[10px] font-bold text-slate-200">
-											Run #{exp.run_id}
-										</span>
+										<label class="inline-flex items-center gap-1 cursor-pointer rounded bg-slate-950/90 border border-slate-700 px-1.5 py-0.5 font-mono text-[10px] font-bold text-slate-200">
+											<input
+												type="checkbox"
+												checked={isChecked}
+												onchange={() => toggleCompareRun(exp.run_id)}
+												class="h-3.5 w-3.5 rounded border-slate-600 bg-slate-900 text-emerald-500 focus:ring-0"
+												title="Für Vergleich auswählen"
+											/>
+											<span>Run #{exp.run_id}</span>
+										</label>
 									{/if}
 									{#if exp.source === 'LAB' || (exp.session_id && exp.session_id !== 'studio_manual')}
 										<span class="inline-flex items-center gap-1 rounded bg-purple-500/20 px-2 py-0.5 text-[10px] font-bold text-purple-300 border border-purple-500/30">
@@ -8037,18 +8494,22 @@
 								{/if}
 							</div>
 
-							<!-- 4-Column KPI Grid -->
-							<div class="grid grid-cols-4 gap-1.5 rounded-lg border border-slate-800/90 bg-slate-950/70 p-2 text-center font-mono text-xs">
+							<!-- 5-Column KPI Grid -->
+							<div class="grid grid-cols-5 gap-1 rounded-lg border border-slate-800/90 bg-slate-950/70 p-2 text-center font-mono text-[11px]">
 								<div>
 									<span class="block font-sans text-[9px] uppercase text-slate-500">Sharpe</span>
 									<span class="font-bold text-sky-400">{exp.sharpe_ratio?.toFixed(2)}</span>
+								</div>
+								<div>
+									<span class="block font-sans text-[9px] uppercase text-slate-500">Sortino</span>
+									<span class="font-bold text-cyan-400">{Number(exp.sortino_ratio ?? 0).toFixed(2)}</span>
 								</div>
 								<div>
 									<span class="block font-sans text-[9px] uppercase text-slate-500">CAGR</span>
 									<span class="font-bold text-emerald-400">{exp.cagr?.toFixed(1)}%</span>
 								</div>
 								<div>
-									<span class="block font-sans text-[9px] uppercase text-slate-500">Max DD</span>
+									<span class="block font-sans text-[9px] uppercase text-slate-500">MaxDD</span>
 									<span class="font-bold text-rose-400">{exp.max_drawdown_pct?.toFixed(1)}%</span>
 								</div>
 								<div>
@@ -8087,7 +8548,7 @@
 									</button>
 									<button
 										type="button"
-										onclick={() => toggleExpandRow(expKey, exp.hypothesis_id)}
+										onclick={() => toggleExpandRow(expKey, exp.hypothesis_id, exp.run_id)}
 										class="rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-[11px] font-medium text-slate-300 hover:bg-slate-700 hover:text-white transition"
 									>
 										{isExpanded ? 'Schließen' : 'Details'}
@@ -8128,10 +8589,14 @@
 					<table class="w-full text-left text-xs">
 						<thead class="sticky top-0 bg-slate-900 text-[10px] uppercase text-slate-400 border-b border-slate-800">
 							<tr>
+								<th class="p-2.5 w-8 text-center" title="Für Vergleich auswählen">
+									<Scale class="h-3.5 w-3.5 text-slate-500 mx-auto" />
+								</th>
 								<th class="p-2.5 w-8"></th>
 								<th class="p-2.5">Quelle & Strategie</th>
 								<th class="p-2.5">Run / Setup & Parameter-DNA</th>
 								<th class="p-2.5">Sharpe</th>
+								<th class="p-2.5">Sortino</th>
 								<th class="p-2.5">CAGR</th>
 								<th class="p-2.5">Max DD</th>
 								<th class="p-2.5">Win Rate</th>
@@ -8144,15 +8609,29 @@
 							{#each topExperiments as exp}
 								{@const expKey = exp.run_id ?? exp.id ?? exp.hypothesis_id}
 								{@const isExpanded = expandedExpId === expKey}
+								{@const isChecked = exp.run_id ? selectedCompareRunIds.includes(Number(exp.run_id)) : false}
 								{@const pills = getCoreParamPills(exp)}
 								{@const periodStart = exp.start_date || exp.config?.start_date}
 								{@const periodEnd = exp.end_date || exp.config?.end_date}
-								<tr class="hover:bg-slate-800/40 transition-colors {isExpanded ? 'bg-slate-800/30' : ''}">
+								<tr class="hover:bg-slate-800/40 transition-colors {isChecked ? 'bg-emerald-950/20' : isExpanded ? 'bg-slate-800/30' : ''}">
+									<!-- Compare Checkbox -->
+									<td class="p-2 text-center w-8">
+										{#if exp.run_id}
+											<input
+												type="checkbox"
+												checked={isChecked}
+												onchange={() => toggleCompareRun(exp.run_id)}
+												class="h-3.5 w-3.5 cursor-pointer rounded border-slate-600 bg-slate-950 text-emerald-500 focus:ring-0"
+												title="Run #{exp.run_id} für Vergleich auswählen"
+											/>
+										{/if}
+									</td>
+
 									<!-- Expand / Collapse Toggle -->
 									<td class="p-2 text-center w-8">
 										<button
 											type="button"
-											onclick={() => toggleExpandRow(expKey, exp.hypothesis_id)}
+											onclick={() => toggleExpandRow(expKey, exp.hypothesis_id, exp.run_id)}
 											class="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white transition"
 											title={isExpanded ? 'Details zuklappen' : 'Parameter & Details aufklappen'}
 										>
@@ -8246,6 +8725,7 @@
 
 									<!-- Metrics -->
 									<td class="p-2.5 font-bold text-sky-400">{exp.sharpe_ratio?.toFixed(2)}</td>
+									<td class="p-2.5 font-bold text-cyan-400">{Number(exp.sortino_ratio ?? 0).toFixed(2)}</td>
 									<td class="p-2.5 text-emerald-400">{exp.cagr?.toFixed(1)}%</td>
 									<td class="p-2.5 text-rose-400">{exp.max_drawdown_pct?.toFixed(1)}%</td>
 									<td class="p-2.5 text-amber-400">{((exp.win_rate !== undefined && exp.win_rate !== null ? (exp.win_rate > 1 ? exp.win_rate : exp.win_rate * 100) : 0)).toFixed(0)}%</td>
@@ -8282,7 +8762,7 @@
 											</button>
 											<button
 												type="button"
-												onclick={() => toggleExpandRow(expKey, exp.hypothesis_id)}
+												onclick={() => toggleExpandRow(expKey, exp.hypothesis_id, exp.run_id)}
 												class="rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-300 hover:bg-slate-700 hover:text-white transition font-sans"
 											>
 												{isExpanded ? 'Schließen' : 'Details'}
@@ -8294,7 +8774,7 @@
 								<!-- Expandable Detailed Configuration Drawer -->
 								{#if isExpanded}
 									<tr class="bg-slate-950/70 border-b border-slate-800">
-										<td colspan="10" class="p-4 font-sans">
+										<td colspan="12" class="p-4 font-sans">
 											{@render experimentDetailsDrawer(exp, expKey)}
 										</td>
 									</tr>
@@ -8302,7 +8782,7 @@
 							{/each}
 							{#if isLeaderboardLoading && topExperiments.length === 0}
 								<tr>
-									<td colspan="10" class="p-8 text-center text-slate-400 font-sans text-xs">
+									<td colspan="12" class="p-8 text-center text-slate-400 font-sans text-xs">
 										<span class="inline-flex items-center gap-2">
 											<RefreshCw class="h-3.5 w-3.5 animate-spin text-sky-400" />
 											<span>Lade Leaderboard-Experimente...</span>
@@ -8311,7 +8791,7 @@
 								</tr>
 							{:else if topExperiments.length === 0}
 								<tr>
-									<td colspan="10" class="p-8 text-center text-slate-500 italic font-sans text-xs">
+									<td colspan="12" class="p-8 text-center text-slate-500 italic font-sans text-xs">
 										Keine Experimente für diesen Filter gefunden. Starte einen Lauf im Studio oder führe eine Forschung im Labor durch!
 									</td>
 								</tr>
@@ -8319,6 +8799,160 @@
 						</tbody>
 					</table>
 				</div>
+
+				<!-- Mobile Floating Chat Button -->
+				{#if !isLeaderboardChatOpen}
+					<button
+						type="button"
+						onclick={() => (isLeaderboardChatOpen = true)}
+						class="md:hidden fixed bottom-4 right-4 z-30 flex items-center gap-2 rounded-full bg-sky-600 px-4 py-3 text-xs font-bold text-white shadow-2xl border border-sky-400/40 active:scale-95 transition"
+					>
+						<Bot class="h-4 w-4" />
+						<span>Chat</span>
+						{#if selectedCompareRuns.length >= 2}
+							<span class="rounded-full bg-emerald-500 px-1.5 py-0.5 text-[10px] font-bold text-slate-950 leading-none">
+								{selectedCompareRuns.length}
+							</span>
+						{/if}
+					</button>
+				{/if}
+
+				<!-- Responsive Leaderboard Chat Drawer (Desktop Side Drawer / Mobile Full Sheet) -->
+				{#if isLeaderboardChatOpen}
+					<div class="fixed inset-0 md:inset-auto md:top-16 md:right-4 md:bottom-4 z-50 md:w-[420px] flex flex-col bg-slate-950 md:rounded-2xl border-0 md:border border-slate-700/90 shadow-2xl overflow-hidden">
+						<!-- Chat Header -->
+						<div class="flex items-center justify-between gap-2 border-b border-slate-800 bg-slate-900 px-4 py-3">
+							<div class="min-w-0">
+								<div class="flex items-center gap-2">
+									<Bot class="h-4 w-4 text-sky-400 shrink-0" />
+									<span class="text-xs font-bold text-white truncate">Leaderboard-Assistent</span>
+								</div>
+								<div class="mt-1 flex flex-wrap items-center gap-1.5">
+									{#if selectedCompareRuns.length >= 2}
+										<span class="inline-flex items-center gap-1 rounded bg-emerald-500/15 border border-emerald-500/30 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+											Fokus: {selectedCompareRuns.map((r) => '#' + r.run_id).join(' vs. ')}
+										</span>
+									{:else}
+										<span class="inline-flex items-center gap-1 rounded bg-sky-500/15 border border-sky-500/30 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300">
+											Kontext: Aktuelle Filter ({topExperiments.length} Runs)
+										</span>
+									{/if}
+								</div>
+							</div>
+							<div class="flex items-center gap-1.5 shrink-0">
+								{#if leaderboardChatMessages.length > 0}
+									<button
+										type="button"
+										onclick={() => (leaderboardChatMessages = [])}
+										class="rounded-lg border border-slate-700 bg-slate-800 px-2 py-1 text-[10px] text-slate-300 hover:text-white transition"
+									>
+										Leeren
+									</button>
+								{/if}
+								<button
+									type="button"
+									onclick={() => (isLeaderboardChatOpen = false)}
+									class="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white transition"
+									title="Chat schließen"
+								>
+									<X class="h-4 w-4" />
+								</button>
+							</div>
+						</div>
+
+						<!-- Chat Messages -->
+						<div
+							bind:this={leaderboardChatScrollArea}
+							class="flex-1 overflow-y-auto p-3.5 space-y-3 text-xs"
+						>
+							{#if leaderboardChatMessages.length === 0}
+								<div class="rounded-xl border border-slate-800 bg-slate-900/70 p-3 space-y-2.5 text-slate-300">
+									<p class="leading-relaxed">
+										{#if selectedCompareRuns.length >= 2}
+											Ich analysiere gezielt deine <strong>{selectedCompareRuns.length} markierten Runs</strong> ({selectedCompareRuns.map((r) => '#' + r.run_id).join(', ')}) inkl. Sortino, Shock-Tests und Regime-Daten.
+										{:else}
+											Ich sehe deine <strong>aktuell gefilterten {topExperiments.length} Runs</strong> im Leaderboard. Markiere 2+ Runs per Checkbox für einen direkten Vergleich oder stelle mir Fragen zur aktuellen Auswahl.
+										{/if}
+									</p>
+									<div class="flex flex-wrap gap-1.5 pt-1">
+										{#if selectedCompareRuns.length >= 2}
+											<button
+												type="button"
+												onclick={() => sendLeaderboardChat('Vergleiche die markierten Runs hinsichtlich Sortino, Tail-Risiko in Shock-Tests und Regime-Stabilität.')}
+												class="rounded-lg border border-slate-700 bg-slate-800/90 px-2.5 py-1.5 text-[11px] text-sky-300 hover:bg-slate-800 text-left transition"
+											>
+												Tail-Risiko &amp; Sortino vergleichen
+											</button>
+											<button
+												type="button"
+												onclick={() => sendLeaderboardChat('Wie haben die markierten Runs im Bärenmarkt (close < sma(200)) performt?')}
+												class="rounded-lg border border-slate-700 bg-slate-800/90 px-2.5 py-1.5 text-[11px] text-cyan-300 hover:bg-slate-800 text-left transition"
+											>
+												Bei close &lt; sma(200) prüfen
+											</button>
+										{:else}
+											<button
+												type="button"
+												onclick={() => sendLeaderboardChat('Welcher der aktuell gefilterten Runs bietet das beste Verhältnis aus Sortino, Sharpe und Crash-Resilienz?')}
+												class="rounded-lg border border-slate-700 bg-slate-800/90 px-2.5 py-1.5 text-[11px] text-sky-300 hover:bg-slate-800 text-left transition"
+											>
+												Bester Run nach Risiko-Profil?
+											</button>
+											<button
+												type="button"
+												onclick={() => sendLeaderboardChat('Welche Parameter-Muster fallen bei den Top-Runs in diesem Filter auf?')}
+												class="rounded-lg border border-slate-700 bg-slate-800/90 px-2.5 py-1.5 text-[11px] text-emerald-300 hover:bg-slate-800 text-left transition"
+											>
+												Parameter-Muster erkennen
+											</button>
+										{/if}
+									</div>
+								</div>
+							{:else}
+								{#each leaderboardChatMessages as msg}
+									<div class="flex {msg.role === 'user' ? 'justify-end' : 'justify-start'}">
+										<div class="max-w-[90%] rounded-xl px-3 py-2 {msg.role === 'user' ? 'bg-sky-600 text-white' : 'bg-slate-900 border border-slate-800 text-slate-200'}">
+											{#if msg.role === 'assistant'}
+												<div class="prose prose-invert prose-xs max-w-none whitespace-pre-wrap leading-relaxed">{msg.text}</div>
+											{:else}
+												<div class="whitespace-pre-wrap">{msg.text}</div>
+											{/if}
+										</div>
+									</div>
+								{/each}
+								{#if isLeaderboardChatLoading}
+									<div class="flex justify-start">
+										<div class="rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-slate-400 flex items-center gap-2">
+											<RefreshCw class="h-3.5 w-3.5 animate-spin text-sky-400" />
+											<span>Analysiere Runs &amp; Regimes...</span>
+										</div>
+									</div>
+								{/if}
+							{/if}
+						</div>
+
+						<!-- Chat Input -->
+						<form
+							onsubmit={(e) => { e.preventDefault(); sendLeaderboardChat(); }}
+							class="border-t border-slate-800 bg-slate-900 p-3 flex items-center gap-2"
+						>
+							<input
+								type="text"
+								bind:value={leaderboardChatInput}
+								placeholder={selectedCompareRuns.length >= 2 ? 'Frage zu den markierten Runs (z. B. vix < 12)...' : 'Frage zur aktuellen Filterauswahl...'}
+								class="flex-1 min-w-0 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white placeholder-slate-500 focus:border-sky-500 focus:outline-none"
+							/>
+							<button
+								type="submit"
+								disabled={isLeaderboardChatLoading || !leaderboardChatInput.trim()}
+								class="rounded-xl bg-sky-600 p-2 text-white hover:bg-sky-500 disabled:opacity-40 transition shrink-0"
+								title="Senden"
+							>
+								<Send class="h-4 w-4" />
+							</button>
+						</form>
+					</div>
+				{/if}
 			</div>
 		{:else if activeTab === 'knowledge'}
 			<!-- Tab 4: Modular LLM-Wiki Knowledge Base -->

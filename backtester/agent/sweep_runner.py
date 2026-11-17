@@ -26,7 +26,9 @@ from backtester.agent.models import (
 from backtester.api import execute_backtest_with_metrics
 from backtester.config import BacktestConfig, compute_config_hash
 from backtester.experiment_store import ExperimentStore
+from backtester.metrics import calculate_benchmark_metrics
 from backtester.portfolio import extract_trade_pnl
+from backtester.regime_service import cache_run_regime_from_backtest
 from backtester.strategy_classifier import classify_strategy, extract_constituent_strategy_slugs
 from backtester.stress_tester import ShockStressTester
 
@@ -86,10 +88,11 @@ def run_baseline_benchmark(
 
     base_cfg = None
     baseline_shocks: List[Dict[str, Any]] = []
+    baseline_daily: List[Dict[str, Any]] = []
     try:
         clean_base_dict = _call_prepare_clean_config(agent, base_config_dict, valid_keys, exp_store=exp_store)
         base_cfg = BacktestConfig(**clean_base_dict)
-        _, closed_trades, baseline_metrics = execute_backtest_fn(base_cfg)
+        baseline_daily, closed_trades, baseline_metrics = execute_backtest_fn(base_cfg)
     except Exception as e:
         logger.exception(f"Baseline backtest run failed: {e}")
         baseline_metrics = {
@@ -101,6 +104,7 @@ def run_baseline_benchmark(
             "error": str(e),
         }
         closed_trades = []
+        baseline_daily = []
 
     if stress_tester is not None and base_cfg is not None and "error" not in baseline_metrics:
         try:
@@ -124,6 +128,18 @@ def run_baseline_benchmark(
         shock_results=baseline_shocks,
         config_hash=compute_config_hash(base_config_dict),
     )
+    if baseline_daily and base_cfg is not None and "error" not in baseline_metrics:
+        try:
+            bm_base = baseline_metrics.get("benchmark_metrics") or calculate_benchmark_metrics(
+                baseline_daily,
+                base_cfg.initial_capital,
+                base_cfg.sharpe_frequency,
+                symbol=getattr(base_cfg, "symbol", "SPX") or "SPX",
+                strategy_metrics=baseline_metrics,
+            )
+            cache_run_regime_from_backtest(exp_store, baseline_run_id, baseline_daily, bm_base)
+        except Exception as e:
+            logger.debug(f"Could not cache baseline regime summary: {e}")
 
     base_summary = {
         "iteration": 0,
@@ -719,6 +735,18 @@ def run_autonomous_sweep(
             mutations=synthesis.config_overrides,
         )
         if not skipped_backtest and "error" not in metrics:
+            if daily_records:
+                try:
+                    bm_iter = metrics.get("benchmark_metrics") or calculate_benchmark_metrics(
+                        daily_records,
+                        float(active_cfg_dict.get("initial_capital") or 100000.0),
+                        str(active_cfg_dict.get("sharpe_frequency") or "DAILY"),
+                        symbol=str(active_cfg_dict.get("symbol") or "SPX"),
+                        strategy_metrics=metrics,
+                    )
+                    cache_run_regime_from_backtest(exp_store, run_id, daily_records, bm_iter)
+                except Exception as e:
+                    logger.debug(f"Could not cache iteration regime summary: {e}")
             seen_config_hashes[cfg_hash] = {
                 "run_id": run_id,
                 "metrics": copy.deepcopy(metrics),

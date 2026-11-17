@@ -940,13 +940,13 @@ class TestAgentOrchestrator(unittest.TestCase):
         tool_names = [fn.__name__ for fn in cfg["tools"]]
         self.assertEqual(
             tool_names,
-            ["search_knowledge_base", "read_knowledge_dossier", "query_leaderboard_benchmarks"],
+            ["search_knowledge_base", "read_knowledge_dossier", "query_leaderboard_benchmarks", "analyze_run_regime"],
         )
         self.assertIsInstance(cfg.get("automatic_function_calling"), types.AutomaticFunctionCallingConfig)
         self.assertEqual(cfg["automatic_function_calling"].maximum_remote_calls, 4)
 
         # Verify tool callables actually execute cleanly against KnowledgeStore & ExperimentStore
-        search_fn, read_fn, lb_fn = cfg["tools"]
+        search_fn, read_fn, lb_fn, _regime_fn = cfg["tools"]
         hits = search_fn(query="30 DTE", strategy="put_credit_spread")
         self.assertEqual(len(hits), 1)
         self.assertEqual(hits[0]["id"], entry_id)

@@ -7,13 +7,17 @@ def _compute_masked_return_stats(
     rfrs: np.ndarray,
     mask: np.ndarray,
 ) -> Dict[str, float]:
-    """Computes compounded return, annualized CAGR, and Sharpe for a boolean mask of daily returns."""
+    """Computes compounded return, annualized CAGR, Sharpe, and regime-internal MaxDD for a boolean mask of daily returns."""
     n = int(np.sum(mask))
     if n == 0 or len(daily_rets) == 0:
-        return {"days": n, "return_pct": 0.0, "cagr": 0.0, "sharpe": 0.0}
+        return {"days": n, "return_pct": 0.0, "cagr": 0.0, "sharpe": 0.0, "max_drawdown_pct": 0.0}
     sel_rets = daily_rets[mask]
-    compounded = float(np.prod(1.0 + sel_rets) - 1.0)
+    eq_curve = np.cumprod(1.0 + sel_rets)
+    compounded = float(eq_curve[-1] - 1.0)
     cagr = ((1.0 + compounded) ** (252.0 / n) - 1.0) if (1.0 + compounded) > 0 else -1.0
+    peaks = np.maximum.accumulate(np.insert(eq_curve, 0, 1.0))
+    dds = np.where(peaks > 0, (np.insert(eq_curve, 0, 1.0) - peaks) / peaks, 0.0)
+    max_dd = float(np.min(dds)) if len(dds) > 0 else 0.0
     sharpe = 0.0
     if n > 1:
         sel_rfr = rfrs[mask]
@@ -26,6 +30,7 @@ def _compute_masked_return_stats(
         "return_pct": round(compounded * 100.0, 2),
         "cagr": round(float(cagr) * 100.0, 2),
         "sharpe": round(sharpe, 2),
+        "max_drawdown_pct": round(max_dd * 100.0, 2),
     }
 
 
@@ -185,11 +190,60 @@ def calculate_benchmark_metrics(
                     "strategy_time_in_market_pct": round(bucket_active / day_count * 100.0, 2),
                     "strategy_return_pct": strat_seg["return_pct"],
                     "strategy_sharpe": strat_seg["sharpe"],
+                    "strategy_max_drawdown_pct": strat_seg["max_drawdown_pct"],
                     "benchmark_return_pct": bnh_seg["return_pct"],
                     "benchmark_sharpe": bnh_seg["sharpe"],
                 }
             if vix_breakdown:
                 benchmark_dict["vix_regime_breakdown"] = vix_breakdown
+
+        # Trend Regime Breakdown (SPX / Underlying vs. SMA200)
+        if len(bnh_equities) >= 200:
+            prices_arr = np.array([
+                float(r.get("underlying_last") or r.get("underlying_price") or r.get("close") or np.nan)
+                for r in daily_records
+            ], dtype=float)
+            # Compute rolling 200-day SMA on valid prices
+            sma200 = np.full(len(prices_arr), np.nan, dtype=float)
+            if not np.any(np.isnan(prices_arr)):
+                cumsum = np.cumsum(np.insert(prices_arr, 0, 0.0))
+                sma200[199:] = (cumsum[200:] - cumsum[:-200]) / 200.0
+            else:
+                for idx in range(199, len(prices_arr)):
+                    win = prices_arr[idx - 199:idx + 1]
+                    if not np.any(np.isnan(win)):
+                        sma200[idx] = float(np.mean(win))
+
+            valid_sma = ~np.isnan(sma200) & ~np.isnan(prices_arr)
+            if np.any(valid_sma):
+                above_all = valid_sma & (prices_arr >= sma200)
+                below_all = valid_sma & (prices_arr < sma200)
+                trend_buckets = [
+                    ("above_sma200", above_all, above_all[1:]),
+                    ("below_sma200", below_all, below_all[1:]),
+                ]
+                trend_breakdown: Dict[str, Any] = {}
+                valid_days_total = int(np.sum(valid_sma))
+                for label, day_mask, ret_mask in trend_buckets:
+                    day_count = int(np.sum(day_mask))
+                    if day_count == 0:
+                        continue
+                    bucket_active = int(np.sum(active_flags & day_mask))
+                    bnh_seg = _compute_masked_return_stats(daily_rets, rfr_ret_arr, ret_mask)
+                    strat_seg = _compute_masked_return_stats(strat_rets, rfr_ret_arr, ret_mask)
+                    trend_breakdown[label] = {
+                        "days": day_count,
+                        "pct_of_period": round(day_count / max(1, valid_days_total) * 100.0, 2),
+                        "strategy_active_days": bucket_active,
+                        "strategy_time_in_market_pct": round(bucket_active / day_count * 100.0, 2),
+                        "strategy_return_pct": strat_seg["return_pct"],
+                        "strategy_sharpe": strat_seg["sharpe"],
+                        "strategy_max_drawdown_pct": strat_seg["max_drawdown_pct"],
+                        "benchmark_return_pct": bnh_seg["return_pct"],
+                        "benchmark_sharpe": bnh_seg["sharpe"],
+                    }
+                if trend_breakdown:
+                    benchmark_dict["trend_regime_breakdown"] = trend_breakdown
 
     return benchmark_dict
 
@@ -436,4 +490,184 @@ def calculate_trade_metrics(closed_trades: List[Any]) -> Dict[str, Any]:
         "average_trade_pnl": float(avg_pnl),
         "profit_factor": float(profit_factor),
         "average_hold_days": float(avg_hold)
+    }
+
+
+def compact_daily_series(daily_records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Converts full daily_records into a compact serializable list for SQLite regime caching:
+    d=date, eq=equity, u=underlying_last, v=vix, r=rfr, a=active_trades_count.
+    """
+    out: List[Dict[str, Any]] = []
+    for r in daily_records or []:
+        d_val = r.get("date")
+        d_str = d_val.isoformat() if hasattr(d_val, "isoformat") else str(d_val or "")
+        u_val = r.get("underlying_last")
+        if u_val is None:
+            u_val = r.get("underlying_price") or r.get("close")
+        v_val = r.get("vix")
+        out.append({
+            "d": d_str[:10],
+            "eq": round(float(r.get("equity") or 0.0), 2),
+            "u": round(float(u_val), 2) if u_val is not None else None,
+            "v": round(float(v_val), 2) if v_val is not None else None,
+            "r": round(float(r.get("rfr") or 0.0), 5),
+            "a": int(r.get("active_trades_count") or 0),
+        })
+    return out
+
+
+def _rolling_sma(arr: np.ndarray, window: int) -> np.ndarray:
+    res = np.full(len(arr), np.nan, dtype=float)
+    w = max(1, int(window))
+    if len(arr) < w:
+        return res
+    for i in range(w - 1, len(arr)):
+        sl = arr[i - w + 1:i + 1]
+        if not np.any(np.isnan(sl)):
+            res[i] = float(np.mean(sl))
+    return res
+
+
+def _rolling_ema(arr: np.ndarray, window: int) -> np.ndarray:
+    res = np.full(len(arr), np.nan, dtype=float)
+    w = max(1, int(window))
+    alpha = 2.0 / (w + 1.0)
+    prev = np.nan
+    for i, val in enumerate(arr):
+        if np.isnan(val):
+            continue
+        if np.isnan(prev):
+            prev = float(val)
+        else:
+            prev = alpha * float(val) + (1.0 - alpha) * prev
+        if i >= w - 1:
+            res[i] = prev
+    return res
+
+
+def evaluate_custom_regime_on_series(
+    daily_series: List[Dict[str, Any]],
+    condition: str = "vix < 15",
+    trade_summaries: Optional[List[Dict[str, Any]]] = None,
+    mode: str = "hold",
+) -> Dict[str, Any]:
+    """
+    Evaluates an arbitrary rule_parser condition (e.g. 'vix < 15', 'close < sma(200)')
+    on a compact daily_series.
+    mode='hold' evaluates mark-to-market daily performance on all days matching the condition.
+    mode='entry' evaluates stored trade_summaries whose entry_date matches the condition.
+    """
+    if not daily_series or len(daily_series) < 2:
+        return {"error": "No daily series available for regime analysis."}
+
+    from backtester.rule_parser import parse_and_rewrite_rule, validate_rule_ast
+
+    cond_str = (condition or "").strip()
+    if not cond_str:
+        return {"error": "Condition must not be empty."}
+
+    try:
+        _, py_expr, indicators = parse_and_rewrite_rule(cond_str)
+        tree = validate_rule_ast(py_expr, cond_str)
+        code_obj = compile(tree, "<custom_regime>", "eval")
+    except Exception as exc:
+        return {"error": f"Invalid regime condition '{cond_str}': {exc}"}
+
+    n = len(daily_series)
+    dates = [str(r.get("d") or "")[:10] for r in daily_series]
+    equities = np.array([float(r.get("eq") or 0.0) for r in daily_series], dtype=float)
+    prices = np.array([float(r["u"]) if r.get("u") is not None else np.nan for r in daily_series], dtype=float)
+    vix_arr = np.array([float(r["v"]) if r.get("v") is not None else np.nan for r in daily_series], dtype=float)
+    rfrs = np.array([float(r.get("r") or 0.0) for r in daily_series], dtype=float)
+    active_flags = np.array([int(r.get("a") or 0) > 0 for r in daily_series], dtype=bool)
+
+    computed_ind: Dict[str, np.ndarray] = {}
+    for w in indicators.get("sma", []):
+        computed_ind[f"sma_{w}"] = _rolling_sma(prices, w)
+    for w in indicators.get("ema", []):
+        computed_ind[f"ema_{w}"] = _rolling_ema(prices, w)
+    for w in indicators.get("sma_vix", []):
+        computed_ind[f"sma_vix_{w}"] = _rolling_sma(vix_arr, w)
+    for w in indicators.get("ema_vix", []):
+        computed_ind[f"ema_vix_{w}"] = _rolling_ema(vix_arr, w)
+    for w in indicators.get("atr", []):
+        # Approximate daily true range from close-to-close moves when OHLC is not stored
+        tr = np.full(n, np.nan, dtype=float)
+        if n > 1:
+            tr[1:] = np.abs(np.diff(prices))
+        computed_ind[f"atr_{w}"] = _rolling_sma(tr, w)
+
+    safe_builtins = {"abs": abs, "min": min, "max": max, "round": round}
+    day_mask = np.zeros(n, dtype=bool)
+    for i in range(n):
+        u_i = prices[i]
+        v_i = vix_arr[i]
+        env: Dict[str, Any] = {
+            "underlying_last": None if np.isnan(u_i) else float(u_i),
+            "vix": None if np.isnan(v_i) else float(v_i),
+        }
+        skip_day = False
+        for k, arr in computed_ind.items():
+            val = arr[i]
+            if np.isnan(val):
+                skip_day = True
+                break
+            env[k] = float(val)
+        if skip_day:
+            continue
+        if ("vix" in py_expr and env["vix"] is None) or ("underlying_last" in py_expr and env["underlying_last"] is None):
+            continue
+        try:
+            day_mask[i] = bool(eval(code_obj, {"__builtins__": safe_builtins}, env))
+        except Exception:
+            day_mask[i] = False
+
+    mode_norm = (mode or "hold").strip().lower()
+    if mode_norm == "entry":
+        matching_dates = {dates[i] for i in range(n) if day_mask[i]}
+        trades = trade_summaries or []
+        matched_trades = [t for t in trades if str(t.get("entry_date") or "")[:10] in matching_dates]
+        t_count = len(matched_trades)
+        pnls = [float(t.get("pnl") or 0.0) for t in matched_trades]
+        rets = [float(t.get("return_pct") or 0.0) for t in matched_trades]
+        wins = sum(1 for p in pnls if p > 0)
+        return {
+            "condition": cond_str,
+            "mode": "entry",
+            "matching_regime_days": int(np.sum(day_mask)),
+            "total_days": n,
+            "trades_count": t_count,
+            "win_rate_pct": round((wins / t_count * 100.0) if t_count > 0 else 0.0, 2),
+            "total_pnl": round(sum(pnls), 2),
+            "avg_pnl": round((sum(pnls) / t_count) if t_count > 0 else 0.0, 2),
+            "avg_return_pct": round((sum(rets) / t_count) if t_count > 0 else 0.0, 2),
+        }
+
+    # Default: 'hold' (mark-to-market daily performance)
+    strat_rets = np.where(equities[:-1] > 0, np.diff(equities) / equities[:-1], 0.0)
+    valid_prices = ~np.isnan(prices)
+    bnh_rets = np.where(
+        valid_prices[:-1] & valid_prices[1:] & (prices[:-1] > 0),
+        (prices[1:] - prices[:-1]) / prices[:-1],
+        0.0,
+    )
+    ret_mask = day_mask[1:]
+    rfr_ret_arr = rfrs[1:]
+    strat_stats = _compute_masked_return_stats(strat_rets, rfr_ret_arr, ret_mask)
+    bnh_stats = _compute_masked_return_stats(bnh_rets, rfr_ret_arr, ret_mask)
+    day_count = int(np.sum(day_mask))
+    active_in_regime = int(np.sum(active_flags & day_mask))
+    return {
+        "condition": cond_str,
+        "mode": "hold",
+        "days": day_count,
+        "pct_of_period": round(day_count / n * 100.0, 2),
+        "strategy_active_days": active_in_regime,
+        "strategy_time_in_market_pct": round((active_in_regime / day_count * 100.0) if day_count > 0 else 0.0, 2),
+        "strategy_return_pct": strat_stats["return_pct"],
+        "strategy_sharpe": strat_stats["sharpe"],
+        "strategy_max_drawdown_pct": strat_stats["max_drawdown_pct"],
+        "benchmark_return_pct": bnh_stats["return_pct"],
+        "benchmark_sharpe": bnh_stats["sharpe"],
     }
