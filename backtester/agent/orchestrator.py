@@ -47,6 +47,7 @@ from backtester.agent.sweep_runner import (
 from backtester.policies.sandbox import PreFlightValidator
 from backtester.experiment_store import ExperimentStore
 from backtester.knowledge_store import KnowledgeStore
+from backtester.regime_service import analyze_run_custom_regime
 from backtester.strategy_classifier import classify_strategy, extract_constituent_strategy_slugs
 from backtester.api import execute_backtest_with_metrics
 from backtester.portfolio import extract_trade_pnl
@@ -285,7 +286,16 @@ class StrategyAgentOrchestrator:
             """Query top historical backtest runs from Studio & Lab for a strategy (or all strategies)."""
             return build_leaderboard_context(es, strategy=strategy or None, limit=max(1, min(int(limit), 10)))
 
-        return [search_knowledge_base, read_knowledge_dossier, query_leaderboard_benchmarks]
+        def analyze_run_regime(run_id: int, condition: str = "vix < 15", mode: str = "hold") -> Dict[str, Any]:
+            """
+            Evaluates any market regime condition (e.g. 'vix < 15', 'close < sma(200)', 'vix > 20 and close < sma(50)')
+            for a specific Leaderboard Run #ID.
+            mode='hold' evaluates mark-to-market equity performance on all days matching the condition;
+            mode='entry' evaluates stored trades whose entry_date matches the condition.
+            """
+            return analyze_run_custom_regime(es, run_id=int(run_id), condition=condition, mode=mode)
+
+        return [search_knowledge_base, read_knowledge_dossier, query_leaderboard_benchmarks, analyze_run_regime]
 
     def _offline_fallback_response(self, prompt: str) -> str:
         return offline_fallback_response(prompt)
@@ -323,7 +333,7 @@ class StrategyAgentOrchestrator:
         if chat_tools:
             kb_section = (
                 "\nOn-Demand Research Tools: You can call `search_knowledge_base`, `read_knowledge_dossier`, "
-                "and `query_leaderboard_benchmarks` whenever you need historical findings, dead-ends, or cross-strategy runs.\n"
+                "`query_leaderboard_benchmarks`, and `analyze_run_regime` whenever you need historical findings, dead-ends, cross-strategy runs, or custom VIX/SMA200 regime breakdowns.\n"
             )
         else:
             try:
@@ -487,7 +497,7 @@ Return your response in clear markdown format.
         if chat_tools:
             kb_section = (
                 "\nOn-Demand Research Tools: You can call `search_knowledge_base`, `read_knowledge_dossier`, "
-                "and `query_leaderboard_benchmarks` whenever you need historical findings, dead-ends, or cross-strategy runs.\n"
+                "`query_leaderboard_benchmarks`, and `analyze_run_regime` whenever you need historical findings, dead-ends, cross-strategy runs, or custom VIX/SMA200 regime breakdowns.\n"
             )
         else:
             try:
@@ -573,6 +583,139 @@ Return your response in clear markdown format.
             "reply": clean_reply,
             "suggested_follow_up": suggested_follow_up,
         }
+
+    def discuss_leaderboard(
+        self,
+        user_message: str,
+        active_filters: Optional[Dict[str, Any]] = None,
+        visible_runs: Optional[List[Dict[str, Any]]] = None,
+        selected_runs: Optional[List[Dict[str, Any]]] = None,
+        chat_history: Optional[List[Dict[str, str]]] = None,
+        exp_store: Optional[ExperimentStore] = None,
+    ) -> Dict[str, Any]:
+        """
+        Conversational entry point for the Leaderboard Chat.
+        - When `selected_runs` (checkbox-marked runs) are provided, focuses on comparing those exact runs.
+        - Otherwise, reasons over the currently filtered `visible_runs` and `active_filters`.
+        Supports live function-calling tools including `analyze_run_regime` for custom VIX/SMA200/rule queries.
+        """
+        es = self._get_exp_store(exp_store)
+        filters = active_filters or {}
+        selected = selected_runs or []
+        visible = visible_runs or []
+
+        def _compact_run(r: Dict[str, Any], include_full_cfg: bool = False) -> Dict[str, Any]:
+            cfg = r.get("config") or {}
+            entry: Dict[str, Any] = {
+                "run_id": r.get("run_id") or r.get("id"),
+                "source": r.get("source") or ("STUDIO" if r.get("session_id") == "studio_manual" else "LAB"),
+                "generation": r.get("generation"),
+                "strategy_type": r.get("strategy_type"),
+                "hypothesis_text": r.get("hypothesis_text"),
+                "start_date": r.get("start_date") or cfg.get("start_date"),
+                "end_date": r.get("end_date") or cfg.get("end_date"),
+                "sharpe_ratio": r.get("sharpe_ratio"),
+                "sortino_ratio": r.get("sortino_ratio"),
+                "cagr": r.get("cagr"),
+                "max_drawdown_pct": r.get("max_drawdown_pct"),
+                "win_rate": r.get("win_rate"),
+                "total_trades": r.get("total_trades"),
+                "kb_hypothesis_id": r.get("kb_hypothesis_id"),
+                "shock_results": r.get("shock_results") or [],
+                "regime_summary": r.get("regime_summary"),
+                "config_summary": summarize_config_for_history(cfg) if cfg else {},
+            }
+            if include_full_cfg and cfg:
+                entry["entry_filters"] = cfg.get("entry_filters")
+                entry["exit_rules"] = cfg.get("exit_rules")
+            return entry
+
+        is_comparison_mode = len(selected) >= 2
+        if is_comparison_mode:
+            focus_runs = [_compact_run(r, include_full_cfg=True) for r in selected]
+            focus_desc = (
+                f"CHECKBOX COMPARISON MODE ({len(focus_runs)} runs selected by user): "
+                f"Focus your answer specifically on these {len(focus_runs)} selected runs. "
+                "Do NOT drift to unrelated runs unless the user explicitly asks for external benchmarks."
+            )
+        else:
+            focus_runs = [_compact_run(r, include_full_cfg=False) for r in visible[:20]]
+            focus_desc = (
+                f"FILTERED LEADERBOARD MODE ({len(visible)} visible runs matching current filters): "
+                "Answer based on the filtered runs shown below."
+            )
+
+        history_str = ""
+        for msg in (chat_history or [])[-8:]:
+            role = msg.get("role", "user")
+            text = msg.get("content") or msg.get("text") or ""
+            history_str += f"{role.upper()}: {text}\n"
+
+        chat_tools = self._build_chat_tools(es) if self.is_live() else None
+        tools_note = (
+            "\nAvailable Tools: `analyze_run_regime(run_id, condition, mode)` (for any custom regime like "
+            "`vix < 15`, `close < sma(200)`, `vix > 20 and close < sma(50)`, in `hold` or `entry` mode), "
+            "`search_knowledge_base`, `read_knowledge_dossier`, `query_leaderboard_benchmarks`.\n"
+            if chat_tools
+            else ""
+        )
+
+        prompt = f"""
+Active Leaderboard Filters:
+{_compact_json(filters)}
+
+Context Mode:
+{focus_desc}
+
+Runs in Scope:
+{_compact_json(focus_runs)}
+{tools_note}
+Recent Leaderboard Conversation:
+{history_str}
+
+User Question:
+{user_message}
+
+Task:
+1. Answer in German with sharp quantitative precision. Reference exact `Run #ID`, `Sharpe`, `Sortino`, `CAGR`, `MaxDD`, `WinRate`, `shock_results`, `regime_summary`, and parameter differences.
+2. In Comparison Mode, explicitly highlight structural trade-offs (e.g., higher CAGR/Sharpe vs. worse Volmageddon/COVID shock DD, lower Win Rate / whipsaw stops, or regime transition risk).
+3. If the user asks about a specific market regime not already shown in `regime_summary` (e.g. `close < sma(200)`, `vix < 12`, or entry-level vs hold-level), call `analyze_run_regime` for the relevant `run_id`s before answering.
+Return your response in clear markdown format.
+"""
+        if not self.is_live():
+            if is_comparison_mode:
+                run_labels = ", ".join(f"Run #{r.get('run_id')}" for r in focus_runs)
+                lines = [f"**Offline-Vergleich ({run_labels}):**\n"]
+                for r in focus_runs:
+                    sr = r.get("sharpe_ratio")
+                    so = r.get("sortino_ratio")
+                    dd = r.get("max_drawdown_pct")
+                    lines.append(
+                        f"- **Run #{r.get('run_id')}**: Sharpe `{sr:.2f}` | Sortino `{so:.2f}` | MaxDD `{dd:.1f}%`"
+                        if isinstance(sr, (int, float)) and isinstance(so, (int, float)) and isinstance(dd, (int, float))
+                        else f"- **Run #{r.get('run_id')}**"
+                    )
+                return {"reply": "\n".join(lines)}
+            return {
+                "reply": (
+                    f"**Leaderboard-Übersicht ({len(focus_runs)} gefilterte Runs):**\n\n"
+                    f"Aktive Filter: `{json.dumps(filters, ensure_ascii=False)}`. "
+                    "Setze `GEMINI_API_KEY` für interaktive KI-Analysen und Custom-Regime-Abfragen."
+                )
+            }
+
+        try:
+            response_text = self._invoke_gemini(
+                prompt,
+                response_schema=None,
+                system_instruction=SYSTEM_ORCHESTRATOR_PROMPT,
+                tools=chat_tools,
+            )
+            return {"reply": response_text}
+        except Exception as api_err:
+            err_msg = str(api_err)
+            logger.error(f"discuss_leaderboard failed: {err_msg}")
+            return {"reply": f"⚠️ KI-Anfrage fehlgeschlagen: {err_msg}", "api_error": err_msg}
 
     def generate_hypothesis(
         self,

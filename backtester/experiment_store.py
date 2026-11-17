@@ -141,6 +141,17 @@ class ExperimentStore:
             )
             """)
 
+            # Cached Regime Breakdown & compact Daily Series per Run
+            cursor.execute("""
+            CREATE TABLE IF NOT EXISTS run_regime_cache (
+                run_id INTEGER PRIMARY KEY,
+                regime_summary_json TEXT NOT NULL,
+                daily_series_json TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (run_id) REFERENCES run_metrics(id)
+            )
+            """)
+
             # Latest manual Studio Backtester run (config + full result) for pre-filling UI on reload
             cursor.execute("""
             CREATE TABLE IF NOT EXISTS latest_studio_backtest (
@@ -630,6 +641,36 @@ class ExperimentStore:
             res["shock_results"] = [dict(s) for s in s_rows]
             return res
 
+    def get_run_details(self, run_id: int) -> Optional[Dict[str, Any]]:
+        """
+        Looks up a single run by its numeric run_metrics.id (`run_id`).
+        Returns hypothesis, run metrics, config_json, and shock_results dict if found, else None.
+        """
+        if not run_id:
+            return None
+        with self._get_connection() as conn:
+            row = conn.execute("""
+                SELECT h.id as hypothesis_id, h.session_id, h.hypothesis_text, h.generation, h.kb_hypothesis_id,
+                       r.id as run_id, r.start_date, r.end_date, r.sharpe_ratio, r.sortino_ratio, r.cagr,
+                       r.total_return_pct, r.max_drawdown_pct, r.win_rate, r.total_trades,
+                       sc.strategy_type, sc.config_hash, sc.config_json
+                FROM run_metrics r
+                JOIN hypotheses h ON r.hypothesis_id = h.id
+                LEFT JOIN strategy_configs sc ON h.id = sc.hypothesis_id
+                WHERE r.id = ?
+                LIMIT 1
+            """, (int(run_id),)).fetchone()
+            if not row:
+                return None
+            res = dict(row)
+            s_rows = conn.execute(
+                """SELECT shock_name, start_date, end_date, max_drawdown_pct, return_pct, trades_count
+                   FROM shock_stress_results WHERE run_id = ? ORDER BY id ASC""",
+                (int(run_id),),
+            ).fetchall()
+            res["shock_results"] = [dict(s) for s in s_rows]
+            return res
+
     def get_run_config_by_id(self, run_id: int) -> Optional[Dict[str, Any]]:
         """
         Looks up a run's parsed strategy configuration dictionary and metadata by `run_id` (or `hypothesis_id`).
@@ -717,6 +758,21 @@ class ExperimentStore:
                     rid = int(sr_d.pop("run_id"))
                     shock_by_run.setdefault(rid, []).append(sr_d)
 
+                regime_by_run: Dict[int, Dict[str, Any]] = {}
+                r_rows = conn.execute(
+                    f"""SELECT run_id, regime_summary_json
+                        FROM run_regime_cache
+                        WHERE run_id IN ({placeholders})""",
+                    tuple(run_ids),
+                ).fetchall()
+                for rr in r_rows:
+                    try:
+                        regime_by_run[int(rr["run_id"])] = json.loads(rr["regime_summary_json"])
+                    except Exception:
+                        pass
+            else:
+                regime_by_run = {}
+
             results: List[Dict[str, Any]] = []
             for row in rows:
                 d = dict(row)
@@ -727,9 +783,72 @@ class ExperimentStore:
                     except Exception:
                         cfg_dict = {}
                 d["config"] = cfg_dict
-                d["shock_results"] = shock_by_run.get(int(d["run_id"]), [])
+                rid_int = int(d["run_id"])
+                d["shock_results"] = shock_by_run.get(rid_int, [])
+                reg_sum = regime_by_run.get(rid_int)
+                d["regime_summary"] = reg_sum
+                d["has_regime_cache"] = reg_sum is not None
                 results.append(d)
             return results
+
+    def save_run_regime_cache(
+        self,
+        run_id: int,
+        regime_summary: Dict[str, Any],
+        daily_series: Optional[List[Dict[str, Any]]] = None,
+    ) -> None:
+        """Persists regime breakdown summary and optional compact daily series for a run."""
+        if not run_id:
+            return
+        with self._get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO run_regime_cache (run_id, regime_summary_json, daily_series_json)
+                VALUES (?, ?, ?)
+                ON CONFLICT(run_id) DO UPDATE SET
+                    regime_summary_json = excluded.regime_summary_json,
+                    daily_series_json = COALESCE(excluded.daily_series_json, run_regime_cache.daily_series_json),
+                    created_at = CURRENT_TIMESTAMP
+                """,
+                (
+                    int(run_id),
+                    json.dumps(regime_summary or {}),
+                    json.dumps(daily_series) if daily_series is not None else None,
+                ),
+            )
+            conn.commit()
+
+    def get_run_regime_cache(self, run_id: int, include_series: bool = False) -> Optional[Dict[str, Any]]:
+        """Loads cached regime_summary (and optionally daily_series) for a run_id."""
+        with self._get_connection() as conn:
+            cols = "run_id, regime_summary_json, daily_series_json" if include_series else "run_id, regime_summary_json"
+            row = conn.execute(
+                f"SELECT {cols} FROM run_regime_cache WHERE run_id = ?",
+                (int(run_id),),
+            ).fetchone()
+            if not row:
+                return None
+            out: Dict[str, Any] = {"run_id": int(row["run_id"])}
+            try:
+                out["regime_summary"] = json.loads(row["regime_summary_json"])
+            except Exception:
+                out["regime_summary"] = {}
+            if include_series:
+                try:
+                    out["daily_series"] = json.loads(row["daily_series_json"]) if row["daily_series_json"] else []
+                except Exception:
+                    out["daily_series"] = []
+            return out
+
+    def get_run_trade_summaries(self, run_id: int) -> List[Dict[str, Any]]:
+        """Loads stored trade_summaries for a run_id."""
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                """SELECT trade_id, entry_date, exit_date, pnl, return_pct, exit_reason
+                   FROM trade_summaries WHERE run_id = ? ORDER BY id ASC""",
+                (int(run_id),),
+            ).fetchall()
+            return [dict(r) for r in rows]
 
     def update_run_result(
         self,
@@ -934,12 +1053,31 @@ class ExperimentStore:
                     rid = sr_dict.pop("run_id")
                     shock_by_run.setdefault(rid, []).append(sr_dict)
 
+                regime_by_run: Dict[int, Dict[str, Any]] = {}
+                r_rows = cursor.execute(
+                    f"""SELECT run_id, regime_summary_json
+                        FROM run_regime_cache
+                        WHERE run_id IN ({placeholders})""",
+                    tuple(run_ids),
+                ).fetchall()
+                for rr in r_rows:
+                    try:
+                        regime_by_run[int(rr["run_id"])] = json.loads(rr["regime_summary_json"])
+                    except Exception:
+                        pass
+            else:
+                regime_by_run = {}
+
             result = []
             for row in rows:
                 d = dict(row)
                 st = d.get("strategy_type") or "custom"
                 d["strategy_label"] = get_strategy_label(st)
-                d["shock_results"] = shock_by_run.get(d.get("run_id"), [])
+                rid_val = d.get("run_id")
+                d["shock_results"] = shock_by_run.get(rid_val, [])
+                reg_sum = regime_by_run.get(int(rid_val)) if rid_val is not None else None
+                d["regime_summary"] = reg_sum
+                d["has_regime_cache"] = reg_sum is not None
                 result.append(d)
             return result
 

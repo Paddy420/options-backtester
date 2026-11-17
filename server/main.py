@@ -24,6 +24,7 @@ from backtester.portfolio import extract_trade_pnl, extract_trade_return_pct
 from backtester.policies.sandbox import PreFlightValidator
 from backtester.experiment_store import ExperimentStore
 from backtester.knowledge_store import KnowledgeStore
+from backtester.regime_service import cache_run_regime_from_backtest, ensure_run_regime_cached
 from backtester.strategy_classifier import KNOWLEDGE_DOMAINS, STRATEGY_ARCHETYPES, get_strategy_label
 from backtester.stress_tester import ShockStressTester
 from backtester.agent.orchestrator import StrategyAgentOrchestrator
@@ -336,6 +337,9 @@ def run_backtest(config: BacktestConfig):
                     )
                     metrics["hypothesis_id"] = h_id
                     metrics["run_id"] = run_id
+
+                if run_id and daily_records:
+                    cache_run_regime_from_backtest(store, run_id, daily_records, benchmark_metrics)
             except Exception as e:
                 logger.warning(f"Could not persist manual run to experiment store: {e}")
 
@@ -500,6 +504,113 @@ def get_top_experiments(
             except Exception:
                 r["config"] = {}
     return rows
+
+
+class LeaderboardRegimeRequest(BaseModel):
+    run_ids: List[int] = Field(default_factory=list)
+
+
+@app.post("/api/leaderboard/regime-analysis")
+async def get_leaderboard_regime_analysis(req: LeaderboardRegimeRequest):
+    """
+    Returns cached regime_summary (VIX + SMA200 + active days) for the requested run_ids.
+    If a legacy run is not yet cached, calculates it once in the background and caches it.
+    """
+    clean_ids = []
+    for rid in req.run_ids:
+        try:
+            r_int = int(rid)
+            if r_int not in clean_ids:
+                clean_ids.append(r_int)
+        except Exception:
+            continue
+    clean_ids = clean_ids[:20]
+
+    def _compute_batch():
+        out: Dict[str, Any] = {}
+        for rid in clean_ids:
+            out[str(rid)] = ensure_run_regime_cached(store, rid, include_series=False)
+        return out
+
+    regimes = await asyncio.to_thread(_compute_batch)
+    return {"regimes": regimes}
+
+
+class LeaderboardChatRequest(BaseModel):
+    message: str
+    chat_history: List[Dict[str, str]] = Field(default_factory=list)
+    filters: Dict[str, Any] = Field(default_factory=dict)
+    visible_run_ids: List[int] = Field(default_factory=list)
+    selected_run_ids: List[int] = Field(default_factory=list)
+
+
+@app.post("/api/leaderboard/chat")
+async def post_leaderboard_chat(req: LeaderboardChatRequest):
+    """
+    Context-aware Leaderboard Chat:
+    - When selected_run_ids (>= 2) are provided, focuses on comparing those marked runs.
+    - Otherwise, reasons over the currently filtered visible_run_ids & active filters.
+    """
+    user_msg = (req.message or "").strip()
+    if not user_msg:
+        raise HTTPException(status_code=400, detail="Nachricht darf nicht leer sein.")
+
+    def _load_runs_by_ids(id_list: List[int]) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        for rid in id_list:
+            try:
+                details = store.get_run_details(int(rid))
+                if not details:
+                    continue
+                if "config_json" in details and isinstance(details["config_json"], str):
+                    try:
+                        details["config"] = json.loads(details["config_json"])
+                        _hydrate_sub_strategies(details["config"])
+                    except Exception:
+                        details["config"] = {}
+                reg = store.get_run_regime_cache(int(rid), include_series=False)
+                if reg and reg.get("regime_summary"):
+                    details["regime_summary"] = reg["regime_summary"]
+                out.append(details)
+            except Exception:
+                continue
+        return out
+
+    selected_runs = await asyncio.to_thread(_load_runs_by_ids, req.selected_run_ids[:15])
+    if len(selected_runs) >= 2:
+        visible_runs = []
+    else:
+        if req.visible_run_ids:
+            visible_runs = await asyncio.to_thread(_load_runs_by_ids, req.visible_run_ids[:20])
+        else:
+            f = req.filters or {}
+            visible_runs = await asyncio.to_thread(
+                get_top_experiments,
+                metric="sharpe_ratio",
+                limit=int(f.get("limit") or 20),
+                source=f.get("source") or "all",
+                best_only=bool(f.get("best_only")),
+                strategy=f.get("strategy") or "all",
+                start_date=f.get("start_date") or None,
+                end_date=f.get("end_date") or None,
+                min_days=int(f.get("min_days") or 0),
+            )
+
+    res = await asyncio.to_thread(
+        orchestrator.discuss_leaderboard,
+        user_message=user_msg,
+        active_filters=req.filters,
+        visible_runs=visible_runs,
+        selected_runs=selected_runs,
+        chat_history=req.chat_history,
+        exp_store=store,
+    )
+    return {
+        "reply": res.get("reply") or "Keine Antwort erhalten.",
+        "api_error": res.get("api_error"),
+        "mode": "comparison" if len(selected_runs) >= 2 else "filtered",
+        "selected_count": len(selected_runs),
+    }
 
 
 # ---------------------------------------------------------------------------
