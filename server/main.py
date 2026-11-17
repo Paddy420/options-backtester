@@ -239,16 +239,77 @@ def _serialize_trade_summary(trade: Any) -> Dict[str, Any]:
     }
 
 
+def _build_run_metrics(metrics: Dict[str, Any], config: BacktestConfig) -> Dict[str, Any]:
+    """Normalizes backtest metrics for ExperimentStore persistence."""
+    return {
+        **metrics,
+        "start_date": metrics.get("start_date") or str(config.start_date),
+        "end_date": metrics.get("end_date") or str(config.end_date),
+        "ending_equity": metrics.get("ending_equity", metrics.get("final_equity", 0.0)),
+        "win_rate": metrics.get(
+            "win_rate",
+            (metrics.get("win_rate_pct", 0.0) / 100.0) if "win_rate_pct" in metrics else 0.0,
+        ),
+    }
+
+
+def _build_default_hypothesis_summary(config: BacktestConfig) -> tuple[str, str]:
+    """Builds a deterministic hypothesis label and rationale summary from a BacktestConfig."""
+    symbol = getattr(config, "symbol", None)
+    if not symbol:
+        parts = [p for p in config.options_dir.replace("\\", "/").split("/") if p and p != "parquet"]
+        symbol = parts[-1].upper() if parts else "SPX"
+
+    def _format_leg(l):
+        if l.strike_offset is not None:
+            try:
+                offset_val = int(l.strike_offset) if float(l.strike_offset).is_integer() else l.strike_offset
+            except Exception:
+                offset_val = l.strike_offset
+            return f"{l.action} {l.option_type} (Offset {offset_val})"
+        return f"{l.action} {l.option_type} (Delta {l.target_delta})"
+
+    if len(config.sub_strategies) > 1:
+        sub_labels = [f"{s.name} ({int(round(s.allocation_pct * 100))}%)" for s in config.sub_strategies]
+        hypo_text = f"{symbol} Composite: {' + '.join(sub_labels)}"
+    else:
+        active_legs = config.sub_strategies[0].legs if config.sub_strategies else config.legs
+        legs_summary = " / ".join([_format_leg(l) for l in active_legs])
+        hypo_text = f"{symbol} {legs_summary}"
+
+    rationale_parts = [
+        f"{config.start_date} bis {config.end_date}",
+        f"Sizing: {config.sizing_mode} ({(config.risk_pct*100):.1f}%)",
+        f"Margin: {config.margin_mode} (Max {(config.max_margin_usage_pct*100):.0f}%)",
+    ]
+    if len(config.sub_strategies) > 1:
+        for s in config.sub_strategies:
+            act_str = f", Regime: {'; '.join(s.activation_rules)}" if s.activation_rules else ""
+            rationale_parts.append(f"[{s.name}: {int(round(s.allocation_pct*100))}%{act_str}]")
+    if config.entry_filters.custom_entry_rules:
+        rationale_parts.append(f"Entries: {'; '.join(config.entry_filters.custom_entry_rules)}")
+    if config.exit_rules.custom_exit_rules:
+        rationale_parts.append(f"Exits: {'; '.join(config.exit_rules.custom_exit_rules)}")
+    if config.roll_rules:
+        rationale_parts.append(f"Rolls: {'; '.join([f'{r.trigger_event}->{r.roll_action}' for r in config.roll_rules])}")
+
+    return hypo_text, " | ".join(rationale_parts)
+
+
+def _execute_prepared_backtest(config: BacktestConfig):
+    """Shared deterministic backtest execution for Studio and External-Agent endpoints."""
+    prepared = _prepare_backtest_config(config)
+    daily_records, closed_trades, metrics = execute_backtest_with_metrics(prepared)
+    trades_summary = [_serialize_trade_summary(t) for t in closed_trades] if daily_records else []
+    return prepared, daily_records, closed_trades, metrics, trades_summary
+
+
 @app.post("/api/backtest/run")
 def run_backtest(config: BacktestConfig):
     try:
-        config = _prepare_backtest_config(config)
-
-        daily_records, closed_trades, metrics = execute_backtest_with_metrics(config)
+        config, daily_records, closed_trades, metrics, trades_summary = _execute_prepared_backtest(config)
         if not daily_records:
             return {"status": "EMPTY", "message": "No trading days found", "metrics": {}}
-
-        trades_summary = [_serialize_trade_summary(t) for t in closed_trades]
 
         # Track manual run in ExperimentStore so it permanently appears in the Leaderboard without duplicate entries
         # Skip persisting broken or 0-trade runs so they do not pollute the Leaderboard
@@ -261,14 +322,7 @@ def run_backtest(config: BacktestConfig):
                 config_dict = config.model_dump()
                 cfg_hash = compute_config_hash(config_dict)
                 existing_run = store.find_run_by_config_hash(cfg_hash)
-
-                run_metrics = {
-                    **metrics,
-                    "start_date": metrics.get("start_date") or str(config.start_date),
-                    "end_date": metrics.get("end_date") or str(config.end_date),
-                    "ending_equity": metrics.get("ending_equity", metrics.get("final_equity", 0.0)),
-                    "win_rate": metrics.get("win_rate", (metrics.get("win_rate_pct", 0.0) / 100.0) if "win_rate_pct" in metrics else 0.0)
-                }
+                run_metrics = _build_run_metrics(metrics, config)
 
                 if existing_run:
                     # Existing run with exact same configuration found:
@@ -284,47 +338,11 @@ def run_backtest(config: BacktestConfig):
                     metrics["run_id"] = run_id
                 else:
                     h_id = f"studio_{cfg_hash}"
-                    symbol = getattr(config, "symbol", None)
-                    if not symbol:
-                        parts = [p for p in config.options_dir.replace("\\", "/").split("/") if p and p != "parquet"]
-                        symbol = parts[-1].upper() if parts else "SPX"
-
-                    def _format_leg(l):
-                        if l.strike_offset is not None:
-                            try:
-                                offset_val = int(l.strike_offset) if float(l.strike_offset).is_integer() else l.strike_offset
-                            except Exception:
-                                offset_val = l.strike_offset
-                            return f"{l.action} {l.option_type} (Offset {offset_val})"
-                        return f"{l.action} {l.option_type} (Delta {l.target_delta})"
-
-                    if len(config.sub_strategies) > 1:
-                        sub_labels = [f"{s.name} ({int(round(s.allocation_pct * 100))}%)" for s in config.sub_strategies]
-                        hypo_text = f"{symbol} Composite: {' + '.join(sub_labels)}"
-                    else:
-                        active_legs = config.sub_strategies[0].legs if config.sub_strategies else config.legs
-                        legs_summary = " / ".join([_format_leg(l) for l in active_legs])
-                        hypo_text = f"{symbol} {legs_summary}"
-                    rationale_parts = [
-                        f"{config.start_date} bis {config.end_date}",
-                        f"Sizing: {config.sizing_mode} ({(config.risk_pct*100):.1f}%)",
-                        f"Margin: {config.margin_mode} (Max {(config.max_margin_usage_pct*100):.0f}%)"
-                    ]
-                    if len(config.sub_strategies) > 1:
-                        for s in config.sub_strategies:
-                            act_str = f", Regime: {'; '.join(s.activation_rules)}" if s.activation_rules else ""
-                            rationale_parts.append(f"[{s.name}: {int(round(s.allocation_pct*100))}%{act_str}]")
-                    if config.entry_filters.custom_entry_rules:
-                        rationale_parts.append(f"Entries: {'; '.join(config.entry_filters.custom_entry_rules)}")
-                    if config.exit_rules.custom_exit_rules:
-                        rationale_parts.append(f"Exits: {'; '.join(config.exit_rules.custom_exit_rules)}")
-                    if config.roll_rules:
-                        rationale_parts.append(f"Rolls: {'; '.join([f'{r.trigger_event}->{r.roll_action}' for r in config.roll_rules])}")
-
+                    hypo_text, default_rationale = _build_default_hypothesis_summary(config)
                     store.save_hypothesis(
                         session_id=session_id,
                         hypothesis_text=hypo_text,
-                        rationale=" | ".join(rationale_parts),
+                        rationale=default_rationale,
                         hypo_id=h_id
                     )
                     run_id = store.save_run_result(
@@ -339,7 +357,7 @@ def run_backtest(config: BacktestConfig):
                     metrics["run_id"] = run_id
 
                 if run_id and daily_records:
-                    cache_run_regime_from_backtest(store, run_id, daily_records, benchmark_metrics)
+                    cache_run_regime_from_backtest(store, run_id, daily_records, metrics.get("benchmark"))
             except Exception as e:
                 logger.warning(f"Could not persist manual run to experiment store: {e}")
 
@@ -753,6 +771,176 @@ def mark_experiment_best(run_id: int):
 @app.get("/api/experiments/lineage/{hypothesis_id}")
 def get_lineage(hypothesis_id: str):
     return store.get_hypothesis_lineage(hypothesis_id)
+
+
+class CreateExperimentSessionRequest(BaseModel):
+    goal_prompt: str
+    model: str = "external-agent"
+    session_id: Optional[str] = None
+
+
+class FinalizeExperimentSessionRequest(BaseModel):
+    verified_best_run_id: Optional[int] = None
+    review_summary: str = ""
+    status: str = "COMPLETED"
+    heuristic_overridden: bool = False
+
+
+class ExternalExperimentRunRequest(BaseModel):
+    config: BacktestConfig
+    session_id: Optional[str] = None
+    hypothesis_text: Optional[str] = None
+    rationale: str = ""
+    kb_hypothesis_id: Optional[str] = None
+    parent_hypothesis_id: Optional[str] = None
+    generation: int = 0
+    mark_best: bool = False
+    run_shock_tests: bool = False
+    include_daily_records: bool = False
+    include_trades: bool = True
+
+
+@app.post("/api/experiments/sessions")
+def create_external_experiment_session(req: CreateExperimentSessionRequest):
+    goal = (req.goal_prompt or "").strip()
+    if not goal:
+        raise HTTPException(status_code=400, detail="goal_prompt darf nicht leer sein.")
+    raw_sid = (req.session_id or "").strip()
+    if raw_sid:
+        sid = raw_sid if raw_sid.startswith("ext_") else f"ext_{raw_sid}"
+    else:
+        sid = f"ext_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')[:19]}"
+    created_id = store.create_session(goal_prompt=goal, model=req.model or "external-agent", session_id=sid)
+    return {"status": "SUCCESS", "session_id": created_id, "session": store.get_session(created_id)}
+
+
+@app.post("/api/experiments/sessions/{session_id}/finalize")
+def finalize_external_experiment_session(session_id: str, req: FinalizeExperimentSessionRequest):
+    sess = store.get_session(session_id)
+    if not sess:
+        raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found")
+    review_payload = req.review_summary
+    if isinstance(review_payload, str) and review_payload.strip():
+        try:
+            json.loads(review_payload)
+        except Exception:
+            review_payload = json.dumps({"summary": review_payload.strip()})
+    store.update_session_review(
+        session_id=session_id,
+        verified_best_run_id=req.verified_best_run_id,
+        review_summary=review_payload or "",
+        heuristic_overridden=req.heuristic_overridden,
+    )
+    if req.verified_best_run_id is not None:
+        store.mark_best_run(session_id, req.verified_best_run_id)
+    store.update_session_status(session_id, req.status or "COMPLETED")
+    return {"status": "SUCCESS", "session": store.get_session(session_id)}
+
+
+@app.post("/api/experiments/run")
+def run_external_experiment(req: ExternalExperimentRunRequest):
+    """Dedicated external-agent run endpoint reusing the deterministic backtest engine."""
+    try:
+        config, daily_records, closed_trades, metrics, trades_summary = _execute_prepared_backtest(req.config)
+        if not daily_records:
+            return {"status": "EMPTY", "message": "No trading days found", "metrics": {}}
+
+        trades_count = int(metrics.get("total_trades", len(closed_trades)) or 0)
+        if trades_count <= 0 or "error" in metrics:
+            return {
+                "status": "EMPTY",
+                "message": metrics.get("error") or "0 trades executed; run not persisted.",
+                "metrics": metrics,
+            }
+
+        raw_sid = (req.session_id or "").strip()
+        if raw_sid:
+            session_id = raw_sid if raw_sid.startswith("ext_") else f"ext_{raw_sid}"
+        else:
+            session_id = "ext_adhoc"
+        store.create_session(
+            goal_prompt=req.hypothesis_text or "External Agent Ad-hoc Runs",
+            model="external-agent",
+            session_id=session_id,
+        )
+
+        config_dict = config.model_dump()
+        cfg_hash = compute_config_hash(config_dict)
+        run_metrics = _build_run_metrics(metrics, config)
+
+        default_hypo, default_rationale = _build_default_hypothesis_summary(config)
+        hypo_text = (req.hypothesis_text or "").strip() or default_hypo
+        rationale = (req.rationale or "").strip() or default_rationale
+
+        h_id = store.save_hypothesis(
+            session_id=session_id,
+            hypothesis_text=hypo_text,
+            rationale=rationale,
+            parent_id=req.parent_hypothesis_id,
+            generation=req.generation,
+            kb_hypothesis_id=req.kb_hypothesis_id,
+        )
+
+        shock_results: List[Dict[str, Any]] = []
+        if req.run_shock_tests:
+            shock_results = stress_tester.evaluate_strategy(config)
+
+        run_id = store.save_run_result(
+            hypothesis_id=h_id,
+            config_dict=config_dict,
+            policy_code=config.policy_code,
+            metrics=run_metrics,
+            closed_trades=closed_trades,
+            shock_results=shock_results or None,
+            config_hash=cfg_hash,
+        )
+        if req.mark_best and run_id:
+            store.mark_best_run(session_id, run_id)
+        if run_id and daily_records:
+            cache_run_regime_from_backtest(store, run_id, daily_records, metrics.get("benchmark"))
+
+        metrics["hypothesis_id"] = h_id
+        metrics["run_id"] = run_id
+
+        response: Dict[str, Any] = {
+            "status": "SUCCESS",
+            "session_id": session_id,
+            "hypothesis_id": h_id,
+            "run_id": run_id,
+            "kb_hypothesis_id": req.kb_hypothesis_id,
+            "metrics": metrics,
+            "shock_results": shock_results,
+        }
+        if req.include_trades:
+            response["trades"] = trades_summary
+        if req.include_daily_records:
+            response["daily_records"] = daily_records
+        return response
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/api/experiments/{run_id}")
+def get_experiment_run_detail(run_id: int, include_regime_series: bool = False):
+    details = store.get_run_details(run_id)
+    if not details:
+        raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
+    if "config_json" in details and isinstance(details["config_json"], str):
+        try:
+            details["config"] = json.loads(details["config_json"])
+            _hydrate_sub_strategies(details["config"])
+        except Exception:
+            details["config"] = {}
+    trades = store.get_run_trade_summaries(run_id)
+    regime_cache = store.get_run_regime_cache(run_id, include_series=include_regime_series)
+    return {
+        "run_id": run_id,
+        "details": details,
+        "trades": trades,
+        "regime_cache": regime_cache,
+    }
 
 @app.delete("/api/experiments/{run_id}")
 def delete_experiment_run(run_id: int):

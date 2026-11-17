@@ -988,9 +988,11 @@ class ExperimentStore:
         where_clauses = ["COALESCE(r.total_trades, 0) > 0"]
         params: List[Any] = []
         if source == "lab":
-            where_clauses.append("h.session_id != 'studio_manual'")
+            where_clauses.append("h.session_id != 'studio_manual' AND h.session_id NOT LIKE 'ext_%'")
         elif source == "studio":
             where_clauses.append("h.session_id = 'studio_manual'")
+        elif source == "external":
+            where_clauses.append("h.session_id LIKE 'ext_%'")
 
         if best_only:
             where_clauses.append("(COALESCE(r.is_best_in_session, 0) = 1 OR h.session_id = 'studio_manual')")
@@ -1017,10 +1019,14 @@ class ExperimentStore:
         params.append(limit)
 
         query = f"""
-            SELECT h.id as hypothesis_id, h.id, h.session_id, h.hypothesis_text, h.economic_rationale, h.generation, h.created_at,
+            SELECT h.id as hypothesis_id, h.id, h.session_id, h.parent_id, h.hypothesis_text, h.economic_rationale, h.generation, h.created_at,
                    h.kb_hypothesis_id,
                    s.goal_prompt as session_goal,
-                   CASE WHEN h.session_id = 'studio_manual' THEN 'STUDIO' ELSE 'LAB' END as source,
+                   CASE
+                       WHEN h.session_id = 'studio_manual' THEN 'STUDIO'
+                       WHEN h.session_id LIKE 'ext_%' THEN 'EXTERNAL'
+                       ELSE 'LAB'
+                   END as source,
                    r.id as run_id, r.start_date, r.end_date, r.sharpe_ratio, COALESCE(r.sortino_ratio, 0.0) as sortino_ratio,
                    r.cagr, r.total_return_pct, r.max_drawdown_pct, r.win_rate, r.total_trades,
                    COALESCE(r.is_best_in_session, 0) as is_best_in_session,
@@ -1242,7 +1248,7 @@ class ExperimentStore:
                     SELECT id, created_at, goal_prompt, model, status,
                            verified_best_run_id, review_summary, heuristic_overridden
                     FROM sessions
-                    WHERE id != 'studio_manual'
+                    WHERE id != 'studio_manual' AND id NOT LIKE 'ext_%'
                     ORDER BY created_at DESC, rowid DESC
                     LIMIT 1
                     """
