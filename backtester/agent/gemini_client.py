@@ -153,7 +153,6 @@ def offline_fallback_response(prompt: str) -> str:
             "loss_clusters_analysis": "Losses primarily observed during sharp market pullbacks.",
             "untested_blindspots": ["High-volatility bear market stress regimes (2020/2022)"],
             "open_questions": ["Does combining an IV regime filter or delta roll improve tail resilience?"],
-            "next_hypotheses": [],
         })
     elif "domain leaf indexes" in lower_p or "scout" in lower_p:
         found_ids = re.findall(r"\b([HI]\d{3})\b", prompt)

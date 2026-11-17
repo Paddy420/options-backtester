@@ -45,12 +45,12 @@ Evaluate results strictly in context of the user's Research Objective (Mandate),
 - Respect user-mandated regime or entry filters as intentional scope boundaries, NEVER as defects to be removed.
 - Do NOT blindly compare a regime-filtered or low-exposure strategy against unconditioned full-period SPX Buy & Hold; prioritize regime-conditioned / active-days benchmarks (`active_days_benchmark`, `vix_regime_breakdown`, `time_in_market_pct`), risk-adjusted return (Sharpe, Sortino, MaxDD, Return on Capital at Risk), and improvement over the session baseline and previous Lab runs.
 - Identify primary drawdown drivers, gamma/tail risk, and loss clusters; assess historical shocks (2018/2020/2022) relative to whether the mandated regime was active or intentionally flat.
-State objectively whether the metrics support or contradict the hypothesis, document root causes of failure, and identify untested blindspots and next hypotheses within the mandate."""
+State objectively whether the metrics support or contradict the hypothesis, document root causes of failure, and identify untested blindspots and open questions within the mandate. Keep all text fields crisp and concise (2-3 sentences max for prose, max 3 short bullets per list)."""
 
 SYSTEM_REVIEW_PROMPT = """You are an elite quantitative options portfolio manager conducting the final phase review and handover of an autonomous research sweep.
 Evaluate all runs against the Research Objective (Mandate), active regime constraints (e.g. `vix < 15`), regime-conditioned / active-days benchmarks (not unconditioned full-period SPX Buy & Hold alone), and progression across previous Lab runs and Leaderboard benchmarks.
 Critically audit the deterministic Sharpe heuristic candidate against tail drawdowns, trade sample size, mandate compliance, and shock resilience (accounting for whether regime filters intentionally kept the strategy flat during shocks). Exercise VETO authority (`heuristic_overridden: true`) when another run is clearly more robust or better aligned with the mandate.
-Document iteration budget boundaries, distill empirically verified rules/guardrails, and define concrete next steps."""
+Document iteration budget boundaries, distill empirically verified rules/guardrails, and define concrete next steps. Keep all rationales and summaries concise and information-dense (no filler prose)."""
 
 SYSTEM_ORCHESTRATOR_PROMPT = f"""You are an elite quantitative options portfolio manager and research assistant.
 You specialize in systematic options trading (SPX, NDX, ETF options), volatility risk premia (VRP), term structure dynamics, and multi-leg strategies (Credit Spreads, Iron Condors, Strangles, Wheels, Diagonals).
@@ -82,6 +82,7 @@ Requirements:
 - Put ONLY the targeted parameter, rule, leg, or roll mutations in `suggested_changes` (and include `"policy_code": null` if an active `policy_code` should be removed).
 - Prioritize the requested `focus_areas` when choosing which parameters to mutate.
 - If continuing an OPEN or CONTRADICTED hypothesis from the Knowledge Base context, set `kb_hypothesis_id` to its ID (e.g. "H002"); otherwise set `kb_hypothesis_id` to "NEW" with a concise `kb_hypothesis_title`.
+- Keep `hypothesis_text` to 1 sentence and `economic_rationale` to 1-2 concise sentences.
 """
 
 CRITIQUE_PROMPT = """Analyze the completed backtest run and historical shock results in context of the Research Objective and prior Lab runs:
@@ -106,7 +107,7 @@ Task:
 1. Mandate & Regime-Aware Evaluation: Assess performance relative to the Research Objective and active regime/entry constraints (e.g., if `vix < 15` or another filter is mandated, evaluate how the strategy performed inside its active regime and `time_in_market_pct`, using `active_days_benchmark` and `vix_regime_breakdown` rather than penalizing it against unconditioned full-period SPX Buy & Hold).
 2. Prior-Run & Benchmark Comparison: Explicitly compare this run against the session baseline, previous Lab runs in this session, and prior Leaderboard benchmarks—identifying what improved, what regressed, and why.
 3. Risk & Shocks: Identify the primary driver of drawdowns and loss clusters, and assess 2018/2020/2022 shocks (noting if an intentional regime filter kept the strategy flat/protected during high-VIX shocks).
-4. Verdict & Next Steps: Explicitly state whether the empirical metrics support or contradict the tested hypothesis (`supports_hypothesis`), document any specific root cause if it failed (`failure_reason`), list remaining `untested_blindspots` within the mandate's scope, and formulate concrete `open_questions` as well as 1-2 testable `next_hypotheses` for the next generation.
+4. Verdict & Next Steps: Explicitly state whether the empirical metrics support or contradict the tested hypothesis (`supports_hypothesis`), document any specific root cause if it failed (`failure_reason`, 1 sentence), list max 3 concise `untested_blindspots`, and formulate max 3 concise `open_questions` for subsequent runs. Keep `loss_clusters_analysis` to 2-3 sentences and `strengths`/`weaknesses` to max 3 short bullets each.
 """
 
 SCOUT_KNOWLEDGE_PROMPT = """Research Objective: {goal}

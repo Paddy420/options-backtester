@@ -736,7 +736,6 @@ def run_autonomous_sweep(
                 loss_clusters_analysis="0 trades executed; stress testing and LLM critique skipped via fast-reject.",
                 untested_blindspots=["Relax entry filters or target_delta/DTE constraints to generate trade samples."],
                 open_questions=["Which entry constraint prevented trade execution?"],
-                next_hypotheses=[],
             )
         elif _is_cancelled():
             sharpe_val = metrics.get("sharpe_ratio", 0.0)
@@ -749,7 +748,6 @@ def run_autonomous_sweep(
                 loss_clusters_analysis="LLM critique skipped because the sweep was cancelled after backtest completion.",
                 untested_blindspots=[],
                 open_questions=[],
-                next_hypotheses=[],
             )
         else:
             if progress_callback:

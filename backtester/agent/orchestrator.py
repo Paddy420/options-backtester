@@ -55,6 +55,11 @@ from backtester.stress_tester import ShockStressTester
 logger = logging.getLogger(__name__)
 
 
+def _compact_json(obj: Any) -> str:
+    """Serializes prompt context to compact single-line JSON to minimize input tokens."""
+    return json.dumps(obj, separators=(",", ":"), default=str)
+
+
 class StrategyAgentOrchestrator:
     """
     Lightweight, native Python Orchestrator using Google Gemini API (`GEMINI_API_KEY`).
@@ -336,7 +341,7 @@ class StrategyAgentOrchestrator:
 
         prompt = f"""
 Current Strategy Configuration:
-{json.dumps(current_config, indent=2, default=str)}
+{_compact_json(current_config)}
 {leaderboard_section}
 {kb_section}
 Recent Conversation:
@@ -496,7 +501,7 @@ Return your response in clear markdown format.
 
         review_section = ""
         if session_review_obj:
-            review_section = f"\nSession Review Summary:\n{json.dumps(session_review_obj, indent=2, default=str)}\n"
+            review_section = f"\nSession Review Summary:\n{_compact_json(session_review_obj)}\n"
 
         prompt = f"""
 Lab Research Session ID: {session_id}
@@ -504,7 +509,7 @@ Strategy Archetype: {strat_slug}
 Original Research Goal: {goal_prompt}
 
 Executed Generations / Runs in this Lab Session:
-{json.dumps(compact_runs, indent=2, default=str)}
+{_compact_json(compact_runs)}
 {review_section}
 {leaderboard_section}
 {kb_section}
@@ -586,10 +591,10 @@ Return your response in clear markdown format.
         """
         prompt = HYPOTHESIS_GENERATION_PROMPT.format(
             goal=goal,
-            base_config=json.dumps(base_config or {}, default=str),
-            focus_areas=json.dumps(focus_areas or ["all"], default=str),
-            parent_hypothesis=json.dumps(parent_hypothesis or {}, default=str),
-            previous_metrics=json.dumps(previous_metrics or {}, default=str),
+            base_config=_compact_json(base_config or {}),
+            focus_areas=_compact_json(focus_areas or ["all"]),
+            parent_hypothesis=_compact_json(parent_hypothesis or {}),
+            previous_metrics=_compact_json(previous_metrics or {}),
         )
         if leaderboard_context:
             prompt += f"\n\nHistorical Benchmark Runs on Leaderboard (Top prior performers from Studio & Lab — learn from their setups and seek to beat them):\n{leaderboard_context}\n"
@@ -611,7 +616,7 @@ Return your response in clear markdown format.
                 }
                 for r in session_history
             ]
-            prompt += f"\nAll Runs in Current Session So Far:\n{json.dumps(compact_hist, indent=2, default=str)}\n"
+            prompt += f"\nAll Runs in Current Session So Far:\n{_compact_json(compact_hist)}\n"
 
         self.last_parse_error = None
         raw_resp = self._invoke_gemini(
@@ -650,7 +655,7 @@ Failed Policy Code:
 ```
 
 Hypothesis: {hypothesis.hypothesis_text}
-Base Config: {json.dumps(base_config, default=str)}
+Base Config: {_compact_json(base_config)}
 
 Fix ONLY the policy code so it passes PreFlightValidator (allowed modules: math, datetime, typing, polars, dataclasses, backtester.policies.base; must implement evaluate, calculate_contracts, or allow_entry; must handle empty option chains). Return a StrategySynthesis JSON with the fixed `policy_code`."""
         self.last_parse_error = None
@@ -685,10 +690,10 @@ Fix ONLY the policy code so it passes PreFlightValidator (allowed modules: math,
 {error_msg}
 
 Failing Configuration:
-{json.dumps(failed_cfg, indent=2, default=str)}
+{_compact_json(failed_cfg)}
 
 Hypothesis: {hypothesis.hypothesis_text}
-Suggested Changes: {json.dumps(hypothesis.suggested_changes, default=str)}
+Suggested Changes: {_compact_json(hypothesis.suggested_changes)}
 
 Return a StrategySynthesis JSON whose `config_overrides` fixes the validation error (e.g., valid RollRule fields or LegConfig target_delta/strike_offset mutual exclusion)."""
         self.last_parse_error = None
@@ -752,12 +757,12 @@ Return a StrategySynthesis JSON whose `config_overrides` fixes the validation er
 
         prompt = f"""
 Base Strategy Config:
-{json.dumps(base_config, indent=2, default=str)}
+{_compact_json(base_config)}
 
 Hypothesis to Implement:
 Text: {hypothesis.hypothesis_text}
 Rationale: {hypothesis.economic_rationale}
-Suggested Changes: {json.dumps(hypothesis.suggested_changes)}
+Suggested Changes: {_compact_json(hypothesis.suggested_changes)}
 
 Task:
 Translate the hypothesis into deterministic `config_overrides` and, only if declarative parameters/rules are insufficient, a valid Python `policy_code` class implementing `evaluate`, `calculate_contracts`, or `allow_entry`.
@@ -876,11 +881,11 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
 
         prompt = CRITIQUE_PROMPT.format(
             goal=goal or "Not specified (evaluate on general risk-adjusted merit).",
-            strategy_config_summary=json.dumps(cfg_summary, indent=2, default=str) if cfg_summary else "Not provided.",
+            strategy_config_summary=_compact_json(cfg_summary) if cfg_summary else "Not provided.",
             hypothesis=hypothesis,
-            metrics_summary=json.dumps(metrics, indent=2, default=str),
-            prior_runs_context=json.dumps(prior_ctx, indent=2, default=str) if prior_ctx else "No prior runs recorded yet.",
-            shock_summary=json.dumps(shock_results, indent=2, default=str),
+            metrics_summary=_compact_json(metrics),
+            prior_runs_context=_compact_json(prior_ctx) if prior_ctx else "No prior runs recorded yet.",
+            shock_summary=_compact_json(shock_results),
             loss_trades_summary="\n".join(loss_summary) if loss_summary else "No major losses.",
         )
         self.last_parse_error = None
@@ -907,7 +912,6 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
                 loss_clusters_analysis="Losses primarily observed during rapid market pullbacks.",
                 untested_blindspots=["High-volatility bear market stress regimes (2020/2022)"] if not shock_results else [],
                 open_questions=["Does combining an IV regime filter or delta roll improve tail resilience?"],
-                next_hypotheses=[],
             )
 
     @staticmethod
@@ -998,10 +1002,10 @@ Translate the hypothesis into deterministic `config_overrides` and, only if decl
 
         prompt = SESSION_REVIEW_PROMPT.format(
             goal=goal,
-            base_config=json.dumps(base_config or {}, default=str),
-            baseline_metrics=json.dumps(baseline_metrics or {}, default=str),
+            base_config=_compact_json(base_config or {}),
+            baseline_metrics=_compact_json(baseline_metrics or {}),
             leaderboard_context=leaderboard_context or "None recorded.",
-            session_history=json.dumps(compact_history, indent=2, default=str),
+            session_history=_compact_json(compact_history),
             candidate_id=cand_id if cand_id is not None else "None",
             candidate_sharpe=f"{cand_sharpe:.2f}" if cand_id is not None else "0.00",
             candidate_cagr=f"{cand_cagr:.2f}" if cand_id is not None else "0.00",

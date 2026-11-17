@@ -24,14 +24,13 @@ class StrategySynthesis(BaseModel):
 
 class StrategyCritique(BaseModel):
     verdict: str = Field(..., description="'PROMISING', 'NEUTRAL', or 'FAILED'")
-    strengths: List[str] = Field(default_factory=list, description="Observed strengths (e.g. high win rate, resilient in 2022)")
-    weaknesses: List[str] = Field(default_factory=list, description="Observed failure points (e.g. severe drawdown during March 2020)")
-    loss_clusters_analysis: str = Field(..., description="Analysis of trade loss patterns")
-    next_hypotheses: List[HypothesisProposal] = Field(default_factory=list, description="Refined hypotheses for subsequent iterations")
+    strengths: List[str] = Field(default_factory=list, description="Max 3 short bullets (<=15 words each) of observed strengths")
+    weaknesses: List[str] = Field(default_factory=list, description="Max 3 short bullets (<=15 words each) of observed failure points")
+    loss_clusters_analysis: str = Field(..., description="Concise 2-3 sentence analysis of trade loss patterns")
     supports_hypothesis: Optional[bool] = Field(None, description="True if empirical metrics support the hypothesis, False if contradicted")
-    failure_reason: Optional[str] = Field(None, description="Specific root cause if the hypothesis failed or proved to be a dead end")
-    untested_blindspots: List[str] = Field(default_factory=list, description="Untested regimes or parameter edge cases remaining")
-    open_questions: List[str] = Field(default_factory=list, description="Concrete open questions for subsequent runs/sessions")
+    failure_reason: Optional[str] = Field(None, description="1 concise sentence root cause if the hypothesis failed")
+    untested_blindspots: List[str] = Field(default_factory=list, description="Max 3 short bullets of untested regimes or edge cases")
+    open_questions: List[str] = Field(default_factory=list, description="Max 3 short bullets of concrete open questions for subsequent runs")
 
 class ValidatedInsight(BaseModel):
     insight_id: Optional[str] = Field(
@@ -57,17 +56,17 @@ class ValidatedInsight(BaseModel):
     supporting_runs_count: Optional[int] = Field(None, ge=0, description="Number of empirical runs backing this insight")
     tested_scope: str = Field("", description="Instrument and date range tested (e.g. 'SPX 2018-2024')")
     boundary_conditions: str = Field("", description="Regimes, parameter limits, or caveats where this holds")
-    body: str = Field("", description="Concise markdown explanation with empirical evidence")
+    body: str = Field("", description="Concise 2-4 sentence markdown explanation with key empirical metrics")
     description: Optional[str] = Field(None, description="Optional short summary fallback when body is omitted")
 
 class SessionReview(BaseModel):
     verified_best_run_id: Optional[int] = Field(None, description="Run ID of the strategy that represents the best risk-adjusted and robust setup")
     heuristic_candidate_id: Optional[int] = Field(None, description="Run ID suggested by deterministic Sharpe heuristic")
     heuristic_overridden: bool = Field(False, description="True if the agent vetoed the Sharpe heuristic in favor of robustness/tail risk")
-    best_run_rationale: str = Field(..., description="Detailed rationale comparing Sharpe, Drawdowns, Trade Count, and Stress resilience")
-    iteration_budget_exhaustion_analysis: str = Field(..., description="Analysis of what could and could not be tested due to iteration limits")
+    best_run_rationale: str = Field(..., description="Concise 3-4 sentence rationale comparing Sharpe, Drawdowns, Trade Count, and Stress resilience")
+    iteration_budget_exhaustion_analysis: str = Field(..., description="Concise 2-3 sentence summary of what was covered and what remains untested")
     validated_insights: List[ValidatedInsight] = Field(default_factory=list, description="Economically verified rules/guardrails")
-    untested_blindspots: List[str] = Field(default_factory=list, description="Remaining untested regimes or parameters")
-    open_questions: List[str] = Field(default_factory=list, description="Concrete open research questions for subsequent sessions")
-    next_recommended_hypotheses: List[str] = Field(default_factory=list, description="Concrete next steps for subsequent sweeps")
+    untested_blindspots: List[str] = Field(default_factory=list, description="Max 3 short bullets of remaining untested regimes or parameters")
+    open_questions: List[str] = Field(default_factory=list, description="Max 3 short bullets of concrete open research questions")
+    next_recommended_hypotheses: List[str] = Field(default_factory=list, description="Max 3 short bullets of concrete next steps for subsequent sweeps")
 

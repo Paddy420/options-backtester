@@ -73,8 +73,6 @@ def record_iteration_observation(
         )
 
     open_q = list(critique.open_questions or [])
-    if not open_q and critique.next_hypotheses:
-        open_q = [nh.hypothesis_text for nh in critique.next_hypotheses[:2]]
 
     blindspots = list(critique.untested_blindspots or [])
     if not blindspots and not shock_results:
