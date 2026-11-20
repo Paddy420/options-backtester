@@ -124,20 +124,30 @@ def parse_and_rewrite_rule(rule: str) -> tuple[str, str, dict]:
     rule = re.sub(r"(\d+),(\d+)", r"\1.\2", rule)
     
     # Find all indicators with optional spaces
-    indicators = {"sma_vix": [], "ema_vix": [], "sma": [], "ema": [], "atr": []}
+    indicators = {
+        "sma_vix3m": [],
+        "ema_vix3m": [],
+        "sma_vix": [],
+        "ema_vix": [],
+        "sma": [],
+        "ema": [],
+        "atr": [],
+    }
     
-    for ind in ["sma_vix", "ema_vix", "sma", "ema", "atr"]:
-        pattern = re.compile(rf"{ind}\s*\(\s*(\d+)\s*\)", re.IGNORECASE)
+    for ind in ["sma_vix3m", "ema_vix3m", "sma_vix", "ema_vix", "sma", "ema", "atr"]:
+        pattern = re.compile(rf"\b{ind}\s*\(\s*(\d+)\s*\)", re.IGNORECASE)
         for match in pattern.finditer(rule):
             period = int(match.group(1))
             if period not in indicators[ind]:
                 indicators[ind].append(period)
                 
-    # Normalize price/close aliases and VIX indicators (case-insensitive, whole words only)
+    # Normalize price/close aliases and VIX/VIX3M indicators (case-insensitive, whole words only)
     rule_clean = rule
     rule_clean = re.sub(r"\bprice\b", "underlying_last", rule_clean, flags=re.IGNORECASE)
     rule_clean = re.sub(r"\bclose\b", "underlying_last", rule_clean, flags=re.IGNORECASE)
     rule_clean = re.sub(r"\bvix\b", "vix", rule_clean, flags=re.IGNORECASE)
+    rule_clean = re.sub(r"\bvix3m\b", "vix3m", rule_clean, flags=re.IGNORECASE)
+    rule_clean = re.sub(r"\bvix_ratio\b", "vix_ratio", rule_clean, flags=re.IGNORECASE)
     rule_clean = re.sub(r"\biv_rank\b", "vix_rank", rule_clean, flags=re.IGNORECASE)
     rule_clean = re.sub(r"\bvix_rank\b", "vix_rank", rule_clean, flags=re.IGNORECASE)
     
@@ -145,7 +155,7 @@ def parse_and_rewrite_rule(rule: str) -> tuple[str, str, dict]:
     py_expr = rule_clean
     for ind, periods in indicators.items():
         for p in periods:
-            pattern = re.compile(rf"{ind}\s*\(\s*{p}\s*\)", re.IGNORECASE)
+            pattern = re.compile(rf"\b{ind}\s*\(\s*{p}\s*\)", re.IGNORECASE)
             py_expr = pattern.sub(f"{ind}_{p}", py_expr)
             
     # Validate AST safety and transform for Polars
@@ -160,7 +170,7 @@ def parse_and_rewrite_rule(rule: str) -> tuple[str, str, dict]:
         pl_expr_raw = re.sub(r"\bnot\b", "~", pl_expr_raw, flags=re.IGNORECASE)
         
     pl_expr = pl_expr_raw
-    cols_to_wrap = ["underlying_last", "vix", "vix_rank"]
+    cols_to_wrap = ["underlying_last", "vix", "vix3m", "vix_ratio", "vix_rank"]
     for ind, periods in indicators.items():
         for p in periods:
             cols_to_wrap.append(f"{ind}_{p}")

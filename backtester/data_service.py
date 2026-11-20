@@ -704,6 +704,7 @@ class DataService:
             "NDX": "^NDX",
             "RUT": "^RUT",
             "VIX": "^VIX",
+            "VIX3M": "^VIX3M",
             "RFR": "^IRX"
         }
         ticker = ticker_map.get(sym, sym)

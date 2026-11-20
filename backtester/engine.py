@@ -1630,10 +1630,14 @@ class BacktestEngine:
         underlying_last = None
         rfr = 0.0
         vix = None
+        vix3m = None
+        vix_ratio = None
         if hasattr(self, "indicator_lookup") and quote_date in self.indicator_lookup:
             underlying_last = self.indicator_lookup[quote_date].get("underlying_last")
             rfr = self.indicator_lookup[quote_date].get("rfr", 0.0)
             vix = self.indicator_lookup[quote_date].get("vix")
+            vix3m = self.indicator_lookup[quote_date].get("vix3m")
+            vix_ratio = self.indicator_lookup[quote_date].get("vix_ratio")
 
         self.daily_records.append({
             "date": quote_date,
@@ -1651,4 +1655,6 @@ class BacktestEngine:
             "underlying_last": underlying_last,
             "rfr": rfr,
             "vix": vix,
+            "vix3m": vix3m,
+            "vix_ratio": vix_ratio,
         })

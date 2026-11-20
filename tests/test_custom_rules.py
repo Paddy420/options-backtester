@@ -14,13 +14,13 @@ def test_rule_parser():
     pl_expr, py_expr, ind = parse_and_rewrite_rule("close > sma(50)")
     assert pl_expr == "pl.col('underlying_last') > pl.col('sma_50')"
     assert py_expr == "underlying_last > sma_50"
-    assert ind == {"sma_vix": [], "ema_vix": [], "sma": [50], "ema": [], "atr": []}
+    assert ind == {"sma_vix3m": [], "ema_vix3m": [], "sma_vix": [], "ema_vix": [], "sma": [50], "ema": [], "atr": []}
 
     # Test complex formula parsing
     pl_expr, py_expr, ind = parse_and_rewrite_rule("(price - ema(21)) / atr(14) > 1.5")
     assert pl_expr == "(pl.col('underlying_last') - pl.col('ema_21')) / pl.col('atr_14') > 1.5"
     assert py_expr == "(underlying_last - ema_21) / atr_14 > 1.5"
-    assert ind == {"sma_vix": [], "ema_vix": [], "sma": [], "ema": [21], "atr": [14]}
+    assert ind == {"sma_vix3m": [], "ema_vix3m": [], "sma_vix": [], "ema_vix": [], "sma": [], "ema": [21], "atr": [14]}
 
     # Test VIX parsing
     pl_expr, py_expr, ind = parse_and_rewrite_rule("VIX > 15")

@@ -254,7 +254,7 @@ class PreFlightValidator:
             "delta": [-0.28],
             "dte": [21.0]
         })
-        mock_market = {"vix": 18.5, "underlying_last": 4100.0}
+        mock_market = {"vix": 18.5, "vix3m": 20.5, "vix_ratio": 18.5 / 20.5, "underlying_last": 4100.0}
 
         # Test normal evaluation
         try:
@@ -290,7 +290,7 @@ class PreFlightValidator:
 
         portfolio = MockPortfolio()
         setup = {"risk_per_contract": 250.0}
-        market = {"vix": 22.0}
+        market = {"vix": 22.0, "vix3m": 24.0, "vix_ratio": 22.0 / 24.0}
 
         try:
             contracts = policy.calculate_contracts(portfolio, setup, market)
@@ -305,7 +305,7 @@ class PreFlightValidator:
     @classmethod
     def _smoke_test_filter_policy(cls, policy: Any) -> None:
         try:
-            allowed = policy.allow_entry(date(2023, 10, 13), {"vix": 20.0, "underlying_last": 4200.0})
+            allowed = policy.allow_entry(date(2023, 10, 13), {"vix": 20.0, "vix3m": 22.0, "vix_ratio": 20.0 / 22.0, "underlying_last": 4200.0})
         except PreFlightValidationError:
             raise
         except Exception as e:

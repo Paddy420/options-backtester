@@ -16,7 +16,7 @@ Custom Rules Guidelines (PREFER THIS for market & indicator filters):
 - Available variables and functions:
   - `price`, `close`, `underlying_last`: Underlying closing price.
   - `sma(N)`, `ema(N)`, `atr(N)`: Moving averages and Average True Range over N periods.
-  - `vix`, `vix_rank` / `iv_rank` (252-day percentile rank, 0.0 to 1.0).
+  - `vix`, `vix3m` (CBOE 3-Month Volatility Index), `vix_ratio` (`vix / vix3m`, `< 1.0` = Contango, `> 1.0` = Backwardation), `vix_rank` / `iv_rank` (252-day percentile rank, 0.0 to 1.0), plus `sma_vix(N)`, `ema_vix(N)`, `sma_vix3m(N)`, `ema_vix3m(N)`.
   - `delta`, `pnl`, `loss_pct`: For exit rules (e.g. `delta >= 0.30 and loss_pct > 20`).
 - Examples:
   - `custom_entry_rules`: ["(price - sma(200)) / atr(14) < 13", "vix < 25", "close > sma(50)"]

@@ -84,12 +84,15 @@ class SignalEngine:
         base_dir = os.path.dirname(os.path.dirname(self.index_file_path))
         vix_pq = os.path.join(base_dir, "VIX", "vix_index_history.parquet")
         vix_csv = os.path.join(base_dir, "VIX", "vix_index_history.csv")
+        vix3m_pq = os.path.join(base_dir, "VIX3M", "vix3m_index_history.parquet")
+        vix3m_csv = os.path.join(base_dir, "VIX3M", "vix3m_index_history.csv")
         rfr_pq = os.path.join(base_dir, "RFR", "rfr_index_history.parquet")
         rfr_csv = os.path.join(base_dir, "RFR", "rfr_index_history.csv")
         return (
             self.index_file_path,
             self._file_mtime(self.index_file_path),
             max(self._file_mtime(vix_pq), self._file_mtime(vix_csv)),
+            max(self._file_mtime(vix3m_pq), self._file_mtime(vix3m_csv)),
             max(self._file_mtime(rfr_pq), self._file_mtime(rfr_csv)),
         )
 
@@ -148,6 +151,63 @@ class SignalEngine:
                 logger.warning("VIX data found but no close/vix column identified.")
         except Exception as e:
             logger.warning(f"Failed to load separate VIX dataset: {e}")
+        return df
+
+    def _merge_vix3m_data(self, df: pl.DataFrame) -> pl.DataFrame:
+        """Loads VIX3M history from the sibling VIX3M directory and merges 'vix3m' onto `df`."""
+        try:
+            base_dir = os.path.dirname(os.path.dirname(self.index_file_path))
+            vix3m_parquet = os.path.join(base_dir, "VIX3M", "vix3m_index_history.parquet")
+            vix3m_csv = os.path.join(base_dir, "VIX3M", "vix3m_index_history.csv")
+
+            df_vix3m = None
+            if os.path.exists(vix3m_parquet):
+                df_vix3m = pl.read_parquet(vix3m_parquet)
+            elif os.path.exists(vix3m_csv):
+                df_vix3m = pl.read_csv(vix3m_csv)
+
+            if df_vix3m is None:
+                logger.info("No separate VIX3M dataset found. Rules referencing 'vix3m' may trigger auto-download.")
+                return df
+
+            vix3m_date_col = None
+            for col in ["quote_date", "date", "Date", "QUOTE_DATE"]:
+                if col in df_vix3m.columns:
+                    vix3m_date_col = col
+                    break
+            if vix3m_date_col and vix3m_date_col != "quote_date":
+                df_vix3m = df_vix3m.rename({vix3m_date_col: "quote_date"})
+
+            if df_vix3m.schema["quote_date"] not in (pl.Date,):
+                if df_vix3m.schema["quote_date"] in (pl.Utf8, pl.String):
+                    df_vix3m = df_vix3m.with_columns(
+                        pl.col("quote_date").str.strptime(pl.Date, "%Y-%m-%d", strict=False)
+                        .fill_null(pl.col("quote_date").str.strptime(pl.Date, "%Y%m%d", strict=False))
+                    )
+                else:
+                    df_vix3m = df_vix3m.with_columns(
+                        pl.col("quote_date").cast(pl.String).str.strptime(pl.Date, "%Y%m%d", strict=False)
+                    )
+
+            vix3m_col = None
+            for col in ["vix3m", "underlying_last", "Close", "close", "VIX3M"]:
+                if col in df_vix3m.columns:
+                    vix3m_col = col
+                    break
+            if vix3m_col:
+                df_vix3m = df_vix3m.select([
+                    pl.col("quote_date"),
+                    pl.col(vix3m_col).cast(pl.Float64).alias("vix3m")
+                ])
+                if "vix3m" in df.columns:
+                    df = df.drop("vix3m")
+                df = df.join(df_vix3m, on="quote_date", how="left")
+                df = df.with_columns(pl.col("vix3m").forward_fill().backward_fill())
+                logger.info("Successfully merged VIX3M data into index history.")
+            else:
+                logger.warning("VIX3M data found but no close/vix3m column identified.")
+        except Exception as e:
+            logger.warning(f"Failed to load separate VIX3M dataset: {e}")
         return df
 
     def _load_index_data(self) -> pl.DataFrame:
@@ -222,6 +282,7 @@ class SignalEngine:
             df = df.rename(rename_cols)
 
         df = self._merge_vix_data(df)
+        df = self._merge_vix3m_data(df)
 
         # Try loading RFR data separately
         try:
@@ -297,20 +358,33 @@ class SignalEngine:
         
         from backtester.rule_parser import parse_and_rewrite_rule
         
-        all_indicators = {"sma": set(), "ema": set(), "atr": set(), "sma_vix": set(), "ema_vix": set()}
+        all_indicators = {
+            "sma": set(),
+            "ema": set(),
+            "atr": set(),
+            "sma_vix": set(),
+            "ema_vix": set(),
+            "sma_vix3m": set(),
+            "ema_vix3m": set(),
+        }
         needs_vix = False
+        needs_vix3m = False
         for rule in rules:
             try:
                 if not rule.strip():
                     continue
                 pl_expr_str, _, indicators = parse_and_rewrite_rule(rule)
-                if "pl.col('vix')" in pl_expr_str or "pl.col('vix_rank')" in pl_expr_str:
+                if "pl.col('vix')" in pl_expr_str or "pl.col('vix_rank')" in pl_expr_str or "pl.col('vix_ratio')" in pl_expr_str:
                     needs_vix = True
+                if "pl.col('vix3m')" in pl_expr_str or "pl.col('vix_ratio')" in pl_expr_str:
+                    needs_vix3m = True
                 for key in all_indicators:
                     if key in indicators:
                         all_indicators[key].update(indicators[key])
                         if key in ("sma_vix", "ema_vix") and indicators[key]:
                             needs_vix = True
+                        if key in ("sma_vix3m", "ema_vix3m") and indicators[key]:
+                            needs_vix3m = True
             except Exception as e:
                 logger.error(f"Failed to parse rule '{rule}': {e}")
                 
@@ -431,6 +505,41 @@ class SignalEngine:
             # VIX EMAs
             for p in all_indicators.get("ema_vix", []):
                 with_cols.append(pl.col("vix").ewm_mean(span=p, adjust=False).alias(f"ema_vix_{p}"))
+
+        # VIX3M indicators & VIX/VIX3M term structure ratio
+        if needs_vix3m and "vix3m" not in df.columns:
+            logger.info("VIX3M requested in rules but 'vix3m' column is missing. Attempting automatic download from Yahoo Finance...")
+            try:
+                from backtester.data_service import DataService
+                data_dir = os.path.dirname(os.path.dirname(self.index_file_path))
+                ds = DataService(data_dir)
+                ds.download_index_from_yahoo(symbol="VIX3M", start_date="2010-01-01")
+                df = self._merge_vix3m_data(df)
+                self._cached_index_df = df.clone()
+                self.df_index = df
+            except Exception as auto_err:
+                logger.warning(f"Could not automatically download VIX3M data: {auto_err}")
+
+            if "vix3m" not in df.columns:
+                data_dir = os.path.dirname(os.path.dirname(self.index_file_path))
+                raise ValueError(
+                    f"VIX3M-Daten fehlen für Regelauswertung ({os.path.join(data_dir, 'VIX3M')}). "
+                    "Bitte lade 'VIX3M' im Data-Tab (Yahoo Finance) herunter."
+                )
+
+        if "vix3m" in df.columns:
+            for p in all_indicators.get("sma_vix3m", []):
+                with_cols.append(pl.col("vix3m").rolling_mean(window_size=p).alias(f"sma_vix3m_{p}"))
+            for p in all_indicators.get("ema_vix3m", []):
+                with_cols.append(pl.col("vix3m").ewm_mean(span=p, adjust=False).alias(f"ema_vix3m_{p}"))
+            if "vix" in df.columns:
+                vix_ratio_expr = (
+                    pl.when(pl.col("vix3m") > 0)
+                    .then(pl.col("vix") / pl.col("vix3m"))
+                    .otherwise(None)
+                    .alias("vix_ratio")
+                )
+                with_cols.append(vix_ratio_expr)
                 
         if with_cols:
             df = df.with_columns(with_cols)

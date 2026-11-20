@@ -4448,7 +4448,7 @@
 										</label>
 										<div class="flex flex-wrap items-center gap-1">
 											<span class="text-[10px] text-slate-500">Schnell einfügen:</span>
-											{#each ['vix < 25', 'vix >= 25', 'close > sma(200)', 'close < sma(200)'] as quickRule}
+											{#each ['vix < 25', 'vix >= 25', 'vix_ratio < 1.0', 'close > sma(200)', 'close < sma(200)'] as quickRule}
 												<button
 													type="button"
 													onclick={() => appendRegimeRule(quickRule)}
@@ -4952,13 +4952,13 @@
 										</div>
 										<div class="grid grid-cols-2 gap-x-3 gap-y-1 text-[10px]">
 											<div><code class="text-amber-300">price</code> / <code class="text-amber-300">close</code>: Schlusskurs Basiswert</div>
-											<div><code class="text-amber-300">vix</code>: CBOE VIX Indexwert</div>
+											<div><code class="text-amber-300">vix</code> / <code class="text-amber-300">vix3m</code>: CBOE VIX &amp; 3M-VIX</div>
 											<div><code class="text-emerald-300">sma(N)</code>: SMA über N Tage (z.B. <code class="text-emerald-300">sma(200)</code>)</div>
-											<div><code class="text-emerald-300">vix_rank</code> / <code class="text-emerald-300">iv_rank</code>: VIX 252d-Rang (0.0-1.0)</div>
+											<div><code class="text-emerald-300">vix_ratio</code>: VIX / VIX3M (&lt;1 Contango, &gt;1 Backwardation)</div>
 											<div><code class="text-emerald-300">ema(N)</code>: EMA über N Tage (z.B. <code class="text-emerald-300">ema(21)</code>)</div>
-											<div><code class="text-sky-300">delta</code>: Short-Leg Delta (Exits)</div>
+											<div><code class="text-emerald-300">vix_rank</code> / <code class="text-emerald-300">iv_rank</code>: VIX 252d-Rang (0.0-1.0)</div>
 											<div><code class="text-emerald-300">atr(N)</code>: ATR über N Tage (z.B. <code class="text-emerald-300">atr(14)</code>)</div>
-											<div><code class="text-rose-300">loss_pct</code>: Verlust in % Prämie (Exits)</div>
+											<div><code class="text-sky-300">delta</code> / <code class="text-rose-300">loss_pct</code>: Short-Delta &amp; Verlust % (Exits)</div>
 										</div>
 										<div class="pt-1.5 border-t border-slate-800/80 flex flex-wrap gap-1">
 											<span class="text-[9px] text-slate-400 mr-1 self-center">Schnell einfügen:</span>
@@ -4985,6 +4985,18 @@
 												class="rounded bg-slate-800 px-1.5 py-0.5 text-[9px] text-sky-300 hover:bg-slate-700"
 											>
 												+ VIX &lt; 25
+											</button>
+											<button
+												type="button"
+												onclick={() => {
+													const rule = 'vix_ratio < 1.0';
+													if (!customEntryRulesText.includes(rule)) {
+														customEntryRulesText = customEntryRulesText ? `${customEntryRulesText}\n${rule}` : rule;
+													}
+												}}
+												class="rounded bg-slate-800 px-1.5 py-0.5 text-[9px] text-sky-300 hover:bg-slate-700"
+											>
+												+ VIX/VIX3M &lt; 1.0
 											</button>
 											<button
 												type="button"

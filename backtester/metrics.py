@@ -496,7 +496,7 @@ def calculate_trade_metrics(closed_trades: List[Any]) -> Dict[str, Any]:
 def compact_daily_series(daily_records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """
     Converts full daily_records into a compact serializable list for SQLite regime caching:
-    d=date, eq=equity, u=underlying_last, v=vix, r=rfr, a=active_trades_count.
+    d=date, eq=equity, u=underlying_last, v=vix, v3=vix3m, r=rfr, a=active_trades_count.
     """
     out: List[Dict[str, Any]] = []
     for r in daily_records or []:
@@ -506,14 +506,18 @@ def compact_daily_series(daily_records: List[Dict[str, Any]]) -> List[Dict[str, 
         if u_val is None:
             u_val = r.get("underlying_price") or r.get("close")
         v_val = r.get("vix")
-        out.append({
+        v3_val = r.get("vix3m")
+        row_obj = {
             "d": d_str[:10],
             "eq": round(float(r.get("equity") or 0.0), 2),
             "u": round(float(u_val), 2) if u_val is not None else None,
             "v": round(float(v_val), 2) if v_val is not None else None,
             "r": round(float(r.get("rfr") or 0.0), 5),
             "a": int(r.get("active_trades_count") or 0),
-        })
+        }
+        if v3_val is not None:
+            row_obj["v3"] = round(float(v3_val), 2)
+        out.append(row_obj)
     return out
 
 
@@ -579,6 +583,8 @@ def evaluate_custom_regime_on_series(
     equities = np.array([float(r.get("eq") or 0.0) for r in daily_series], dtype=float)
     prices = np.array([float(r["u"]) if r.get("u") is not None else np.nan for r in daily_series], dtype=float)
     vix_arr = np.array([float(r["v"]) if r.get("v") is not None else np.nan for r in daily_series], dtype=float)
+    vix3m_arr = np.array([float(r["v3"]) if r.get("v3") is not None else np.nan for r in daily_series], dtype=float)
+    vix_ratio_arr = np.where((~np.isnan(vix_arr)) & (~np.isnan(vix3m_arr)) & (vix3m_arr > 0), vix_arr / vix3m_arr, np.nan)
     rfrs = np.array([float(r.get("r") or 0.0) for r in daily_series], dtype=float)
     active_flags = np.array([int(r.get("a") or 0) > 0 for r in daily_series], dtype=bool)
 
@@ -591,6 +597,10 @@ def evaluate_custom_regime_on_series(
         computed_ind[f"sma_vix_{w}"] = _rolling_sma(vix_arr, w)
     for w in indicators.get("ema_vix", []):
         computed_ind[f"ema_vix_{w}"] = _rolling_ema(vix_arr, w)
+    for w in indicators.get("sma_vix3m", []):
+        computed_ind[f"sma_vix3m_{w}"] = _rolling_sma(vix3m_arr, w)
+    for w in indicators.get("ema_vix3m", []):
+        computed_ind[f"ema_vix3m_{w}"] = _rolling_ema(vix3m_arr, w)
     for w in indicators.get("atr", []):
         # Approximate daily true range from close-to-close moves when OHLC is not stored
         tr = np.full(n, np.nan, dtype=float)
@@ -598,14 +608,24 @@ def evaluate_custom_regime_on_series(
             tr[1:] = np.abs(np.diff(prices))
         computed_ind[f"atr_{w}"] = _rolling_sma(tr, w)
 
+    import re as _re
+    uses_vix = bool(_re.search(r"\bvix\b", py_expr))
+    uses_vix3m = bool(_re.search(r"\bvix3m\b", py_expr))
+    uses_vix_ratio = bool(_re.search(r"\bvix_ratio\b", py_expr))
+    uses_underlying = bool(_re.search(r"\bunderlying_last\b", py_expr))
+
     safe_builtins = {"abs": abs, "min": min, "max": max, "round": round}
     day_mask = np.zeros(n, dtype=bool)
     for i in range(n):
         u_i = prices[i]
         v_i = vix_arr[i]
+        v3_i = vix3m_arr[i]
+        vr_i = vix_ratio_arr[i]
         env: Dict[str, Any] = {
             "underlying_last": None if np.isnan(u_i) else float(u_i),
             "vix": None if np.isnan(v_i) else float(v_i),
+            "vix3m": None if np.isnan(v3_i) else float(v3_i),
+            "vix_ratio": None if np.isnan(vr_i) else float(vr_i),
         }
         skip_day = False
         for k, arr in computed_ind.items():
@@ -616,7 +636,12 @@ def evaluate_custom_regime_on_series(
             env[k] = float(val)
         if skip_day:
             continue
-        if ("vix" in py_expr and env["vix"] is None) or ("underlying_last" in py_expr and env["underlying_last"] is None):
+        if (
+            (uses_vix and env["vix"] is None)
+            or (uses_vix3m and env["vix3m"] is None)
+            or (uses_vix_ratio and env["vix_ratio"] is None)
+            or (uses_underlying and env["underlying_last"] is None)
+        ):
             continue
         try:
             day_mask[i] = bool(eval(code_obj, {"__builtins__": safe_builtins}, env))
