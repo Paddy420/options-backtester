@@ -1,5 +1,6 @@
 import os
 import sys
+import math
 import argparse
 from datetime import datetime, date, timedelta
 import polars as pl
@@ -542,7 +543,7 @@ def main():
             os.makedirs(os.path.dirname(index_file), exist_ok=True)
             if os.path.exists(index_file):
                 existing_idx = pl.read_parquet(index_file)
-                combined_idx = pl.concat([existing_idx, index_df]).unique(subset=["quote_date"]).sort("quote_date")
+                combined_idx = pl.concat([existing_idx, index_df], how="diagonal_relaxed").unique(subset=["quote_date"], keep="last").sort("quote_date")
             else:
                 combined_idx = index_df
             combined_idx.write_parquet(index_file)
