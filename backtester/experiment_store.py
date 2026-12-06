@@ -978,10 +978,12 @@ class ExperimentStore:
         end_date: Optional[str] = None,
         min_days: Optional[int] = 0
     ) -> List[Dict[str, Any]]:
-        valid_metrics = {"sharpe_ratio", "sortino_ratio", "cagr", "total_return_pct", "win_rate", "max_drawdown_pct"}
+        valid_metrics = {"sharpe_ratio", "sortino_ratio", "cagr", "total_return_pct", "win_rate", "max_drawdown_pct", "created_at"}
         sort_col = metric if metric in valid_metrics else "sharpe_ratio"
         if sort_col == "max_drawdown_pct":
             order_clause = "CASE WHEN COALESCE(r.total_trades, 0) > 0 THEN 0 ELSE 1 END ASC, ABS(r.max_drawdown_pct) ASC NULLS LAST"
+        elif sort_col == "created_at":
+            order_clause = "r.id DESC"
         else:
             order_clause = f"r.{sort_col} DESC NULLS LAST"
 

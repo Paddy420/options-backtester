@@ -2697,7 +2697,7 @@
 	let isLeaderboardLoading = $state(false);
 	let mobileLeaderboardFiltersOpen = $state(false);
 	let selectedSort = $state('sharpe_ratio');
-	let leaderboardSource = $state<'all' | 'lab' | 'studio'>('all');
+	let leaderboardSource = $state<'all' | 'lab' | 'external' | 'studio'>('all');
 	let leaderboardBestOnly = $state(false);
 	let leaderboardLimit = $state(50);
 	let leaderboardStrategy = $state('all');
@@ -3541,7 +3541,7 @@
 		}
 	}
 
-	function viewInLeaderboard(sourceFilter: 'all' | 'lab' | 'studio' = 'lab') {
+	function viewInLeaderboard(sourceFilter: 'all' | 'lab' | 'external' | 'studio' = 'lab') {
 		leaderboardSource = sourceFilter;
 		switchTab('experiments');
 	}
@@ -7556,7 +7556,7 @@
 								<BarChart3 class="h-4 w-4 text-sky-400" />
 								<span>Strategie-Leaderboard (Alle Runs & Backtest-Ergebnisse)</span>
 							</h2>
-							<p class="text-xs text-slate-400">Alle im Labor sowie manuell im Studio durchgeführten Backtest-Runs & Strategie-Setups</p>
+							<p class="text-xs text-slate-400">Alle im Labor, über externe Agents sowie manuell im Studio durchgeführten Backtest-Runs & Strategie-Setups</p>
 						</div>
 
 						<div class="flex flex-wrap items-center gap-2 sm:gap-2.5 w-full md:w-auto">
@@ -7576,6 +7576,14 @@
 								>
 									<Sparkles class="h-3 w-3" />
 									<span>Labor</span>
+								</button>
+								<button
+									type="button"
+									onclick={() => { leaderboardSource = 'external'; loadTopExperiments(); }}
+									class="flex items-center gap-1 rounded-md px-2.5 py-1.5 sm:py-1 text-xs font-medium transition {leaderboardSource === 'external' ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'}"
+								>
+									<Bot class="h-3 w-3" />
+									<span>Agent</span>
 								</button>
 								<button
 									type="button"
@@ -7635,6 +7643,7 @@
 									<option value="max_drawdown_pct">Niedrigster MaxDD</option>
 									<option value="win_rate">Win Rate (%)</option>
 									<option value="total_return_pct">Total Return (%)</option>
+									<option value="created_at">Neueste zuerst</option>
 								</select>
 							</div>
 
@@ -8442,7 +8451,18 @@
 											<span>Run #{exp.run_id}</span>
 										</label>
 									{/if}
-									{#if exp.source === 'LAB' || (exp.session_id && exp.session_id !== 'studio_manual')}
+									{#if exp.source === 'EXTERNAL' || exp.session_id?.startsWith('ext_')}
+										<span class="inline-flex items-center gap-1 rounded bg-emerald-500/20 px-2 py-0.5 text-[10px] font-bold text-emerald-300 border border-emerald-500/30">
+											<Bot class="h-2.5 w-2.5 text-emerald-400" />
+											<span>Agent</span>
+										</span>
+										{#if exp.is_best_in_session}
+											<span class="inline-flex items-center gap-1 text-[10px] font-bold text-amber-400">
+												<Trophy class="h-2.5 w-2.5" />
+												<span>Bester</span>
+											</span>
+										{/if}
+									{:else if exp.source === 'LAB' || (exp.session_id && exp.session_id !== 'studio_manual')}
 										<span class="inline-flex items-center gap-1 rounded bg-purple-500/20 px-2 py-0.5 text-[10px] font-bold text-purple-300 border border-purple-500/30">
 											<Sparkles class="h-2.5 w-2.5 text-purple-400" />
 											<span>Labor Gen {exp.generation}</span>
@@ -8663,7 +8683,20 @@
 											Run #{exp.run_id}
 										</span>
 									{/if}
-									{#if exp.source === 'LAB' || (exp.session_id && exp.session_id !== 'studio_manual')}
+									{#if exp.source === 'EXTERNAL' || exp.session_id?.startsWith('ext_')}
+												<div class="flex items-center gap-1.5">
+													<span class="inline-flex items-center gap-1 rounded bg-emerald-500/20 px-2 py-0.5 text-[10px] font-bold text-emerald-300 border border-emerald-500/30">
+														<Bot class="h-2.5 w-2.5 text-emerald-400" />
+														<span>Agent</span>
+													</span>
+													{#if exp.is_best_in_session}
+														<span class="inline-flex items-center gap-1 text-[9px] font-bold text-amber-400">
+															<Trophy class="h-2.5 w-2.5" />
+															<span>Bester Run</span>
+														</span>
+													{/if}
+												</div>
+											{:else if exp.source === 'LAB' || (exp.session_id && exp.session_id !== 'studio_manual')}
 												<div class="flex items-center gap-1.5">
 													<span class="inline-flex items-center gap-1 rounded bg-purple-500/20 px-2 py-0.5 text-[10px] font-bold text-purple-300 border border-purple-500/30">
 														<Sparkles class="h-2.5 w-2.5 text-purple-400" />
