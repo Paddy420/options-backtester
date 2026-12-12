@@ -88,9 +88,9 @@ class DeltaTriggerRollPolicy:
         chain: pl.DataFrame,
         market_data: dict
     ) -> List[OrderAction]:
-        # Find short leg delta
+        # Find short option leg delta (skip UNDERLYING legs whose delta is always 1.0)
         for leg in trade.legs:
-            if leg.action == "SELL":
+            if leg.action == "SELL" and getattr(leg, "option_type", "P") != "UNDERLYING":
                 current_delta = abs(leg.delta)
                 if current_delta >= self.trigger_delta:
                     return [RollTradeAction(
@@ -129,6 +129,8 @@ class DteTriggerRollPolicy:
         chain: pl.DataFrame,
         market_data: dict
     ) -> List[OrderAction]:
+        if not getattr(trade, "has_option_legs", True):
+            return []
         if trade.get_dte(quote_date) <= self.trigger_dte:
             return [RollTradeAction(
                 action_type=self.roll_action,
@@ -156,6 +158,7 @@ class CompositeAdjustmentPolicy:
     ) -> List[OrderAction]:
         for policy in self.policies:
             actions = policy.evaluate(trade, quote_date, chain, market_data)
-            if actions:
-                return actions
+            actionable = [a for a in (actions or []) if not isinstance(a, DoNothingAction)]
+            if actionable:
+                return actionable
         return []

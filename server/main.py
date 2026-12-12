@@ -122,7 +122,10 @@ def health():
         "agent_last_error": getattr(orchestrator, "last_api_error", None),
     }
 
-def _hydrate_sub_strategies(cfg_dict: Dict[str, Any]) -> bool:
+def _hydrate_sub_strategies(
+    cfg_dict: Dict[str, Any],
+    explicit_fields_by_sub: Optional[List[set]] = None,
+) -> bool:
     """Hydrates sub_strategies with missing legs from referenced source_run_id templates."""
     if not isinstance(cfg_dict, dict):
         return False
@@ -135,28 +138,35 @@ def _hydrate_sub_strategies(cfg_dict: Dict[str, Any]) -> bool:
         if not isinstance(s, dict):
             continue
         src_id = s.get("source_run_id")
+        explicit = (
+            explicit_fields_by_sub[idx]
+            if (explicit_fields_by_sub is not None and idx < len(explicit_fields_by_sub))
+            else None
+        )
         if src_id and not s.get("legs"):
             src_cfg = store.get_run_config_by_id(int(src_id))
             if src_cfg and src_cfg.get("legs"):
-                s["legs"] = src_cfg["legs"]
-                if not s.get("entry_filters") or s["entry_filters"] == {}:
-                    s["entry_filters"] = src_cfg.get("entry_filters", {})
-                if not s.get("exit_rules") or s["exit_rules"] == {}:
-                    s["exit_rules"] = src_cfg.get("exit_rules", {})
-                if not s.get("roll_rules"):
-                    s["roll_rules"] = src_cfg.get("roll_rules", [])
-                if s.get("sizing_mode") is None and src_cfg.get("sizing_mode"):
+                s["legs"] = copy.deepcopy(src_cfg["legs"])
+                if (explicit is not None and "entry_filters" not in explicit) or not s.get("entry_filters") or s["entry_filters"] == {}:
+                    s["entry_filters"] = copy.deepcopy(src_cfg.get("entry_filters", {}))
+                if (explicit is not None and "exit_rules" not in explicit) or not s.get("exit_rules") or s["exit_rules"] == {}:
+                    s["exit_rules"] = copy.deepcopy(src_cfg.get("exit_rules", {}))
+                if (explicit is not None and "roll_rules" not in explicit) or not s.get("roll_rules"):
+                    s["roll_rules"] = copy.deepcopy(src_cfg.get("roll_rules", []))
+                if ((explicit is not None and "sizing_mode" not in explicit) or s.get("sizing_mode") is None) and src_cfg.get("sizing_mode"):
                     s["sizing_mode"] = src_cfg["sizing_mode"]
-                if s.get("risk_pct") is None and src_cfg.get("risk_pct") is not None:
+                if ((explicit is not None and "risk_pct" not in explicit) or s.get("risk_pct") is None) and src_cfg.get("risk_pct") is not None:
                     s["risk_pct"] = src_cfg["risk_pct"]
-                if not s.get("policy_code") and src_cfg.get("policy_code"):
+                if ((explicit is not None and "fixed_contracts" not in explicit) or s.get("fixed_contracts") is None) and src_cfg.get("fixed_contracts") is not None:
+                    s["fixed_contracts"] = src_cfg["fixed_contracts"]
+                if ((explicit is not None and "policy_code" not in explicit) or not s.get("policy_code")) and src_cfg.get("policy_code"):
                     s["policy_code"] = src_cfg["policy_code"]
                 if s.get("name") in (None, "", f"Strategie {idx + 1}", f"Strategy {idx + 1}") and src_cfg.get("strategy_name"):
                     s["name"] = src_cfg["strategy_name"]
                 changed = True
 
     if not cfg_dict.get("legs") and raw_subs and isinstance(raw_subs[0], dict) and raw_subs[0].get("legs"):
-        cfg_dict["legs"] = raw_subs[0]["legs"]
+        cfg_dict["legs"] = copy.deepcopy(raw_subs[0]["legs"])
         changed = True
     return changed
 
@@ -168,6 +178,7 @@ def _prepare_backtest_config(config: BacktestConfig) -> BacktestConfig:
         config.options_dir,
         repo_root=REPO_ROOT,
     )
+    explicit_fields_by_sub = [set(s.model_fields_set) for s in (config.sub_strategies or [])]
     cfg_dict = config.model_dump()
     changed = False
     if idx_path != config.index_file_path or opt_dir != config.options_dir:
@@ -175,7 +186,7 @@ def _prepare_backtest_config(config: BacktestConfig) -> BacktestConfig:
         cfg_dict["options_dir"] = opt_dir
         changed = True
 
-    if _hydrate_sub_strategies(cfg_dict):
+    if _hydrate_sub_strategies(cfg_dict, explicit_fields_by_sub=explicit_fields_by_sub):
         changed = True
 
     if changed:
@@ -199,14 +210,18 @@ def _serialize_leg_summary(leg: Any) -> Dict[str, Any]:
     contracts = getattr(leg, "contracts", 1)
     contracts_int = int(contracts) if isinstance(contracts, (int, float)) else 1
     action = str(getattr(leg, "action", ""))
+    option_type = str(getattr(leg, "option_type", ""))
     leg_pnl = 0.0
     if exit_px is not None:
-        mult = 100.0 * contracts_int
+        unit_mult = getattr(leg, "multiplier", None)
+        if unit_mult is None:
+            unit_mult = 1.0 if option_type.upper() == "UNDERLYING" else 100.0
+        mult = float(unit_mult) * contracts_int
         leg_pnl = ((exit_px - entry_px) if action == "BUY" else (entry_px - exit_px)) * mult
 
     return {
         "action": action,
-        "option_type": str(getattr(leg, "option_type", "")),
+        "option_type": option_type,
         "strike": _safe_round(getattr(leg, "strike", None), 2, 0.0) or 0.0,
         "expire_date": str(getattr(leg, "expire_date", "")),
         "entry_price": entry_px,
@@ -261,6 +276,8 @@ def _build_default_hypothesis_summary(config: BacktestConfig) -> tuple[str, str]
         symbol = parts[-1].upper() if parts else "SPX"
 
     def _format_leg(l):
+        if str(getattr(l, "option_type", "")).upper() == "UNDERLYING":
+            return f"{l.action} UNDERLYING"
         if l.strike_offset is not None:
             try:
                 offset_val = int(l.strike_offset) if float(l.strike_offset).is_integer() else l.strike_offset

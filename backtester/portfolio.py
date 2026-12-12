@@ -260,11 +260,46 @@ def calculate_legs_margin(legs: List[Leg], margin_mode: str, spot_price: float) 
                         broken_wing_excess = max(0.0, upper_wing - lower_wing)
                     margin += max(0.0, net_debit + broken_wing_excess) * 100.0 * b_qty
 
-    # 1. Same-expiration vertical spreads, grouped by expiration for Iron Condor pairing
-    verticals_by_exp: dict[date, dict[str, List[Tuple[float, int]]]] = {}
+    # 0b. Same-expiration 3-Leg Short Butterfly netting (-1 K_low, +2 K_mid, -1 K_high)
+    # Worst-case payoff is bounded by max(lower_wing, upper_wing) * 100 (not lower_wing + upper_wing)
+    for opt_type in ("C", "P"):
+        exp_dates = sorted({l[0].expire_date for l in longs if l[0].option_type == opt_type and l[1] >= 2})
+        for exp in exp_dates:
+            exp_longs_mid = sorted(
+                [l for l in longs if l[0].option_type == opt_type and l[0].expire_date == exp and l[1] >= 2],
+                key=lambda x: x[0].strike,
+            )
+            for m_item in exp_longs_mid:
+                m_leg = m_item[0]
+                while m_item[1] >= 2:
+                    low_cands = sorted(
+                        [s for s in shorts if s[0].option_type == opt_type and s[0].expire_date == exp and s[1] > 0 and s[0].strike < m_leg.strike],
+                        key=lambda x: x[0].strike,
+                        reverse=True,
+                    )
+                    high_cands = sorted(
+                        [s for s in shorts if s[0].option_type == opt_type and s[0].expire_date == exp and s[1] > 0 and s[0].strike > m_leg.strike],
+                        key=lambda x: x[0].strike,
+                    )
+                    if not low_cands or not high_cands:
+                        break
+                    low_item, high_item = low_cands[0], high_cands[0]
+                    b_qty = min(low_item[1], m_item[1] // 2, high_item[1])
+                    if b_qty <= 0:
+                        break
+                    low_item[1] -= b_qty
+                    m_item[1] -= 2 * b_qty
+                    high_item[1] -= b_qty
+
+                    upper_wing = high_item[0].strike - m_leg.strike
+                    lower_wing = m_leg.strike - low_item[0].strike
+                    margin += max(lower_wing, upper_wing) * 100.0 * b_qty
+
+    # 1. Same-expiration vertical spreads (distinguishing Credit vs. Debit spreads)
+    credit_verticals_by_exp: dict[date, dict[str, List[Tuple[float, int]]]] = {}
     for opt_type in ("C", "P"):
         # Group by expiration and match sorted by strike to pair spreads deterministically
-        exp_dates = sorted({s[0].expire_date for s in shorts if s[0].option_type == opt_type})
+        exp_dates = sorted({s[0].expire_date for s in shorts if s[0].option_type == opt_type and s[1] > 0})
         for exp in exp_dates:
             exp_shorts = sorted(
                 [s for s in shorts if s[0].option_type == opt_type and s[0].expire_date == exp and s[1] > 0],
@@ -284,13 +319,23 @@ def calculate_legs_margin(legs: List[Leg], margin_mode: str, spot_price: float) 
                     matched = min(s_item[1], l_item[1])
                     s_item[1] -= matched
                     l_item[1] -= matched
-                    width = abs(l_item[0].strike - s_item[0].strike)
-                    verticals_by_exp.setdefault(exp, {"C": [], "P": []})[opt_type].append((width, matched))
+                    s_leg, l_leg = s_item[0], l_item[0]
+                    is_credit_spread = (
+                        (opt_type == "P" and s_leg.strike > l_leg.strike)
+                        or (opt_type == "C" and s_leg.strike < l_leg.strike)
+                    )
+                    if is_credit_spread:
+                        width = abs(l_leg.strike - s_leg.strike)
+                        credit_verticals_by_exp.setdefault(exp, {"C": [], "P": []})[opt_type].append((width, matched))
+                    else:
+                        # Debit vertical spread: max risk is the net debit paid (not full strike width)
+                        debit_val = max(0.0, _leg_price(l_leg) - _leg_price(s_leg))
+                        margin += debit_val * 100.0 * matched
                     if l_item[1] == 0:
                         li += 1
 
-    # Pair Put & Call verticals on the same expiration into Iron Condors
-    for exp, sides in verticals_by_exp.items():
+    # Pair Put & Call CREDIT verticals on the same expiration into Iron Condors
+    for exp, sides in credit_verticals_by_exp.items():
         puts = sorted(sides["P"], key=lambda x: x[0], reverse=True)
         calls = sorted(sides["C"], key=lambda x: x[0], reverse=True)
         p_rem = [[w, c] for w, c in puts]
@@ -587,7 +632,13 @@ class Trade:
 
         return False
 
-    def close_trade(self, quote_date: date, slippage: float, reason: Optional[str] = None) -> float:
+    def close_trade(
+        self,
+        quote_date: date,
+        slippage: float,
+        reason: Optional[str] = None,
+        per_leg_slippage: Optional[List[float]] = None,
+    ) -> float:
         """
         Closes the trade at the current price, adjusting for slippage.
         Returns the net cash inflow/outflow from closing the position.
@@ -598,14 +649,19 @@ class Trade:
             self.exit_reason = reason
 
         closing_cash_flow = 0.0
-        for leg in self.legs:
+        for idx, leg in enumerate(self.legs):
+            leg_slip = (
+                per_leg_slippage[idx]
+                if (per_leg_slippage is not None and idx < len(per_leg_slippage))
+                else slippage
+            )
             # Slippage adjustment on exit:
             # BUY leg (closing is selling): exit_price = current_price - slippage
             # SELL leg (closing is buying back): exit_price = current_price + slippage
             if leg.action == "BUY":
-                leg.exit_price = max(0.0, leg.current_price - slippage)
+                leg.exit_price = max(0.0, leg.current_price - leg_slip)
             else:
-                leg.exit_price = max(0.0, leg.current_price + slippage)
+                leg.exit_price = max(0.0, leg.current_price + leg_slip)
             leg.current_price = leg.exit_price
                 
             closing_cash_flow += leg.get_exit_value()
@@ -750,12 +806,19 @@ class Portfolio:
         self.active_trades.append(trade)
         return trade
 
-    def exit_trade(self, trade: Trade, quote_date: date, slippage: float, reason: Optional[str] = None) -> None:
+    def exit_trade(
+        self,
+        trade: Trade,
+        quote_date: date,
+        slippage: float,
+        reason: Optional[str] = None,
+        per_leg_slippage: Optional[List[float]] = None,
+    ) -> None:
         if trade not in self.active_trades:
             return
             
         # Close position and get the liquidating cash flow
-        closing_cash_flow = trade.close_trade(quote_date, slippage, reason)
+        closing_cash_flow = trade.close_trade(quote_date, slippage, reason, per_leg_slippage=per_leg_slippage)
         
         # Cash is adjusted by the liquidating value:
         # e.g., if we close short leg (cash outflow), we pay. If we close long leg (cash inflow), we receive.
