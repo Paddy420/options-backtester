@@ -98,6 +98,42 @@ class RollRule(BaseModel):
             raise ValueError(f"trigger_value must be specified for trigger_event '{self.trigger_event}'.")
         return self
 
+class RebalanceConfig(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    enabled: bool = Field(False, description="Enable portfolio / position-sizing rebalancing (opt-in, disabled by default)")
+    trigger_mode: Literal["CALENDAR", "DRIFT", "CALENDAR_OR_DRIFT"] = Field(
+        "CALENDAR",
+        description="Trigger mode: CALENDAR (scheduled, optionally gated by drift band), DRIFT (immediate when relative drift >= threshold), CALENDAR_OR_DRIFT (either)",
+    )
+    frequency: Literal["WEEKLY", "MONTHLY", "QUARTERLY", "YEARLY"] = Field(
+        "MONTHLY",
+        description="Calendar rebalance frequency when trigger_mode is CALENDAR or CALENDAR_OR_DRIFT",
+    )
+    drift_threshold_pct: Optional[float] = Field(
+        None,
+        ge=0.0,
+        le=1.0,
+        description="Relative drift threshold vs. target allocation (e.g., 0.10 = ±10% relative to target). Required for DRIFT / CALENDAR_OR_DRIFT; optional band filter for CALENDAR.",
+    )
+    scale_open_options: bool = Field(
+        False,
+        description="Whether to actively scale (partial close / add-on) already-open option trades during rebalance. UNDERLYING positions are always actively rebalanced.",
+    )
+    min_dte_for_scale_up: int = Field(
+        7,
+        ge=0,
+        description="Minimum remaining DTE required to scale UP an open option trade (0 = no limit). Scaling DOWN is always allowed.",
+    )
+
+    @model_validator(mode="after")
+    def validate_rebalance(self) -> 'RebalanceConfig':
+        if self.enabled and self.trigger_mode in ("DRIFT", "CALENDAR_OR_DRIFT"):
+            if self.drift_threshold_pct is None or self.drift_threshold_pct <= 0.0:
+                raise ValueError("drift_threshold_pct (> 0) must be specified when trigger_mode is 'DRIFT' or 'CALENDAR_OR_DRIFT'.")
+        return self
+
+
 class SubStrategyConfig(BaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
 
@@ -108,6 +144,7 @@ class SubStrategyConfig(BaseModel):
     max_margin_usage_pct: Optional[float] = Field(None, ge=0.0, description="Optional sub-strategy margin cap relative to allocated capital")
     activation_rules: List[str] = Field(default_factory=list, description="Regime/market rules required for this sub-strategy to be active (empty = always active)")
     force_exit_on_deactivate: bool = Field(False, description="Whether to immediately close open trades of this sub-strategy when activation_rules evaluate to False")
+    scale_open_options: Optional[bool] = Field(None, description="Optional per-sub-strategy override for actively scaling open option trades during rebalance")
     legs: List[LegConfig] = Field(default_factory=list, description="Strategy option legs")
     entry_filters: EntryFilters = Field(default_factory=EntryFilters)
     exit_rules: ExitRules = Field(default_factory=ExitRules)
@@ -147,6 +184,7 @@ class BacktestConfig(BaseModel):
     policy_code: Optional[str] = Field(None, description="Optional custom Python policy code validated by PreFlightValidator")
     close_open_trades_on_end: bool = Field(False, description="Whether to automatically exit active trades at the end of the simulation period")
     sub_strategies: List[SubStrategyConfig] = Field(default_factory=list, description="Optional list of sub-strategies for composite portfolio execution")
+    rebalance: Optional[RebalanceConfig] = Field(None, description="Optional portfolio & position-sizing rebalancing configuration (disabled by default)")
 
     @model_validator(mode="after")
     def validate_legs(self) -> 'BacktestConfig':
@@ -273,14 +311,17 @@ def compute_config_hash(cfg: Any) -> str:
         s_dict = s if isinstance(s, dict) else (s.model_dump() if hasattr(s, "model_dump") else dict(s))
         s_unit = _canonicalize_strategy_unit(s_dict)
         act_rules = sorted([str(r).strip() for r in (s_dict.get("activation_rules") or []) if str(r).strip()])
-        canon_subs.append({
+        sub_canon = {
             "id": str(s_dict.get("id") or f"sub_{idx+1}"),
             "allocation_pct": round(float(s_dict.get("allocation_pct", 1.0)), 4),
             "max_margin_usage_pct": round(float(s_dict["max_margin_usage_pct"]), 4) if s_dict.get("max_margin_usage_pct") is not None else None,
             "activation_rules": act_rules,
             "force_exit_on_deactivate": bool(s_dict.get("force_exit_on_deactivate", False)),
             **s_unit,
-        })
+        }
+        if s_dict.get("scale_open_options") is not None:
+            sub_canon["scale_open_options"] = bool(s_dict["scale_open_options"])
+        canon_subs.append(sub_canon)
 
     is_composite = (
         len(canon_subs) > 1
@@ -308,6 +349,19 @@ def compute_config_hash(cfg: Any) -> str:
     }
     if is_composite:
         canonical["sub_strategies"] = canon_subs
+
+    reb = cfg_dict.get("rebalance")
+    if reb is not None:
+        reb_dict = reb if isinstance(reb, dict) else (reb.model_dump() if hasattr(reb, "model_dump") else dict(reb))
+        if bool(reb_dict.get("enabled", False)):
+            canonical["rebalance"] = {
+                "enabled": True,
+                "trigger_mode": str(reb_dict.get("trigger_mode", "CALENDAR")).upper(),
+                "frequency": str(reb_dict.get("frequency", "MONTHLY")).upper(),
+                "drift_threshold_pct": round(float(reb_dict["drift_threshold_pct"]), 4) if reb_dict.get("drift_threshold_pct") is not None else None,
+                "scale_open_options": bool(reb_dict.get("scale_open_options", False)),
+                "min_dte_for_scale_up": int(reb_dict.get("min_dte_for_scale_up", 7)),
+            }
 
     encoded = json.dumps(canonical, sort_keys=True, ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()[:16]

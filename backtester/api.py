@@ -124,12 +124,20 @@ def execute_backtest_with_metrics(
     )
     t_metrics = calculate_trade_metrics(closed_trades)
     sub_metrics = _compute_sub_strategy_metrics(engine, closed_trades)
+    reb_summary = engine.get_rebalance_summary() if hasattr(engine, "get_rebalance_summary") else None
+    reb_events = [
+        {**ev, "date": str(ev["date"])}
+        for ev in getattr(engine, "rebalance_events", [])
+    ]
     metrics = {
         **p_metrics,
         **t_metrics,
         "execution_time_seconds": execution_time,
         "sub_strategy_metrics": sub_metrics,
     }
+    if reb_summary is not None:
+        metrics["rebalance_summary"] = reb_summary
+        metrics["rebalance_events"] = reb_events
     if "cagr" not in metrics and "annualized_return_pct" in metrics:
         metrics["cagr"] = metrics["annualized_return_pct"]
     if "win_rate" not in metrics:
@@ -213,12 +221,43 @@ class TradeMetrics(BaseModel):
     profit_factor: float
     average_hold_days: float
 
+class RebalanceEvent(BaseModel):
+    date: date
+    trigger: str
+    strategy_id: str
+    strategy_name: str
+    trade_id: str
+    asset_type: str
+    action: str
+    units_before: int
+    units_after: int
+    delta_units: int
+    realized_pnl: float
+    cash_flow: float
+    slippage_cost: float
+    turnover: float
+    drift_before_pct: float
+    drift_after_pct: float
+
+
+class RebalanceSummary(BaseModel):
+    total_events: int
+    rebalance_days: int
+    trim_count: int
+    top_up_count: int
+    total_turnover: float
+    total_slippage_cost: float
+    total_realized_pnl: float
+
+
 class BacktestResult(BaseModel):
     metrics: PortfolioMetrics
     trade_metrics: TradeMetrics
     daily_records: List[DailyRecord]
     trades: List[TradeResult]
     sub_strategy_metrics: Optional[Dict[str, Dict[str, Any]]] = None
+    rebalance_events: List[RebalanceEvent] = Field(default_factory=list)
+    rebalance_summary: Optional[RebalanceSummary] = None
 
 # --- API Service Function ---
 
@@ -287,10 +326,16 @@ def run_backtest_service(config_dict: Dict[str, Any]) -> BacktestResult:
             )
         )
         
+    reb_events_models = [RebalanceEvent(**ev) for ev in getattr(engine, "rebalance_events", [])]
+    reb_summary_raw = engine.get_rebalance_summary() if hasattr(engine, "get_rebalance_summary") else None
+    reb_summary_model = RebalanceSummary(**reb_summary_raw) if reb_summary_raw is not None else None
+
     return BacktestResult(
         metrics=PortfolioMetrics(**port_metrics_dict),
         trade_metrics=TradeMetrics(**trade_metrics_dict),
         daily_records=daily_records_models,
         trades=trades_models,
         sub_strategy_metrics=sub_metrics_dict,
+        rebalance_events=reb_events_models,
+        rebalance_summary=reb_summary_model,
     )

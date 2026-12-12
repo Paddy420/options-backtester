@@ -259,6 +259,7 @@ class BacktestEngine:
         self.data_manager = DataManager(config.options_dir)
         self.signal_engine = SignalEngine(config.index_file_path, config.entry_filters)
         self.daily_records: List[Dict[str, Any]] = []
+        self.rebalance_events: List[Dict[str, Any]] = []
 
         # Build unified SubStrategyRuntime list (1 element for standalone, N for composite)
         self.sub_runtimes: List[SubStrategyRuntime] = []
@@ -402,6 +403,363 @@ class BacktestEngine:
                 f"Portfolio Margin Limit: Projected ${projected_total_margin:,.2f} > Global Limit ${global_limit:,.2f}",
             )
         return True, ""
+
+    @staticmethod
+    def _is_calendar_rebalance_day(
+        prev_date: Optional[date],
+        quote_date: date,
+        frequency: str,
+    ) -> bool:
+        """Returns True on the first trading day of a new calendar period."""
+        if prev_date is None:
+            return False
+        freq = str(frequency or "MONTHLY").upper()
+        if freq == "WEEKLY":
+            return quote_date.isocalendar()[:2] != prev_date.isocalendar()[:2]
+        if freq == "MONTHLY":
+            return (quote_date.year, quote_date.month) != (prev_date.year, prev_date.month)
+        if freq == "QUARTERLY":
+            return (quote_date.year, (quote_date.month - 1) // 3) != (prev_date.year, (prev_date.month - 1) // 3)
+        if freq == "YEARLY":
+            return quote_date.year != prev_date.year
+        return False
+
+    def _compute_sub_exposure_and_target(
+        self,
+        sub: SubStrategyRuntime,
+        sub_trades: List[Trade],
+        total_equity: float,
+        spot_price: float,
+    ) -> Tuple[bool, float, float]:
+        """
+        Returns (is_underlying, current_exposure, target_exposure) for a sub-strategy.
+        - UNDERLYING: M2M notional vs. target allocation value.
+        - OPTIONS: Margin requirement vs. target risk/margin budget.
+        """
+        is_underlying = any(l.option_type == "UNDERLYING" for l in sub.cfg.legs)
+        allocated_equity = total_equity * sub.cfg.allocation_pct
+        sub_cap_pct = (
+            sub.cfg.max_margin_usage_pct
+            if sub.cfg.max_margin_usage_pct is not None
+            else self.config.max_margin_usage_pct
+        )
+        sub_margin_cap = allocated_equity * sub_cap_pct
+
+        if is_underlying:
+            current_val = self.portfolio.get_sub_strategy_underlying_value(sub.id)
+            if sub.cfg.sizing_mode == "RISK_PCT":
+                sl = sub.cfg.exit_rules.stop_loss_pct
+                if sl is not None and sl > 0:
+                    target_val = min(allocated_equity, allocated_equity * sub.cfg.risk_pct / sl)
+                else:
+                    target_val = allocated_equity * min(1.0, sub.cfg.risk_pct)
+            else:
+                target_val = allocated_equity
+            target_val = min(target_val, sub_margin_cap) if sub_margin_cap > 0 else target_val
+            return True, current_val, target_val
+
+        current_margin = self.portfolio.get_sub_strategy_margin(
+            self.config.margin_mode, sub.id, spot_price=spot_price
+        )
+        if sub.cfg.sizing_mode == "RISK_PCT":
+            target_margin = min(sub_margin_cap, allocated_equity * sub.cfg.risk_pct * max(1, len(sub_trades)))
+        else:
+            target_margin = sub_margin_cap
+        return False, current_margin, target_margin
+
+    def _run_rebalancing(self, prev_date: Optional[date], quote_date: date, spot_price: float) -> None:
+        """
+        Executes optional 2-phase portfolio & position-sizing rebalancing:
+        Phase 1: Trim/reduce overweight positions (frees cash & margin).
+        Phase 2: Top-up/increase underweight positions (respecting global & sub-strategy margin caps).
+        """
+        reb_cfg = self.config.rebalance
+        if reb_cfg is None or not reb_cfg.enabled:
+            return
+
+        total_equity = self.portfolio.get_total_equity()
+        if total_equity <= 0:
+            return
+
+        is_cal_day = self._is_calendar_rebalance_day(prev_date, quote_date, reb_cfg.frequency)
+        trigger_mode = str(reb_cfg.trigger_mode).upper()
+        drift_thresh = reb_cfg.drift_threshold_pct
+
+        # Fast-path: CALENDAR mode on non-calendar days does nothing
+        if trigger_mode == "CALENDAR" and not is_cal_day:
+            return
+
+        trim_actions: List[Dict[str, Any]] = []
+        top_up_actions: List[Dict[str, Any]] = []
+
+        for sub in self.sub_runtimes:
+            sub_trades = [t for t in self.portfolio.active_trades if getattr(t, "strategy_id", "main") == sub.id]
+            if not sub_trades:
+                continue
+            if not sub.is_active(quote_date, getattr(self, "indicator_lookup", {}), spot_price):
+                continue
+
+            is_underlying = any(l.option_type == "UNDERLYING" for l in sub.cfg.legs)
+            if not is_underlying:
+                scale_opts = (
+                    sub.cfg.scale_open_options
+                    if sub.cfg.scale_open_options is not None
+                    else reb_cfg.scale_open_options
+                )
+                if not scale_opts:
+                    continue
+
+            _, current_exp, target_exp = self._compute_sub_exposure_and_target(
+                sub, sub_trades, total_equity, spot_price
+            )
+            if target_exp <= 0:
+                continue
+
+            rel_drift = (current_exp - target_exp) / target_exp
+            abs_rel_drift = abs(rel_drift)
+            drift_hit = (drift_thresh is not None and drift_thresh > 0.0 and abs_rel_drift >= drift_thresh)
+
+            # Gate by trigger mode
+            if trigger_mode == "CALENDAR":
+                if not is_cal_day:
+                    continue
+                if drift_thresh is not None and drift_thresh > 0.0 and not drift_hit:
+                    continue
+                trigger_label = "CALENDAR+DRIFT" if drift_hit else "CALENDAR"
+            elif trigger_mode == "DRIFT":
+                if not drift_hit:
+                    continue
+                trigger_label = "DRIFT"
+            else:  # CALENDAR_OR_DRIFT
+                if not is_cal_day and not drift_hit:
+                    continue
+                if is_cal_day and drift_hit:
+                    trigger_label = "CALENDAR+DRIFT"
+                elif is_cal_day:
+                    trigger_label = "CALENDAR"
+                else:
+                    trigger_label = "DRIFT"
+
+            allocated_equity = total_equity * sub.cfg.allocation_pct
+
+            if is_underlying:
+                ref_px = spot_price
+                if ref_px <= 0:
+                    for t in sub_trades:
+                        for l in t.legs:
+                            if l.option_type == "UNDERLYING" and l.current_price > 0:
+                                ref_px = l.current_price
+                                break
+                if ref_px <= 0:
+                    continue
+
+                target_shares = max(1, int(target_exp / ref_px))
+                current_shares = sum(
+                    l.contracts for t in sub_trades for l in t.legs if l.option_type == "UNDERLYING"
+                )
+                delta_shares = target_shares - current_shares
+                if delta_shares == 0:
+                    continue
+
+                target_trade = max(sub_trades, key=lambda t: t.get_unit_structure()[0])
+                cur_units, _ = target_trade.get_unit_structure()
+                if delta_shares < 0:
+                    adj_units = max(delta_shares, -(cur_units - 1))
+                    if adj_units < 0:
+                        trim_actions.append({
+                            "sub": sub,
+                            "trade": target_trade,
+                            "delta_units": adj_units,
+                            "is_underlying": True,
+                            "trigger": trigger_label,
+                            "rel_drift": rel_drift,
+                        })
+                else:
+                    top_up_actions.append({
+                        "sub": sub,
+                        "trade": target_trade,
+                        "delta_units": delta_shares,
+                        "is_underlying": True,
+                        "trigger": trigger_label,
+                        "rel_drift": rel_drift,
+                    })
+            else:
+                sub_cap_pct = (
+                    sub.cfg.max_margin_usage_pct
+                    if sub.cfg.max_margin_usage_pct is not None
+                    else self.config.max_margin_usage_pct
+                )
+                sub_margin_cap = allocated_equity * sub_cap_pct
+
+                for trade in sub_trades:
+                    cur_units, _ = trade.get_unit_structure()
+                    if cur_units <= 0:
+                        continue
+                    trade_margin = trade.get_margin_requirement(self.config.margin_mode, spot_price)
+                    margin_per_unit = trade_margin / cur_units if cur_units > 0 else 0.0
+                    if margin_per_unit <= 0:
+                        continue
+
+                    if sub.cfg.sizing_mode == "RISK_PCT":
+                        per_trade_budget = min(
+                            sub_margin_cap / max(1, len(sub_trades)),
+                            allocated_equity * sub.cfg.risk_pct,
+                        )
+                    else:
+                        per_trade_budget = sub_margin_cap / max(1, len(sub_trades))
+
+                    target_units = max(1, int(per_trade_budget / margin_per_unit))
+                    delta_units = target_units - cur_units
+                    if delta_units == 0:
+                        continue
+
+                    if delta_units < 0:
+                        adj_units = max(delta_units, -(cur_units - 1))
+                        if adj_units < 0:
+                            trim_actions.append({
+                                "sub": sub,
+                                "trade": trade,
+                                "delta_units": adj_units,
+                                "is_underlying": False,
+                                "trigger": trigger_label,
+                                "rel_drift": rel_drift,
+                            })
+                    else:
+                        min_dte = reb_cfg.min_dte_for_scale_up
+                        if min_dte > 0 and trade.get_dte(quote_date) < min_dte:
+                            continue
+                        top_up_actions.append({
+                            "sub": sub,
+                            "trade": trade,
+                            "delta_units": delta_units,
+                            "is_underlying": False,
+                            "trigger": trigger_label,
+                            "rel_drift": rel_drift,
+                        })
+
+        # Phase 1: Execute all reductions (TRIM) first to release cash & margin
+        for act in trim_actions:
+            sub = act["sub"]
+            trade = act["trade"]
+            delta_units = act["delta_units"]
+            if trade not in self.portfolio.active_trades:
+                continue
+            cur_units, _ = trade.get_unit_structure()
+            delta_units = max(delta_units, -(cur_units - 1))
+            if delta_units >= 0:
+                continue
+
+            res = self.portfolio.adjust_trade_units(trade, delta_units, self.config.slippage)
+            eq_after = self.portfolio.get_total_equity()
+            sub_trades_now = [t for t in self.portfolio.active_trades if getattr(t, "strategy_id", "main") == sub.id]
+            _, cur_after, tgt_after = self._compute_sub_exposure_and_target(sub, sub_trades_now, eq_after, spot_price)
+            drift_after = (cur_after - tgt_after) / tgt_after if tgt_after > 0 else 0.0
+
+            self.rebalance_events.append({
+                "date": quote_date,
+                "trigger": act["trigger"],
+                "strategy_id": sub.id,
+                "strategy_name": sub.name,
+                "trade_id": trade.id,
+                "asset_type": "UNDERLYING" if act["is_underlying"] else "OPTIONS",
+                "action": "TRIM",
+                "units_before": int(res["units_before"]),
+                "units_after": int(res["units_after"]),
+                "delta_units": int(delta_units),
+                "realized_pnl": round(res["realized_pnl"], 2),
+                "cash_flow": round(res["cash_flow"], 2),
+                "slippage_cost": round(res["slippage_cost"], 2),
+                "turnover": round(res["turnover"], 2),
+                "drift_before_pct": round(act["rel_drift"] * 100.0, 2),
+                "drift_after_pct": round(drift_after * 100.0, 2),
+            })
+
+        # Phase 2: Execute all increases (TOP_UP) respecting global & sub-strategy margin limits
+        for act in top_up_actions:
+            sub = act["sub"]
+            trade = act["trade"]
+            desired_add = act["delta_units"]
+            if trade not in self.portfolio.active_trades or desired_add <= 0:
+                continue
+
+            cur_units, _ = trade.get_unit_structure()
+            if cur_units <= 0:
+                continue
+
+            eq_now = self.portfolio.get_total_equity()
+            if eq_now <= 0:
+                continue
+
+            trade_margin = trade.get_margin_requirement(self.config.margin_mode, spot_price)
+            margin_per_unit = trade_margin / cur_units if cur_units > 0 else 0.0
+
+            total_margin = self.portfolio.get_total_margin(self.config.margin_mode, spot_price=spot_price)
+            global_limit = eq_now * self.config.max_margin_usage_pct
+            global_headroom = max(0.0, global_limit - total_margin)
+
+            sub_cap_pct = (
+                sub.cfg.max_margin_usage_pct
+                if sub.cfg.max_margin_usage_pct is not None
+                else self.config.max_margin_usage_pct
+            )
+            sub_limit = eq_now * sub.cfg.allocation_pct * sub_cap_pct
+            sub_margin = (
+                total_margin
+                if len(self.sub_runtimes) == 1
+                else self.portfolio.get_sub_strategy_margin(self.config.margin_mode, sub.id, spot_price=spot_price)
+            )
+            sub_headroom = max(0.0, sub_limit - sub_margin)
+
+            headroom = min(global_headroom, sub_headroom)
+            if margin_per_unit > 0:
+                max_add = int(headroom / margin_per_unit)
+                actual_add = min(desired_add, max_add)
+            else:
+                actual_add = desired_add
+
+            if actual_add <= 0:
+                continue
+
+            res = self.portfolio.adjust_trade_units(trade, actual_add, self.config.slippage)
+            eq_after = self.portfolio.get_total_equity()
+            sub_trades_now = [t for t in self.portfolio.active_trades if getattr(t, "strategy_id", "main") == sub.id]
+            _, cur_after, tgt_after = self._compute_sub_exposure_and_target(sub, sub_trades_now, eq_after, spot_price)
+            drift_after = (cur_after - tgt_after) / tgt_after if tgt_after > 0 else 0.0
+
+            self.rebalance_events.append({
+                "date": quote_date,
+                "trigger": act["trigger"],
+                "strategy_id": sub.id,
+                "strategy_name": sub.name,
+                "trade_id": trade.id,
+                "asset_type": "UNDERLYING" if act["is_underlying"] else "OPTIONS",
+                "action": "TOP_UP",
+                "units_before": int(res["units_before"]),
+                "units_after": int(res["units_after"]),
+                "delta_units": int(actual_add),
+                "realized_pnl": round(res["realized_pnl"], 2),
+                "cash_flow": round(res["cash_flow"], 2),
+                "slippage_cost": round(res["slippage_cost"], 2),
+                "turnover": round(res["turnover"], 2),
+                "drift_before_pct": round(act["rel_drift"] * 100.0, 2),
+                "drift_after_pct": round(drift_after * 100.0, 2),
+            })
+
+    def get_rebalance_summary(self) -> Optional[Dict[str, Any]]:
+        """Returns aggregate rebalancing metrics if rebalancing was enabled or events occurred."""
+        reb_cfg = getattr(self.config, "rebalance", None)
+        if not self.rebalance_events and (reb_cfg is None or not reb_cfg.enabled):
+            return None
+        events = self.rebalance_events
+        return {
+            "total_events": len(events),
+            "rebalance_days": len({e["date"] for e in events}),
+            "trim_count": sum(1 for e in events if e["action"] == "TRIM"),
+            "top_up_count": sum(1 for e in events if e["action"] == "TOP_UP"),
+            "total_turnover": round(sum(e["turnover"] for e in events), 2),
+            "total_slippage_cost": round(sum(e["slippage_cost"] for e in events), 2),
+            "total_realized_pnl": round(sum(e["realized_pnl"] for e in events), 2),
+        }
 
     def run(self) -> Tuple[List[Dict[str, Any]], List[Any]]:
         """
@@ -714,6 +1072,13 @@ class BacktestEngine:
                 if triggered:
                     logger.info(f"Closing trade {trade.id} on {quote_date} due to: {trade.exit_reason}")
                     self._close_trade_and_record_exit(trade, sub, quote_date, slippage=self.config.slippage)
+
+            # ----------------------------------------------------
+            # Step 1.5: Optional Portfolio & Position-Sizing Rebalancing
+            # ----------------------------------------------------
+            reb_cfg = getattr(self.config, "rebalance", None)
+            if reb_cfg is not None and reb_cfg.enabled and self.portfolio.active_trades:
+                self._run_rebalancing(prev_date, quote_date, spot_price_day)
 
             # ----------------------------------------------------
             # Step 2: Evaluate New Entries across Sub-Strategies

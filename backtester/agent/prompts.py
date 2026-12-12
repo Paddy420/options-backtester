@@ -26,7 +26,9 @@ Custom Rules Guidelines (PREFER THIS for market & indicator filters):
     - `id` ("sub_1", "sub_2"), `name` (str), `allocation_pct` (0.0-1.0 budget weight), optional `max_margin_usage_pct` (float),
     - `activation_rules` (list of rule expressions, e.g. `["vix < 25"]` or `["close < sma(200)"]`; empty `[]` = always active),
     - `force_exit_on_deactivate` (bool: `false` = run-off open trades, `true` = immediately close when regime deactivates),
-    - Strategy definition: EITHER `source_run_id` (int Leaderboard `Run #ID` to load as template) OR explicit `legs`, `entry_filters`, `exit_rules`, `roll_rules`, `sizing_mode`, `risk_pct`.
+    - Strategy definition: EITHER `source_run_id` (int Leaderboard `Run #ID` to load as template) OR explicit `legs`, `entry_filters`, `exit_rules`, `roll_rules`, `sizing_mode`, `risk_pct`, optional `scale_open_options` (bool).
+- Optional Rebalancing (`rebalance` dict, disabled by default — only add when testing rebalancing):
+  - `enabled` (bool), `trigger_mode` ("CALENDAR"|"DRIFT"|"CALENDAR_OR_DRIFT"), `frequency` ("WEEKLY"|"MONTHLY"|"QUARTERLY"|"YEARLY"), optional `drift_threshold_pct` (float relative drift vs. target, e.g. 0.10 = ±10%), `scale_open_options` (bool, default false; UNDERLYING is always actively rebalanced), `min_dte_for_scale_up` (int, default 7).
 - ALWAYS prefer declarative parameters and simple `custom_entry_rules` / `custom_exit_rules` / `sub_strategies` instead of synthesizing a Python Composable Policy class, unless complex dynamic order execution (like rolling legs or dynamic contract sizing) is required."""
 
 SYSTEM_SCOUT_PROMPT = """You are a quantitative options research librarian.

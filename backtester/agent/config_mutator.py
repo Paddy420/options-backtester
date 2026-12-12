@@ -29,6 +29,7 @@ VALID_CHAT_PARAM_KEYS = {
     "close_open_trades_on_end", "symbol", "policy_code",
     "fixed_contracts", "strategy_name",
     "sub_strategies", "allocation_pct", "activation_rules", "force_exit_on_deactivate", "source_run_id",
+    "rebalance", "scale_open_options",
 }
 
 
@@ -58,7 +59,7 @@ def infer_domains_from_changes(
                 touched.add("02_entry_and_filters")
             elif kl in ("exit_rules", "roll_rules", "profit_target_pct", "stop_loss_pct", "dte_limit", "custom_exit_rules"):
                 touched.add("03_exit_and_rolling")
-            elif kl in ("sizing_mode", "risk_pct", "margin_mode", "max_margin_usage_pct", "slippage", "initial_capital", "allocation_pct"):
+            elif kl in ("sizing_mode", "risk_pct", "margin_mode", "max_margin_usage_pct", "slippage", "initial_capital", "allocation_pct", "rebalance", "scale_open_options"):
                 touched.add("04_sizing_and_risk")
             elif kl in ("activation_rules", "force_exit_on_deactivate"):
                 touched.add("05_regime_and_stress")
@@ -232,6 +233,14 @@ def apply_config_overrides(
                 ]
             else:
                 active_cfg_dict["sub_strategies"] = new_subs
+        elif k == "rebalance":
+            if v is None:
+                active_cfg_dict.pop("rebalance", None)
+            else:
+                v_dict = _coerce_dict(v)
+                base_reb = dict(active_cfg_dict.get("rebalance") or {})
+                base_reb.update(v_dict)
+                active_cfg_dict["rebalance"] = base_reb
         elif k == "policy_code":
             if v:
                 active_cfg_dict["policy_code"] = v
