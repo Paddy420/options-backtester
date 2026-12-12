@@ -399,7 +399,13 @@ def calculate_portfolio_metrics(daily_records: List[Dict[str, Any]], initial_cap
         
     # Calculate number of trading days
     trading_days = df.height
-    ann_return = ((final_equity / initial_capital) ** (252.0 / trading_days) - 1.0) if trading_days > 0 else 0.0
+    if trading_days > 0 and initial_capital > 0:
+        if final_equity > 0:
+            ann_return = (final_equity / initial_capital) ** (252.0 / trading_days) - 1.0
+        else:
+            ann_return = -1.0
+    else:
+        ann_return = 0.0
 
     benchmark = calculate_benchmark_metrics(
         daily_records,
@@ -585,6 +591,13 @@ def evaluate_custom_regime_on_series(
     vix_arr = np.array([float(r["v"]) if r.get("v") is not None else np.nan for r in daily_series], dtype=float)
     vix3m_arr = np.array([float(r["v3"]) if r.get("v3") is not None else np.nan for r in daily_series], dtype=float)
     vix_ratio_arr = np.where((~np.isnan(vix_arr)) & (~np.isnan(vix3m_arr)) & (vix3m_arr > 0), vix_arr / vix3m_arr, np.nan)
+    vix_rank_arr = np.full(n, np.nan, dtype=float)
+    if n >= 252:
+        for idx in range(251, n):
+            win = vix_arr[idx - 251:idx + 1]
+            if not np.any(np.isnan(win)):
+                lo, hi = float(np.min(win)), float(np.max(win))
+                vix_rank_arr[idx] = ((vix_arr[idx] - lo) / (hi - lo)) if hi > lo else 0.0
     rfrs = np.array([float(r.get("r") or 0.0) for r in daily_series], dtype=float)
     active_flags = np.array([int(r.get("a") or 0) > 0 for r in daily_series], dtype=bool)
 
@@ -612,6 +625,7 @@ def evaluate_custom_regime_on_series(
     uses_vix = bool(_re.search(r"\bvix\b", py_expr))
     uses_vix3m = bool(_re.search(r"\bvix3m\b", py_expr))
     uses_vix_ratio = bool(_re.search(r"\bvix_ratio\b", py_expr))
+    uses_vix_rank = bool(_re.search(r"\bvix_rank\b", py_expr))
     uses_underlying = bool(_re.search(r"\bunderlying_last\b", py_expr))
 
     safe_builtins = {"abs": abs, "min": min, "max": max, "round": round}
@@ -621,11 +635,13 @@ def evaluate_custom_regime_on_series(
         v_i = vix_arr[i]
         v3_i = vix3m_arr[i]
         vr_i = vix_ratio_arr[i]
+        vrk_i = vix_rank_arr[i]
         env: Dict[str, Any] = {
             "underlying_last": None if np.isnan(u_i) else float(u_i),
             "vix": None if np.isnan(v_i) else float(v_i),
             "vix3m": None if np.isnan(v3_i) else float(v3_i),
             "vix_ratio": None if np.isnan(vr_i) else float(vr_i),
+            "vix_rank": None if np.isnan(vrk_i) else float(vrk_i),
         }
         skip_day = False
         for k, arr in computed_ind.items():
@@ -640,6 +656,7 @@ def evaluate_custom_regime_on_series(
             (uses_vix and env["vix"] is None)
             or (uses_vix3m and env["vix3m"] is None)
             or (uses_vix_ratio and env["vix_ratio"] is None)
+            or (uses_vix_rank and env["vix_rank"] is None)
             or (uses_underlying and env["underlying_last"] is None)
         ):
             continue

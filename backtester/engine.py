@@ -1,4 +1,5 @@
 from datetime import date
+import math
 from typing import List, Dict, Any, Tuple, Optional
 import polars as pl
 import logging
@@ -6,7 +7,7 @@ import logging
 from backtester.config import BacktestConfig, LegConfig, SubStrategyConfig
 from backtester.data_manager import DataManager
 from backtester.signal_engine import SignalEngine
-from backtester.portfolio import Portfolio, Leg, Trade
+from backtester.portfolio import Portfolio, Leg, Trade, calculate_legs_margin
 
 logger = logging.getLogger(__name__)
 
@@ -357,8 +358,15 @@ class BacktestEngine:
         quote_date: date,
         slippage: float,
         reason: Optional[str] = None,
+        per_leg_slippage: Optional[List[float]] = None,
     ) -> None:
-        self.portfolio.exit_trade(trade, quote_date, slippage=slippage, reason=reason)
+        self.portfolio.exit_trade(
+            trade,
+            quote_date,
+            slippage=slippage,
+            reason=reason,
+            per_leg_slippage=per_leg_slippage,
+        )
         sub.record_exit(quote_date, trade.get_m2m_pnl())
 
     def _check_margin_limits(
@@ -814,6 +822,7 @@ class BacktestEngine:
             if df_day.height == 0:
                 logger.warning(f"No option contracts found in database on {quote_date}. Skipping.")
                 self._record_day_metrics(quote_date)
+                prev_date = quote_date
                 continue
 
             spot_price_day = df_day["underlying_last"][0] if df_day.height > 0 else 0.0
@@ -847,14 +856,29 @@ class BacktestEngine:
                 # Check for physical expiration (option contracts expire at EOD)
                 if trade.has_option_legs and trade.get_dte(quote_date) <= 0:
                     spot_price = df_day["underlying_last"][0] if df_day.height > 0 else trade.underlying_last
+                    trade.underlying_last = spot_price
+                    per_leg_slip: List[float] = []
                     for leg in trade.legs:
-                        # Set to intrinsic value at expiration
-                        if leg.option_type == "C":
-                            leg.current_price = max(0.0, spot_price - leg.strike)
+                        if leg.option_type in ("C", "P") and leg.expire_date is not None and leg.get_dte(quote_date) <= 0:
+                            # Expiring leg: settle at intrinsic value with 0 slippage
+                            if leg.option_type == "C":
+                                leg.current_price = max(0.0, spot_price - leg.strike)
+                            else:
+                                leg.current_price = max(0.0, leg.strike - spot_price)
+                            per_leg_slip.append(0.0)
                         else:
-                            leg.current_price = max(0.0, leg.strike - spot_price)
+                            # Non-expiring leg (e.g. Calendar/Diagonal back-month): update to live M2M price
+                            leg.update_price(quote_date, df_day, chain_lookup=chain_lookup)
+                            per_leg_slip.append(self.config.slippage)
                     logger.info(f"Settle expired trade {trade.id} on {quote_date} at expiration (underlying: {spot_price})")
-                    self._close_trade_and_record_exit(trade, sub, quote_date, slippage=0.0, reason="Expiration")
+                    self._close_trade_and_record_exit(
+                        trade,
+                        sub,
+                        quote_date,
+                        slippage=0.0,
+                        reason="Expiration",
+                        per_leg_slippage=per_leg_slip,
+                    )
                     continue
 
                 trade.update_state(quote_date, df_day, chain_lookup=chain_lookup)
@@ -973,15 +997,29 @@ class BacktestEngine:
                                         entry_px = (nl.entry_price + self.config.slippage) if nl.action == "BUY" else max(0.0, nl.entry_price - self.config.slippage)
                                         net_credit = (entry_px - exit_px) if old_leg.action == "SELL" else (exit_px - entry_px)
                                         if action.min_credit is None or net_credit >= action.min_credit:
-                                            old_leg.exit_price = exit_px
-                                            old_leg.current_price = exit_px
-                                            self.portfolio.cash += old_leg.get_exit_value()
-                                            trade.closed_legs_pnl += old_leg.get_pnl()
                                             nl.entry_price = entry_px
                                             nl.current_price = entry_px
-                                            self.portfolio.cash += (-nl.get_entry_value())
-                                            trade.initial_net_premium += (-nl.get_entry_value())
-                                            trade.legs[action.closing_leg_index] = nl
+                                            candidate_legs = list(trade.legs)
+                                            candidate_legs[action.closing_leg_index] = nl
+                                            temp_trade = Trade(
+                                                trade.id,
+                                                quote_date,
+                                                candidate_legs,
+                                                underlying_last=spot_price,
+                                                strategy_id=sub.id,
+                                                strategy_name=sub.name,
+                                            )
+                                            within_margin, _ = self._check_margin_limits(
+                                                sub, temp_trade, spot_price, exclude_trade=trade
+                                            )
+                                            if within_margin:
+                                                old_leg.exit_price = exit_px
+                                                old_leg.current_price = exit_px
+                                                self.portfolio.cash += old_leg.get_exit_value()
+                                                trade.closed_legs_pnl += old_leg.get_pnl()
+                                                self.portfolio.cash += (-nl.get_entry_value())
+                                                trade.initial_net_premium += (-nl.get_entry_value())
+                                                trade.legs[action.closing_leg_index] = nl
                         if handled_by_policy:
                             break
                     if handled_by_policy:
@@ -1043,15 +1081,15 @@ class BacktestEngine:
                     namespace["dte"] = trade.get_dte(quote_date)
                     namespace["initial_premium"] = initial_premium
                     
-                    short_delta = 0.0
-                    for leg in trade.legs:
-                        if leg.action == "SELL":
-                            short_delta = abs(leg.delta)
-                            break
+                    short_delta = max(
+                        (abs(leg.delta) for leg in trade.legs if leg.action == "SELL" and leg.option_type != "UNDERLYING"),
+                        default=0.0,
+                    )
                     namespace["short_delta"] = short_delta
                     namespace["delta"] = short_delta
                     
-                    loss_ratio = -pnl / initial_premium if initial_premium > 0 else 0.0
+                    prem_mag = abs(initial_premium)
+                    loss_ratio = (-pnl / prem_mag) if prem_mag > 0 else 0.0
                     namespace["loss_ratio"] = loss_ratio
                     namespace["loss_pct"] = loss_ratio * 100.0
 
@@ -1115,12 +1153,17 @@ class BacktestEngine:
                         # Minimum Entry Premium check (option strategies only; logic-gated for UNDERLYING)
                         has_opt = any(leg.option_type != "UNDERLYING" for leg in selected_legs)
                         if has_opt and sub.cfg.entry_filters.min_entry_premium is not None:
+                            counts = [max(1, int(leg.contracts)) for leg in selected_legs]
+                            unit_gcd = counts[0]
+                            for c in counts[1:]:
+                                unit_gcd = math.gcd(unit_gcd, c)
                             net_prem_after_slippage = 0.0
                             for leg in selected_legs:
+                                ratio = max(1, int(leg.contracts)) // max(1, unit_gcd)
                                 if leg.action == "BUY":
-                                    net_prem_after_slippage -= (leg.entry_price + self.config.slippage)
+                                    net_prem_after_slippage -= (leg.entry_price + self.config.slippage) * ratio
                                 else:
-                                    net_prem_after_slippage += max(0.0, leg.entry_price - self.config.slippage)
+                                    net_prem_after_slippage += max(0.0, leg.entry_price - self.config.slippage) * ratio
                             
                             if net_prem_after_slippage < sub.cfg.entry_filters.min_entry_premium:
                                 logger.info(
@@ -1190,16 +1233,27 @@ class BacktestEngine:
         return self.daily_records, self.portfolio.closed_trades
  
     def _calculate_net_roll_credit(self, trade: Trade, rolled_legs: List[Leg]) -> float:
-        """Calculates net credit (points per contract) of closing `trade.legs` and opening `rolled_legs` after slippage."""
+        """Calculates net credit (points per strategy unit) of closing `trade.legs` and opening `rolled_legs` after slippage."""
+        def _unit_ratios(legs_list: List[Leg]) -> List[int]:
+            if not legs_list:
+                return []
+            counts = [max(1, int(l.contracts)) for l in legs_list]
+            g = counts[0]
+            for c in counts[1:]:
+                g = math.gcd(g, c)
+            return [c // max(1, g) for c in counts]
+
+        old_ratios = _unit_ratios(trade.legs)
+        new_ratios = _unit_ratios(rolled_legs)
         exit_val = sum(
-            max(0.0, l.current_price - self.config.slippage) if l.action == "BUY"
-            else -max(0.0, l.current_price + self.config.slippage)
-            for l in trade.legs
+            (max(0.0, l.current_price - self.config.slippage) if l.action == "BUY"
+             else -max(0.0, l.current_price + self.config.slippage)) * ratio
+            for l, ratio in zip(trade.legs, old_ratios)
         )
         entry_val = sum(
-            -(l.entry_price + self.config.slippage) if l.action == "BUY"
-            else max(0.0, l.entry_price - self.config.slippage)
-            for l in rolled_legs
+            (-(l.entry_price + self.config.slippage) if l.action == "BUY"
+             else max(0.0, l.entry_price - self.config.slippage)) * ratio
+            for l, ratio in zip(rolled_legs, new_ratios)
         )
         return entry_val + exit_val
 
@@ -1311,6 +1365,46 @@ class BacktestEngine:
         risk_pts = max(0.05, net_debit + broken_wing_excess) * k_low
         return risk_pts
 
+    def _estimate_unit_risk_usd(
+        self,
+        selected_legs_data: List[Dict[str, Any]],
+        spot_price: float,
+        sub: SubStrategyRuntime,
+    ) -> float:
+        """
+        Estimates the defined risk / netted margin requirement (in USD) for 1 strategy unit
+        using `calculate_legs_margin` for options (handling Credit/Debit verticals, Iron Condors,
+        Long/Short Butterflies, Calendars/Diagonals, Short Strangles, and Naked legs) and
+        stop-loss-adjusted notional risk for UNDERLYING units.
+        """
+        if any(d["cfg"].option_type == "UNDERLYING" for d in selected_legs_data):
+            total_risk = 0.0
+            sl = sub.cfg.exit_rules.stop_loss_pct
+            for d in selected_legs_data:
+                ratio = max(1, int(d["cfg"].contracts))
+                total_risk += ((spot_price * sl) if (sl is not None and sl > 0) else spot_price) * ratio
+            return total_risk
+
+        unit_legs = [
+            Leg(
+                action=d["cfg"].action,
+                option_type=d["cfg"].option_type,
+                strike=d["row"]["strike"],
+                expire_date=d["row"]["expire_date"],
+                entry_price=d["mid"],
+                contracts=max(1, int(d["cfg"].contracts)),
+            )
+            for d in selected_legs_data
+        ]
+        margin_req = calculate_legs_margin(unit_legs, self.config.margin_mode, spot_price)
+        # Preserve minimum $5 floor (0.05 pts) for zero-cost / credit butterflies to avoid division-by-zero
+        if margin_req <= 0.0:
+            bfly_risk_pts = self._get_defined_butterfly_risk_points(selected_legs_data)
+            if bfly_risk_pts is not None:
+                return bfly_risk_pts * 100.0
+            return 5.0
+        return margin_req
+
     def _select_legs_for_entry(
         self,
         quote_date: date,
@@ -1362,8 +1456,18 @@ class BacktestEngine:
                 if not selected_legs_data:
                     leg_matching_failed = True
                     break
-                # Find closest expiration to previous leg's expiration (same expiration)
-                closest_expire = selected_legs_data[-1]["row"]["expire_date"]
+                prev_leg_data = selected_legs_data[-1]
+                # Preserve Calendar/Diagonal DTE when leg_cfg.target_dte explicitly differs from previous leg
+                if force_expiration is not None:
+                    closest_expire = force_expiration
+                elif (
+                    leg_cfg.target_dte is not None
+                    and prev_leg_data["cfg"].target_dte is not None
+                    and leg_cfg.target_dte != prev_leg_data["cfg"].target_dte
+                ):
+                    closest_expire = min(expirations, key=lambda d: abs((d - quote_date).days - leg_cfg.target_dte))
+                else:
+                    closest_expire = prev_leg_data["row"]["expire_date"]
                 
                 # Filter by selected expiration and remove zero-price / arbitrage-violating quotes
                 df_exp = _filter_plausible_contracts(
@@ -1462,14 +1566,7 @@ class BacktestEngine:
         if force_contracts is not None:
             contracts = force_contracts
         elif sizing_policy is not None:
-            spread_width = self._get_defined_spread_width(selected_legs_data)
-            bfly_risk_pts = self._get_defined_butterfly_risk_points(selected_legs_data) if spread_width is None else None
-            if spread_width is not None:
-                risk_per_contract = spread_width * 100.0
-            elif bfly_risk_pts is not None:
-                risk_per_contract = bfly_risk_pts * 100.0
-            else:
-                risk_per_contract = 100.0 * spot_price * 0.10
+            risk_per_contract = self._estimate_unit_risk_usd(selected_legs_data, spot_price, sub)
             setup = {
                 "risk_per_contract": risk_per_contract,
                 "spot_price": spot_price,
@@ -1480,42 +1577,7 @@ class BacktestEngine:
             contracts = sizing_policy.calculate_contracts(self.portfolio, setup, market_data)
             contracts = max(1, contracts)
         elif sub.cfg.sizing_mode == "RISK_PCT":
-            spread_width = self._get_defined_spread_width(selected_legs_data)
-            bfly_risk_pts = self._get_defined_butterfly_risk_points(selected_legs_data) if spread_width is None else None
-            if spread_width is not None:
-                risk_per_contract = spread_width * 100.0
-            elif bfly_risk_pts is not None:
-                risk_per_contract = bfly_risk_pts * 100.0
-            else:
-                # Estimate margin for 1 contract as the risk per contract
-                risk_per_contract = 0.0
-                for leg_data in selected_legs_data:
-                    cfg = leg_data["cfg"]
-                    row = leg_data["row"]
-                    mid = leg_data["mid"]
-                    ratio = max(1, int(cfg.contracts))
-                    if cfg.option_type == "UNDERLYING":
-                        sl = sub.cfg.exit_rules.stop_loss_pct
-                        risk_per_contract += ((spot_price * sl) if (sl is not None and sl > 0) else spot_price) * ratio
-                        continue
-                    strike = row["strike"]
-                    if cfg.action == "BUY":
-                        risk_per_contract += mid * 100.0 * ratio
-                    else:  # SELL
-                        if self.config.margin_mode == "CASH_SECURED" and cfg.option_type == "P":
-                            risk_per_contract += strike * 100.0 * ratio
-                        else:  # REG_T short or short call in CASH_SECURED
-                            if cfg.option_type == "P":
-                                # Put is OTM when spot_price > strike
-                                otm = max(0.0, spot_price - strike)
-                                naked = max(0.10 * strike, mid + 0.20 * spot_price - otm, mid + 0.10 * strike)
-                                risk_per_contract += naked * 100.0 * ratio
-                            else:  # C
-                                # Call is OTM when spot_price < strike
-                                otm = max(0.0, strike - spot_price)
-                                naked = max(0.10 * strike, mid + 0.20 * spot_price - otm, mid + 0.10 * spot_price)
-                                risk_per_contract += naked * 100.0 * ratio
-                                
+            risk_per_contract = self._estimate_unit_risk_usd(selected_legs_data, spot_price, sub)
             if risk_per_contract > 0.0:
                 allocated_equity = self.portfolio.get_total_equity() * sub.cfg.allocation_pct
                 raw_contracts = allocated_equity * sub.cfg.risk_pct / risk_per_contract
@@ -1627,15 +1689,15 @@ class BacktestEngine:
                 namespace["dte"] = trade.get_dte(quote_date)
                 namespace["initial_premium"] = trade.initial_net_premium
                 
-                short_delta = 0.0
-                for leg in trade.legs:
-                    if leg.action == "SELL":
-                        short_delta = abs(leg.delta)
-                        break
+                short_delta = max(
+                    (abs(leg.delta) for leg in trade.legs if leg.action == "SELL" and leg.option_type != "UNDERLYING"),
+                    default=0.0,
+                )
                 namespace["short_delta"] = short_delta
                 namespace["delta"] = short_delta
                 
-                loss_ratio = -pnl / trade.initial_net_premium if trade.initial_net_premium > 0 else 0.0
+                prem_mag = abs(trade.initial_net_premium)
+                loss_ratio = (-pnl / prem_mag) if prem_mag > 0 else 0.0
                 namespace["loss_ratio"] = loss_ratio
                 namespace["loss_pct"] = loss_ratio * 100.0
 
@@ -1651,17 +1713,17 @@ class BacktestEngine:
                         break
 
             if triggered:
-                # If triggered, check max_roll_delta guardrail
+                # If triggered, check max_roll_delta guardrail across ALL short option legs
                 if rule.max_roll_delta is not None:
-                    # Find short leg
-                    short_leg = None
-                    for leg in trade.legs:
-                        if leg.action == "SELL":
-                            short_leg = leg
-                            break
-                    if short_leg is not None:
-                        if abs(short_leg.delta) >= rule.max_roll_delta:
-                            logger.info(f"Roll rule {rule.trigger_event} triggered for trade {trade.id} on {quote_date}, but skipped due to guardrail (short leg delta {abs(short_leg.delta):.3f} >= max {rule.max_roll_delta:.3f})")
+                    short_deltas = [
+                        abs(leg.delta)
+                        for leg in trade.legs
+                        if leg.action == "SELL" and leg.option_type != "UNDERLYING"
+                    ]
+                    if short_deltas:
+                        max_short_delta = max(short_deltas)
+                        if max_short_delta >= rule.max_roll_delta:
+                            logger.info(f"Roll rule {rule.trigger_event} triggered for trade {trade.id} on {quote_date}, but skipped due to guardrail (max short leg delta {max_short_delta:.3f} >= max {rule.max_roll_delta:.3f})")
                             continue  # Skip this rule, check other rules
                 return rule
 
@@ -1723,31 +1785,36 @@ class BacktestEngine:
             return new_legs
 
         elif rule.roll_action == "ROLL_OUT":
-            # ROLL_OUT: keep the exact same strikes, but roll out to the target DTE expiration.
-            # 1. Find the new expiration date closest to quote_date + target_dte
+            # ROLL_OUT: keep the exact same strikes, rolling out to target DTE while preserving
+            # relative expiration spacing for multi-expiration structures (Calendars / Diagonals).
             expirations = df_day["expire_date"].unique().to_list()
             if not expirations:
                 return None
-            closest_expire = min(expirations, key=lambda d: abs((d - quote_date).days - target_dte))
-            
-            # 2. For each leg in the current trade, find the contract on closest_expire with the same strike and option type
+
+            opt_exp_dates = [l.expire_date for l in trade.legs if l.option_type != "UNDERLYING" and l.expire_date is not None]
+            min_orig_exp = min(opt_exp_dates) if opt_exp_dates else None
+
+            # 2. For each leg in the current trade, find the contract on its rolled expiration with the same strike and option type
             new_legs = []
             is_normalized = df_day.height > 0 and len(str(df_day["option_type"][0])) == 1
             for leg in trade.legs:
+                extra_days = (leg.expire_date - min_orig_exp).days if (min_orig_exp is not None and leg.expire_date is not None) else 0
+                leg_target_dte = target_dte + extra_days
+                leg_expire = min(expirations, key=lambda d: abs((d - quote_date).days - leg_target_dte))
                 if is_normalized:
                     df_match = df_day.filter(
-                        (pl.col("expire_date") == closest_expire) & 
+                        (pl.col("expire_date") == leg_expire) & 
                         (pl.col("strike") == leg.strike) & 
                         (pl.col("option_type") == leg.option_type)
                     )
                 else:
                     df_match = df_day.filter(
-                        (pl.col("expire_date") == closest_expire) & 
+                        (pl.col("expire_date") == leg_expire) & 
                         (pl.col("strike") == leg.strike) & 
                         (pl.col("option_type").str.to_uppercase().str.slice(0, 1) == leg.option_type)
                     )
                 if df_match.height == 0:
-                    logger.warning(f"Could not find matching contract for ROLL_OUT: {leg.option_type} strike {leg.strike} exp {closest_expire}")
+                    logger.warning(f"Could not find matching contract for ROLL_OUT: {leg.option_type} strike {leg.strike} exp {leg_expire}")
                     return None
                     
                 row_dict = df_match.row(0, named=True)
@@ -1760,7 +1827,7 @@ class BacktestEngine:
                     action=leg.action,
                     option_type=leg.option_type,
                     strike=leg.strike,
-                    expire_date=closest_expire,
+                    expire_date=leg_expire,
                     entry_price=mid,
                     contracts=leg.contracts
                 )
@@ -1778,26 +1845,42 @@ class BacktestEngine:
             if not expirations:
                 return None
             
-            # Find the short leg and long leg (if spread)
-            short_leg = None
-            long_leg = None
-            for leg in trade.legs:
-                if leg.action == "SELL":
-                    short_leg = leg
-                elif leg.action == "BUY":
-                    long_leg = leg
-            
-            if short_leg is None:
-                logger.warning("ROLL_CREDIT requires at least one short leg in the trade.")
+            # Guard: ROLL_CREDIT only supports 1-leg short options or 2-leg same-type vertical spreads.
+            # Never silently drop legs on Iron Condors, Short Strangles, Butterflies, or 3+ leg structures!
+            sell_legs = [l for l in trade.legs if l.action == "SELL" and l.option_type != "UNDERLYING"]
+            buy_legs = [l for l in trade.legs if l.action == "BUY" and l.option_type != "UNDERLYING"]
+            if len(sell_legs) != 1 or len(buy_legs) > 1 or len(trade.legs) > 2:
+                logger.warning(
+                    f"ROLL_CREDIT does not support {len(trade.legs)}-leg structure "
+                    f"({len(sell_legs)} SELL, {len(buy_legs)} BUY) for trade {trade.id}; skipping roll to avoid dropping legs."
+                )
                 return None
-                
-            # Exit cost of current position (exit cost = buy back short, sell long)
+            if buy_legs and (
+                buy_legs[0].option_type != sell_legs[0].option_type
+                or buy_legs[0].expire_date != sell_legs[0].expire_date
+            ):
+                logger.warning(
+                    f"ROLL_CREDIT requires same option_type and expiration for 2-leg spreads (trade {trade.id}); skipping roll."
+                )
+                return None
+
+            short_leg = sell_legs[0]
+            long_leg = buy_legs[0] if buy_legs else None
+
+            # Compute per-unit leg ratios (handles 1x2 ratio spreads properly)
+            _, leg_ratios = trade.get_unit_structure()
+            ratio_map = {id(l): r for l, r in zip(trade.legs, leg_ratios)} if leg_ratios else {}
+            short_ratio = ratio_map.get(id(short_leg), 1)
+            long_ratio = ratio_map.get(id(long_leg), 1) if long_leg is not None else 0
+
+            # Exit cost of current position per strategy unit (buy back short, sell long)
             exit_cost_per_contract = 0.0
             for leg in trade.legs:
+                r = ratio_map.get(id(leg), 1)
                 if leg.action == "BUY":
-                    exit_cost_per_contract -= max(0.0, leg.current_price - self.config.slippage)
+                    exit_cost_per_contract -= max(0.0, leg.current_price - self.config.slippage) * r
                 else:  # SELL
-                    exit_cost_per_contract += max(0.0, leg.current_price + self.config.slippage)
+                    exit_cost_per_contract += max(0.0, leg.current_price + self.config.slippage) * r
             
             # Determine candidate expirations to scan
             if rule.max_target_dte is not None:
@@ -1900,8 +1983,7 @@ class BacktestEngine:
                                 df_long_match = df_opt.filter(pl.col("strike") == target_long_strike)
                                 if df_long_match.height == 0:
                                     continue
-                            short_bid, short_ask = short_row.get("bid"), short_row.get("ask")
-                            short_mid = (short_bid + short_ask) / 2.0 if (short_bid is not None and short_ask is not None and short_bid >= 0) else short_row.get("last")
+                            short_mid = _resolve_valid_mid(short_row, short_leg.option_type, spot_price)
                             if short_mid is None:
                                 continue
                                 
@@ -1909,14 +1991,13 @@ class BacktestEngine:
                             long_row = None
                             if df_long_match is not None:
                                 long_row = df_long_match.row(0, named=True)
-                                long_bid, long_ask = long_row.get("bid"), long_row.get("ask")
-                                long_mid = (long_bid + long_ask) / 2.0 if (long_bid is not None and long_ask is not None and long_bid >= 0) else long_row.get("last")
+                                long_mid = _resolve_valid_mid(long_row, long_leg.option_type, spot_price)
                                 if long_mid is None:
                                     continue
                             
-                            new_premium = (short_mid - self.config.slippage)
+                            new_premium = max(0.0, short_mid - self.config.slippage) * short_ratio
                             if target_long_strike is not None:
-                                new_premium -= (long_mid + self.config.slippage)
+                                new_premium -= (long_mid + self.config.slippage) * long_ratio
                                 
                             net_roll_credit = new_premium - exit_cost_per_contract
                             min_credit = rule.min_roll_premium if rule.min_roll_premium is not None else 0.0
@@ -1987,21 +2068,19 @@ class BacktestEngine:
                         target_long_strike = None
                         long_row = None
                         
-                    short_bid, short_ask = short_row.get("bid"), short_row.get("ask")
-                    short_mid = (short_bid + short_ask) / 2.0 if (short_bid is not None and short_ask is not None and short_bid >= 0) else short_row.get("last")
+                    short_mid = _resolve_valid_mid(short_row, short_leg.option_type, spot_price)
                     if short_mid is None:
                         continue
                         
                     long_mid = 0.0
                     if long_row is not None:
-                        long_bid, long_ask = long_row.get("bid"), long_row.get("ask")
-                        long_mid = (long_bid + long_ask) / 2.0 if (long_bid is not None and long_ask is not None and long_bid >= 0) else long_row.get("last")
+                        long_mid = _resolve_valid_mid(long_row, long_leg.option_type, spot_price)
                         if long_mid is None:
                             continue
                             
-                    new_premium = (short_mid - self.config.slippage)
+                    new_premium = max(0.0, short_mid - self.config.slippage) * short_ratio
                     if target_long_strike is not None:
-                        new_premium -= (long_mid + self.config.slippage)
+                        new_premium -= (long_mid + self.config.slippage) * long_ratio
                         
                     net_roll_credit = new_premium - exit_cost_per_contract
                     min_credit = rule.min_roll_premium if rule.min_roll_premium is not None else 0.0

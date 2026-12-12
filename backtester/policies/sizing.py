@@ -17,7 +17,8 @@ class RiskPctSizingPolicy:
         self.min_contracts = max(1, min_contracts)
 
     def calculate_contracts(self, portfolio: Any, setup: dict, market_data: dict) -> int:
-        equity = portfolio.get_total_equity()
+        alloc_eq = setup.get("allocated_equity")
+        equity = float(alloc_eq) if (alloc_eq is not None and alloc_eq > 0) else portfolio.get_total_equity()
         risk_budget = equity * self.risk_pct
         risk_per_unit = setup.get("risk_per_contract", 100.0)
         if risk_per_unit <= 0.0:
@@ -47,8 +48,13 @@ class DynamicVixSizingPolicy:
         self.min_contracts = min_contracts
 
     def calculate_contracts(self, portfolio: Any, setup: dict, market_data: dict) -> int:
-        equity = portfolio.get_total_equity()
-        vix = market_data.get("vix", 20.0) or 20.0
+        alloc_eq = setup.get("allocated_equity")
+        equity = float(alloc_eq) if (alloc_eq is not None and alloc_eq > 0) else portfolio.get_total_equity()
+        raw_vix = market_data.get("vix", 20.0)
+        if raw_vix is None or (isinstance(raw_vix, float) and math.isnan(raw_vix)):
+            vix = 20.0
+        else:
+            vix = float(raw_vix) or 20.0
         
         effective_risk = self.base_risk_pct
         if vix >= self.extreme_vix_threshold:

@@ -171,30 +171,54 @@ def apply_config_overrides(
             if new_legs and len(new_legs) > 0 and not all(str(l.get("option_type", "")).upper() == "UNDERLYING" for l in new_legs):
                 if k == "target_delta":
                     new_delta = float(v)
+                    anchor_orig = new_legs[0].get("target_delta")
+                    anchor_orig_f = float(anchor_orig) if anchor_orig is not None else None
                     for idx, leg in enumerate(new_legs):
                         is_offset_wing = idx > 0 and leg.get("strike_offset") is not None and leg.get("mode") != "DELTA"
-                        if idx == 0 or (leg.get("action") == "SELL" and not is_offset_wing):
+                        if idx == 0:
                             leg["target_delta"] = new_delta
                             leg["strike_offset"] = None
-                        elif not is_offset_wing and leg.get("action") == "BUY" and leg.get("target_delta") is not None:
-                            if float(leg["target_delta"]) >= new_delta:
-                                leg["target_delta"] = max(0.01, round(new_delta - 0.05, 4))
+                        elif not is_offset_wing and leg.get("target_delta") is not None:
+                            if anchor_orig_f is not None:
+                                diff = float(leg["target_delta"]) - anchor_orig_f
+                                leg["target_delta"] = max(0.01, min(0.99, round(new_delta + diff, 4)))
+                            else:
+                                leg["target_delta"] = new_delta
+                            leg["strike_offset"] = None
                 elif k == "target_dte":
-                    for leg in new_legs:
-                        leg["target_dte"] = int(v)
+                    new_dte = int(v)
+                    orig_dtes = [int(l["target_dte"]) for l in new_legs if l.get("target_dte") is not None]
+                    if len(set(orig_dtes)) > 1:
+                        # Preserve Calendar/Diagonal expiration spacing by shifting relative to front leg
+                        min_dte = min(orig_dtes)
+                        shift = new_dte - min_dte
+                        for leg in new_legs:
+                            if leg.get("target_dte") is not None:
+                                leg["target_dte"] = max(1, int(leg["target_dte"]) + shift)
+                    else:
+                        for leg in new_legs:
+                            leg["target_dte"] = new_dte
                 elif k == "strike_offset" and len(new_legs) > 1:
                     offset_mag = abs(float(v))
                     updated_any = False
                     for idx, leg in enumerate(new_legs):
-                        if idx > 0 and (leg.get("strike_offset") is not None or leg.get("action") == "BUY"):
-                            opt_type = str(leg.get("option_type", "P")).upper()
+                        prev_opt = str(new_legs[idx - 1].get("option_type", "P")).upper() if idx > 0 else None
+                        opt_type = str(leg.get("option_type", "P")).upper()
+                        if idx > 0 and (
+                            leg.get("strike_offset") is not None
+                            or (leg.get("action") == "BUY" and opt_type == prev_opt)
+                        ):
                             leg["strike_offset"] = -offset_mag if opt_type == "P" else offset_mag
                             leg["target_delta"] = None
                             updated_any = True
                     if not updated_any:
-                        opt_type = str(new_legs[1].get("option_type", "P")).upper()
-                        new_legs[1]["strike_offset"] = -offset_mag if opt_type == "P" else offset_mag
-                        new_legs[1]["target_delta"] = None
+                        opt0 = str(new_legs[0].get("option_type", "P")).upper()
+                        opt1 = str(new_legs[1].get("option_type", "P")).upper()
+                        act0 = str(new_legs[0].get("action", "")).upper()
+                        act1 = str(new_legs[1].get("action", "")).upper()
+                        if opt0 == opt1 and act0 != act1:
+                            new_legs[1]["strike_offset"] = -offset_mag if opt1 == "P" else offset_mag
+                            new_legs[1]["target_delta"] = None
             active_cfg_dict["legs"] = new_legs
         elif k == "sub_strategies" and isinstance(v, list):
             existing_subs = list(active_cfg_dict.get("sub_strategies") or [])
@@ -263,19 +287,27 @@ def _is_underlying_unit(legs: List[Any]) -> bool:
     )
 
 
+def _safe_contracts(val: Any) -> int:
+    try:
+        c = int(val)
+        return c if c >= 1 else 1
+    except (TypeError, ValueError):
+        return 1
+
+
 def _sanitize_legs_list(raw_legs: List[Any]) -> List[Any]:
     clean_legs = []
     for idx, leg in enumerate(raw_legs or []):
         if isinstance(leg, dict):
             l_copy = dict(leg)
             mode = l_copy.pop("mode", None)
-            if str(l_copy.get("option_type", "")).upper() == "UNDERLYING":
-                l_copy["option_type"] = "UNDERLYING"
+            opt_type = str(l_copy.get("option_type", "P")).upper()
+            l_copy["option_type"] = opt_type
+            if opt_type == "UNDERLYING":
                 l_copy["target_delta"] = None
                 l_copy["strike_offset"] = None
                 l_copy["target_dte"] = None
-                if not l_copy.get("contracts") or l_copy.get("contracts") < 1:
-                    l_copy["contracts"] = 1
+                l_copy["contracts"] = _safe_contracts(l_copy.get("contracts"))
                 clean_legs.append(l_copy)
                 continue
             if idx == 0:
@@ -285,12 +317,11 @@ def _sanitize_legs_list(raw_legs: List[Any]) -> List[Any]:
                 if mode == "OFFSET" or (l_copy.get("strike_offset") is not None and mode != "DELTA"):
                     l_copy["target_delta"] = None
                     if l_copy.get("strike_offset") is None:
-                        l_copy["strike_offset"] = -25.0 if l_copy.get("option_type") == "P" else 25.0
+                        l_copy["strike_offset"] = -25.0 if opt_type == "P" else 25.0
                 else:
                     l_copy["strike_offset"] = None
                     l_copy["target_delta"] = l_copy.get("target_delta") or 0.20
-            if not l_copy.get("contracts") or l_copy.get("contracts") < 1:
-                l_copy["contracts"] = 1
+            l_copy["contracts"] = _safe_contracts(l_copy.get("contracts"))
             clean_legs.append(l_copy)
         else:
             clean_legs.append(leg)
