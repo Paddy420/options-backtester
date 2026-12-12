@@ -168,7 +168,8 @@ def calculate_benchmark_metrics(
 
         vix_vals = [r.get("vix") for r in daily_records]
         if any(v is not None for v in vix_vals):
-            vix_ret_arr = np.array([float(v) if v is not None else np.nan for v in vix_vals[1:]], dtype=float)
+            # Use prior-close VIX (vix_vals[:-1]) to classify day t->t+1 return without 1-day lookahead bias
+            vix_ret_arr = np.array([float(v) if v is not None else np.nan for v in vix_vals[:-1]], dtype=float)
             vix_all_arr = np.array([float(v) if v is not None else np.nan for v in vix_vals], dtype=float)
             buckets = [
                 ("vix_lt_15", (vix_all_arr < 15.0), (vix_ret_arr < 15.0)),
@@ -219,8 +220,8 @@ def calculate_benchmark_metrics(
                 above_all = valid_sma & (prices_arr >= sma200)
                 below_all = valid_sma & (prices_arr < sma200)
                 trend_buckets = [
-                    ("above_sma200", above_all, above_all[1:]),
-                    ("below_sma200", below_all, below_all[1:]),
+                    ("above_sma200", above_all, above_all[:-1]),
+                    ("below_sma200", below_all, below_all[:-1]),
                 ]
                 trend_breakdown: Dict[str, Any] = {}
                 valid_days_total = int(np.sum(valid_sma))
@@ -694,7 +695,8 @@ def evaluate_custom_regime_on_series(
         (prices[1:] - prices[:-1]) / prices[:-1],
         0.0,
     )
-    ret_mask = day_mask[1:]
+    # Use day_mask[:-1] so day t->t+1 return is attributed to the regime known at close of day t (no 1-day lookahead)
+    ret_mask = day_mask[:-1]
     rfr_ret_arr = rfrs[1:]
     strat_stats = _compute_masked_return_stats(strat_rets, rfr_ret_arr, ret_mask)
     bnh_stats = _compute_masked_return_stats(bnh_rets, rfr_ret_arr, ret_mask)

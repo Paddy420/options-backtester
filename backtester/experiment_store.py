@@ -7,6 +7,15 @@ from backtester.strategy_classifier import classify_strategy, get_strategy_label
 from backtester.portfolio import extract_trade_pnl, extract_trade_return_pct
 from backtester.config import compute_config_hash
 
+class _ClosingConnection(sqlite3.Connection):
+    """sqlite3.Connection subclass that closes the connection when exiting a `with` block."""
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        try:
+            return super().__exit__(exc_type, exc_val, exc_tb)
+        finally:
+            self.close()
+
+
 class ExperimentStore:
     """
     SQLite-based persistence store for agentic research sessions,
@@ -39,10 +48,9 @@ class ExperimentStore:
         if parent_dir:
             os.makedirs(parent_dir, exist_ok=True)
 
-        conn = sqlite3.connect(self.db_path, timeout=15.0)
+        conn = sqlite3.connect(self.db_path, timeout=15.0, factory=_ClosingConnection)
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("PRAGMA synchronous=NORMAL;")
         except Exception:
             pass
@@ -50,6 +58,10 @@ class ExperimentStore:
 
     def _init_db(self):
         with self._get_connection() as conn:
+            try:
+                conn.execute("PRAGMA journal_mode=WAL;")
+            except Exception:
+                pass
             cursor = conn.cursor()
             
             # Sessions / Campaigns
@@ -310,7 +322,8 @@ class ExperimentStore:
             except Exception:
                 pass
 
-            # 7. Deduplicate existing runs with identical config_hash (keep newest run per hash)
+            # 7. Deduplicate existing runs with identical config_hash
+            # Prefer keeping runs that actually have trade_summaries / regime cache over empty dedup rows
             try:
                 dup_hashes = cursor.execute("""
                     SELECT config_hash, COUNT(*) as cnt
@@ -323,15 +336,19 @@ class ExperimentStore:
                 for dh in dup_hashes:
                     ch = dh["config_hash"]
                     sc_rows = cursor.execute(
-                        """SELECT sc.id as sc_id, sc.hypothesis_id, r.id as run_id
+                        """SELECT sc.id as sc_id, sc.hypothesis_id, r.id as run_id,
+                                  (SELECT COUNT(*) FROM trade_summaries ts WHERE ts.run_id = r.id) as ts_cnt,
+                                  (SELECT COUNT(*) FROM run_regime_cache rc WHERE rc.run_id = r.id) as rc_cnt
                            FROM strategy_configs sc
                            LEFT JOIN run_metrics r ON sc.hypothesis_id = r.hypothesis_id
                            WHERE sc.config_hash = ?
-                           ORDER BY COALESCE(r.id, sc.id) DESC""",
+                           ORDER BY (CASE WHEN ts_cnt > 0 THEN 1 ELSE 0 END) DESC,
+                                    (CASE WHEN rc_cnt > 0 THEN 1 ELSE 0 END) DESC,
+                                    COALESCE(r.id, sc.id) DESC""",
                         (ch,)
                     ).fetchall()
                     if len(sc_rows) > 1:
-                        # sc_rows[0] is newest, delete older duplicates
+                        # sc_rows[0] is the richest / newest run; delete redundant duplicates
                         for old in sc_rows[1:]:
                             del_run_id = old["run_id"]
                             del_hypo_id = old["hypothesis_id"]
@@ -339,6 +356,8 @@ class ExperimentStore:
                             if del_run_id:
                                 cursor.execute("DELETE FROM trade_summaries WHERE run_id = ?", (del_run_id,))
                                 cursor.execute("DELETE FROM shock_stress_results WHERE run_id = ?", (del_run_id,))
+                                cursor.execute("DELETE FROM run_regime_cache WHERE run_id = ?", (del_run_id,))
+                                cursor.execute("UPDATE sessions SET verified_best_run_id = NULL WHERE verified_best_run_id = ?", (del_run_id,))
                                 cursor.execute("DELETE FROM run_metrics WHERE id = ?", (del_run_id,))
                             cursor.execute("DELETE FROM strategy_configs WHERE id = ?", (del_sc_id,))
                             cursor.execute(
@@ -1093,9 +1112,11 @@ class ExperimentStore:
         """Traverses backwards up the parent chain to inspect mutation history."""
         lineage = []
         current_id = hypothesis_id
+        visited = set()
         with self._get_connection() as conn:
             cursor = conn.cursor()
-            while current_id:
+            while current_id and current_id not in visited:
+                visited.add(current_id)
                 row = cursor.execute("""
                     SELECT h.id, h.parent_id, h.hypothesis_text, h.economic_rationale, h.generation,
                            r.id AS run_id, r.sharpe_ratio, r.cagr, r.max_drawdown_pct, r.win_rate
@@ -1134,6 +1155,10 @@ class ExperimentStore:
         )
         cursor.execute(
             f"DELETE FROM shock_stress_results WHERE run_id IN ({found_placeholders})",
+            tuple(found_run_ids),
+        )
+        cursor.execute(
+            f"DELETE FROM run_regime_cache WHERE run_id IN ({found_placeholders})",
             tuple(found_run_ids),
         )
         cursor.execute(
