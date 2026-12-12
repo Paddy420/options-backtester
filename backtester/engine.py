@@ -902,6 +902,50 @@ class BacktestEngine:
                     return max(put_w, call_w)
         return None
 
+    @staticmethod
+    def _get_defined_butterfly_risk_points(selected_legs_data: List[Dict[str, Any]]) -> Optional[float]:
+        """
+        Returns the defined max risk in option points per 1 strategy unit if `selected_legs_data`
+        forms a same-expiration, same-option-type 3-leg Long Butterfly (+k K_low, -2k K_mid, +k K_high).
+        """
+        if len(selected_legs_data) != 3:
+            return None
+        opt_types = {l["cfg"].option_type for l in selected_legs_data}
+        if len(opt_types) != 1 or next(iter(opt_types)) not in ("C", "P"):
+            return None
+        exp_dates = {l["row"]["expire_date"] for l in selected_legs_data}
+        if len(exp_dates) != 1:
+            return None
+
+        opt_type = next(iter(opt_types))
+        longs = [l for l in selected_legs_data if l["cfg"].action == "BUY"]
+        shorts = [l for l in selected_legs_data if l["cfg"].action == "SELL"]
+        if len(longs) != 2 or len(shorts) != 1:
+            return None
+
+        longs.sort(key=lambda l: l["row"]["strike"])
+        low_l, high_l = longs[0], longs[1]
+        mid_s = shorts[0]
+        if not (low_l["row"]["strike"] < mid_s["row"]["strike"] < high_l["row"]["strike"]):
+            return None
+
+        k_low = low_l["cfg"].contracts
+        k_high = high_l["cfg"].contracts
+        k_mid = mid_s["cfg"].contracts
+        if k_low != k_high or k_mid != 2 * k_low:
+            return None
+
+        net_debit = low_l["mid"] + high_l["mid"] - 2.0 * mid_s["mid"]
+        upper_wing = high_l["row"]["strike"] - mid_s["row"]["strike"]
+        lower_wing = mid_s["row"]["strike"] - low_l["row"]["strike"]
+        if opt_type == "P":
+            broken_wing_excess = max(0.0, lower_wing - upper_wing)
+        else:
+            broken_wing_excess = max(0.0, upper_wing - lower_wing)
+
+        risk_pts = max(0.05, net_debit + broken_wing_excess) * k_low
+        return risk_pts
+
     def _select_legs_for_entry(
         self,
         quote_date: date,
@@ -1054,8 +1098,11 @@ class BacktestEngine:
             contracts = force_contracts
         elif sizing_policy is not None:
             spread_width = self._get_defined_spread_width(selected_legs_data)
+            bfly_risk_pts = self._get_defined_butterfly_risk_points(selected_legs_data) if spread_width is None else None
             if spread_width is not None:
                 risk_per_contract = spread_width * 100.0
+            elif bfly_risk_pts is not None:
+                risk_per_contract = bfly_risk_pts * 100.0
             else:
                 risk_per_contract = 100.0 * spot_price * 0.10
             setup = {
@@ -1069,8 +1116,11 @@ class BacktestEngine:
             contracts = max(1, contracts)
         elif sub.cfg.sizing_mode == "RISK_PCT":
             spread_width = self._get_defined_spread_width(selected_legs_data)
+            bfly_risk_pts = self._get_defined_butterfly_risk_points(selected_legs_data) if spread_width is None else None
             if spread_width is not None:
                 risk_per_contract = spread_width * 100.0
+            elif bfly_risk_pts is not None:
+                risk_per_contract = bfly_risk_pts * 100.0
             else:
                 # Estimate margin for 1 contract as the risk per contract
                 risk_per_contract = 0.0
@@ -1078,27 +1128,28 @@ class BacktestEngine:
                     cfg = leg_data["cfg"]
                     row = leg_data["row"]
                     mid = leg_data["mid"]
+                    ratio = max(1, int(cfg.contracts))
                     if cfg.option_type == "UNDERLYING":
                         sl = sub.cfg.exit_rules.stop_loss_pct
-                        risk_per_contract += (spot_price * sl) if (sl is not None and sl > 0) else spot_price
+                        risk_per_contract += ((spot_price * sl) if (sl is not None and sl > 0) else spot_price) * ratio
                         continue
                     strike = row["strike"]
                     if cfg.action == "BUY":
-                        risk_per_contract += mid * 100.0
+                        risk_per_contract += mid * 100.0 * ratio
                     else:  # SELL
                         if self.config.margin_mode == "CASH_SECURED" and cfg.option_type == "P":
-                            risk_per_contract += strike * 100.0
+                            risk_per_contract += strike * 100.0 * ratio
                         else:  # REG_T short or short call in CASH_SECURED
                             if cfg.option_type == "P":
                                 # Put is OTM when spot_price > strike
                                 otm = max(0.0, spot_price - strike)
                                 naked = max(0.10 * strike, mid + 0.20 * spot_price - otm, mid + 0.10 * strike)
-                                risk_per_contract += naked * 100.0
+                                risk_per_contract += naked * 100.0 * ratio
                             else:  # C
                                 # Call is OTM when spot_price < strike
                                 otm = max(0.0, strike - spot_price)
                                 naked = max(0.10 * strike, mid + 0.20 * spot_price - otm, mid + 0.10 * spot_price)
-                                risk_per_contract += naked * 100.0
+                                risk_per_contract += naked * 100.0 * ratio
                                 
             if risk_per_contract > 0.0:
                 allocated_equity = self.portfolio.get_total_equity() * sub.cfg.allocation_pct
@@ -1116,13 +1167,19 @@ class BacktestEngine:
         else:
             contracts = sub.cfg.fixed_contracts if getattr(sub.cfg, "fixed_contracts", None) else None  # Use each leg's static contracts count
             
-        # Create actual Leg objects
+        # Create actual Leg objects (preserve multi-leg ratios via contracts * cfg.contracts)
         selected_legs = []
         for leg_data in selected_legs_data:
             cfg = leg_data["cfg"]
             row = leg_data["row"]
             mid = leg_data["mid"]
-            leg_contracts = contracts if contracts is not None else cfg.contracts
+            if force_contracts is not None:
+                if len(selected_legs_data) == 1 and cfg.contracts == force_contracts:
+                    leg_contracts = force_contracts
+                else:
+                    leg_contracts = contracts * cfg.contracts
+            else:
+                leg_contracts = (contracts * cfg.contracts) if contracts is not None else cfg.contracts
             
             leg = Leg(
                 action=cfg.action,
@@ -1291,8 +1348,9 @@ class BacktestEngine:
                             new_kwargs["target_delta"] = rule.target_delta
                 modified_legs_cfg.append(LegConfig(**new_kwargs))
             
-            # Select new legs using our helper, forcing the exact contract size of the original trade's first leg to keep position size consistent
-            force_sz = trade.legs[0].contracts if trade.legs else 1
+            # Select new legs using our helper, preserving exact unit multiplier for multi-leg ratio structures
+            base_ratio = max(1, sub.cfg.legs[0].contracts) if (sub and sub.cfg.legs) else 1
+            force_sz = max(1, trade.legs[0].contracts // base_ratio) if trade.legs else 1
             force_exp = trade.legs[0].expire_date if getattr(rule, "keep_expiration", False) and trade.legs else None
             new_legs, _ = self._select_legs_for_entry(
                 quote_date, df_day, spot_price, modified_legs_cfg, force_contracts=force_sz, force_expiration=force_exp, sub=sub

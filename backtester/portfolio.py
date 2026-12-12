@@ -218,6 +218,47 @@ def calculate_legs_margin(legs: List[Leg], margin_mode: str, spot_price: float) 
     longs: List[List[Any]] = [[l, l.contracts] for l in option_legs if l.action == "BUY"]
     shorts: List[List[Any]] = [[l, l.contracts] for l in option_legs if l.action == "SELL"]
 
+    # 0. Same-expiration 3-Leg Long Butterfly netting (+1 K_low, -2 K_mid, +1 K_high)
+    # True defined max risk per unit = max(0, net_debit + broken_wing_excess) * 100
+    for opt_type in ("C", "P"):
+        exp_dates = sorted({s[0].expire_date for s in shorts if s[0].option_type == opt_type and s[1] >= 2})
+        for exp in exp_dates:
+            exp_shorts = sorted(
+                [s for s in shorts if s[0].option_type == opt_type and s[0].expire_date == exp and s[1] >= 2],
+                key=lambda x: x[0].strike,
+            )
+            for s_item in exp_shorts:
+                s_leg = s_item[0]
+                while s_item[1] >= 2:
+                    low_cands = sorted(
+                        [l for l in longs if l[0].option_type == opt_type and l[0].expire_date == exp and l[1] > 0 and l[0].strike < s_leg.strike],
+                        key=lambda x: x[0].strike,
+                        reverse=True,  # closest strike below short body first
+                    )
+                    high_cands = sorted(
+                        [l for l in longs if l[0].option_type == opt_type and l[0].expire_date == exp and l[1] > 0 and l[0].strike > s_leg.strike],
+                        key=lambda x: x[0].strike,  # closest strike above short body first
+                    )
+                    if not low_cands or not high_cands:
+                        break
+                    low_item, high_item = low_cands[0], high_cands[0]
+                    b_qty = min(low_item[1], s_item[1] // 2, high_item[1])
+                    if b_qty <= 0:
+                        break
+                    low_item[1] -= b_qty
+                    s_item[1] -= 2 * b_qty
+                    high_item[1] -= b_qty
+
+                    low_leg, high_leg = low_item[0], high_item[0]
+                    net_debit = _leg_price(low_leg) + _leg_price(high_leg) - 2.0 * _leg_price(s_leg)
+                    upper_wing = high_leg.strike - s_leg.strike
+                    lower_wing = s_leg.strike - low_leg.strike
+                    if opt_type == "P":
+                        broken_wing_excess = max(0.0, lower_wing - upper_wing)
+                    else:
+                        broken_wing_excess = max(0.0, upper_wing - lower_wing)
+                    margin += max(0.0, net_debit + broken_wing_excess) * 100.0 * b_qty
+
     # 1. Same-expiration vertical spreads, grouped by expiration for Iron Condor pairing
     verticals_by_exp: dict[date, dict[str, List[Tuple[float, int]]]] = {}
     for opt_type in ("C", "P"):
