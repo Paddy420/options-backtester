@@ -124,22 +124,40 @@ class TestAgentOrchestrator(unittest.TestCase):
             "underlying_last": [4300.0, 4280.0]
         }).write_csv(index_file)
 
-        pl.DataFrame([{
-            "quote_date": date(2023, 10, 2),
-            "underlying_last": 4300.0,
-            "expire_date": date(2023, 11, 3),
-            "dte": 32.0,
-            "strike": 4200.0,
-            "option_type": "P",
-            "bid": 4.0,
-            "ask": 4.2,
-            "last": 4.1,
-            "delta": -0.25,
-            "gamma": 0.01,
-            "theta": -0.05,
-            "vega": 0.10,
-            "implied_volatility": 0.20
-        }]).write_parquet(os.path.join(options_dir, "spx_eod_2023.parquet"))
+        pl.DataFrame([
+            {
+                "quote_date": date(2023, 10, 2),
+                "underlying_last": 4300.0,
+                "expire_date": date(2023, 11, 3),
+                "dte": 32.0,
+                "strike": 4200.0,
+                "option_type": "P",
+                "bid": 4.0,
+                "ask": 4.2,
+                "last": 4.1,
+                "delta": -0.25,
+                "gamma": 0.01,
+                "theta": -0.05,
+                "vega": 0.10,
+                "implied_volatility": 0.20
+            },
+            {
+                "quote_date": date(2023, 10, 3),
+                "underlying_last": 4280.0,
+                "expire_date": date(2023, 11, 3),
+                "dte": 31.0,
+                "strike": 4200.0,
+                "option_type": "P",
+                "bid": 1.0,
+                "ask": 1.2,
+                "last": 1.1,
+                "delta": -0.10,
+                "gamma": 0.01,
+                "theta": -0.05,
+                "vega": 0.10,
+                "implied_volatility": 0.18
+            },
+        ]).write_parquet(os.path.join(options_dir, "spx_eod_2023.parquet"))
 
         base_cfg = {
             "start_date": "2023-10-02",
@@ -181,22 +199,40 @@ class TestAgentOrchestrator(unittest.TestCase):
             "underlying_last": [4300.0, 4280.0]
         }).write_csv(index_file)
 
-        pl.DataFrame([{
-            "quote_date": date(2023, 10, 2),
-            "underlying_last": 4300.0,
-            "expire_date": date(2023, 11, 3),
-            "dte": 32.0,
-            "strike": 4200.0,
-            "option_type": "P",
-            "bid": 4.0,
-            "ask": 4.2,
-            "last": 4.1,
-            "delta": -0.25,
-            "gamma": 0.01,
-            "theta": -0.05,
-            "vega": 0.10,
-            "implied_volatility": 0.20
-        }]).write_parquet(os.path.join(options_dir, "spx_eod_2023.parquet"))
+        pl.DataFrame([
+            {
+                "quote_date": date(2023, 10, 2),
+                "underlying_last": 4300.0,
+                "expire_date": date(2023, 11, 3),
+                "dte": 32.0,
+                "strike": 4200.0,
+                "option_type": "P",
+                "bid": 4.0,
+                "ask": 4.2,
+                "last": 4.1,
+                "delta": -0.25,
+                "gamma": 0.01,
+                "theta": -0.05,
+                "vega": 0.10,
+                "implied_volatility": 0.20
+            },
+            {
+                "quote_date": date(2023, 10, 3),
+                "underlying_last": 4280.0,
+                "expire_date": date(2023, 11, 3),
+                "dte": 31.0,
+                "strike": 4200.0,
+                "option_type": "P",
+                "bid": 1.0,
+                "ask": 1.2,
+                "last": 1.1,
+                "delta": -0.10,
+                "gamma": 0.01,
+                "theta": -0.05,
+                "vega": 0.10,
+                "implied_volatility": 0.18
+            },
+        ]).write_parquet(os.path.join(options_dir, "spx_eod_2023.parquet"))
 
         base_cfg = {
             "strategy_name": "SPX 25-Delta Put",
@@ -241,22 +277,40 @@ class TestAgentOrchestrator(unittest.TestCase):
             "underlying_last": [4300.0, 4280.0]
         }).write_csv(index_file)
 
-        pl.DataFrame([{
-            "quote_date": date(2023, 10, 2),
-            "underlying_last": 4300.0,
-            "expire_date": date(2023, 11, 3),
-            "dte": 32.0,
-            "strike": 4200.0,
-            "option_type": "P",
-            "bid": 4.0,
-            "ask": 4.2,
-            "last": 4.1,
-            "delta": -0.25,
-            "gamma": 0.01,
-            "theta": -0.05,
-            "vega": 0.10,
-            "implied_volatility": 0.20
-        }]).write_parquet(os.path.join(options_dir, "spx_eod_2023.parquet"))
+        pl.DataFrame([
+            {
+                "quote_date": date(2023, 10, 2),
+                "underlying_last": 4300.0,
+                "expire_date": date(2023, 11, 3),
+                "dte": 32.0,
+                "strike": 4200.0,
+                "option_type": "P",
+                "bid": 4.0,
+                "ask": 4.2,
+                "last": 4.1,
+                "delta": -0.25,
+                "gamma": 0.01,
+                "theta": -0.05,
+                "vega": 0.10,
+                "implied_volatility": 0.20
+            },
+            {
+                "quote_date": date(2023, 10, 3),
+                "underlying_last": 4280.0,
+                "expire_date": date(2023, 11, 3),
+                "dte": 31.0,
+                "strike": 4200.0,
+                "option_type": "P",
+                "bid": 1.0,
+                "ask": 1.2,
+                "last": 1.1,
+                "delta": -0.10,
+                "gamma": 0.01,
+                "theta": -0.05,
+                "vega": 0.10,
+                "implied_volatility": 0.18
+            },
+        ]).write_parquet(os.path.join(options_dir, "spx_eod_2023.parquet"))
 
         # Base config with frontend-like conflicting delta & offset, mode field, and top-level overrides
         base_cfg = {
@@ -305,22 +359,40 @@ class TestAgentOrchestrator(unittest.TestCase):
             "underlying_last": [4300.0, 4280.0]
         }).write_csv(index_file)
 
-        pl.DataFrame([{
-            "quote_date": date(2023, 10, 2),
-            "underlying_last": 4300.0,
-            "expire_date": date(2023, 11, 3),
-            "dte": 32.0,
-            "strike": 4200.0,
-            "option_type": "P",
-            "bid": 4.0,
-            "ask": 4.2,
-            "last": 4.1,
-            "delta": -0.25,
-            "gamma": 0.01,
-            "theta": -0.05,
-            "vega": 0.10,
-            "implied_volatility": 0.20
-        }]).write_parquet(os.path.join(options_dir, "spx_eod_2023.parquet"))
+        pl.DataFrame([
+            {
+                "quote_date": date(2023, 10, 2),
+                "underlying_last": 4300.0,
+                "expire_date": date(2023, 11, 3),
+                "dte": 32.0,
+                "strike": 4200.0,
+                "option_type": "P",
+                "bid": 4.0,
+                "ask": 4.2,
+                "last": 4.1,
+                "delta": -0.25,
+                "gamma": 0.01,
+                "theta": -0.05,
+                "vega": 0.10,
+                "implied_volatility": 0.20
+            },
+            {
+                "quote_date": date(2023, 10, 3),
+                "underlying_last": 4280.0,
+                "expire_date": date(2023, 11, 3),
+                "dte": 31.0,
+                "strike": 4200.0,
+                "option_type": "P",
+                "bid": 1.0,
+                "ask": 1.2,
+                "last": 1.1,
+                "delta": -0.10,
+                "gamma": 0.01,
+                "theta": -0.05,
+                "vega": 0.10,
+                "implied_volatility": 0.18
+            },
+        ]).write_parquet(os.path.join(options_dir, "spx_eod_2023.parquet"))
 
         base_cfg = {
             "start_date": "2023-10-02",
@@ -497,22 +569,40 @@ class TestAgentOrchestrator(unittest.TestCase):
             "underlying_last": [4300.0, 4280.0]
         }).write_csv(index_file)
 
-        pl.DataFrame([{
-            "quote_date": date(2023, 10, 2),
-            "underlying_last": 4300.0,
-            "expire_date": date(2023, 11, 3),
-            "dte": 32.0,
-            "strike": 4200.0,
-            "option_type": "P",
-            "bid": 4.0,
-            "ask": 4.2,
-            "last": 4.1,
-            "delta": -0.25,
-            "gamma": 0.01,
-            "theta": -0.05,
-            "vega": 0.10,
-            "implied_volatility": 0.20
-        }]).write_parquet(os.path.join(options_dir, "spx_eod_2023.parquet"))
+        pl.DataFrame([
+            {
+                "quote_date": date(2023, 10, 2),
+                "underlying_last": 4300.0,
+                "expire_date": date(2023, 11, 3),
+                "dte": 32.0,
+                "strike": 4200.0,
+                "option_type": "P",
+                "bid": 4.0,
+                "ask": 4.2,
+                "last": 4.1,
+                "delta": -0.25,
+                "gamma": 0.01,
+                "theta": -0.05,
+                "vega": 0.10,
+                "implied_volatility": 0.20
+            },
+            {
+                "quote_date": date(2023, 10, 3),
+                "underlying_last": 4280.0,
+                "expire_date": date(2023, 11, 3),
+                "dte": 31.0,
+                "strike": 4200.0,
+                "option_type": "P",
+                "bid": 1.0,
+                "ask": 1.2,
+                "last": 1.1,
+                "delta": -0.10,
+                "gamma": 0.01,
+                "theta": -0.05,
+                "vega": 0.10,
+                "implied_volatility": 0.18
+            },
+        ]).write_parquet(os.path.join(options_dir, "spx_eod_2023.parquet"))
 
         base_cfg = {
             "start_date": "2023-10-02",

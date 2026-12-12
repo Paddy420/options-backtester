@@ -208,7 +208,11 @@ def apply_config_overrides(
                             leg.get("strike_offset") is not None
                             or (leg.get("action") == "BUY" and opt_type == prev_opt)
                         ):
-                            leg["strike_offset"] = -offset_mag if opt_type == "P" else offset_mag
+                            existing_off = leg.get("strike_offset")
+                            if existing_off is not None and float(existing_off) != 0.0:
+                                leg["strike_offset"] = -offset_mag if float(existing_off) < 0 else offset_mag
+                            else:
+                                leg["strike_offset"] = -offset_mag if opt_type == "P" else offset_mag
                             leg["target_delta"] = None
                             updated_any = True
                     if not updated_any:

@@ -575,3 +575,79 @@ def test_server_serialize_underlying_leg_and_hydrate_source_run_id(monkeypatch, 
     assert sub.sizing_mode == "RISK_PCT"
     assert sub.risk_pct == pytest.approx(0.04)
     assert sub.fixed_contracts == 3
+
+
+def test_butterfly_strike_offset_mutation_preserves_wing_signs():
+    """Mutating strike_offset on a Put Butterfly with [-25, +25] wings must keep opposite signs."""
+    bf_cfg = {
+        "legs": [
+            {"action": "SELL", "option_type": "P", "target_delta": 0.50, "target_dte": 30, "contracts": 2},
+            {"action": "BUY", "option_type": "P", "strike_offset": -25.0, "target_dte": 30, "contracts": 1},
+            {"action": "BUY", "option_type": "P", "strike_offset": 25.0, "target_dte": 30, "contracts": 1},
+        ]
+    }
+    mutated = apply_config_overrides(bf_cfg, {"strike_offset": 30})
+    assert mutated["legs"][0].get("strike_offset") is None
+    assert mutated["legs"][1]["strike_offset"] == pytest.approx(-30.0)
+    assert mutated["legs"][2]["strike_offset"] == pytest.approx(30.0)
+
+
+def test_hybrid_underlying_plus_option_unit_risk_separates_option_margin(tmp_path):
+    """_estimate_unit_risk_usd must not treat option legs as UNDERLYING notional on hybrid trades."""
+    qd = date(2023, 6, 1)
+    exp = date(2023, 7, 1)
+    idx_path = _make_index(tmp_path, [(qd, 4400.0)])
+    cfg = BacktestConfig(
+        symbol="SPX",
+        start_date=qd,
+        end_date=qd,
+        initial_capital=100_000.0,
+        slippage=0.0,
+        index_file_path=idx_path,
+        options_dir=str(tmp_path),
+        legs=[LegConfig(action="BUY", option_type="UNDERLYING", contracts=1)],
+        exit_rules=ExitRules(stop_loss_pct=0.10),
+    )
+    engine = BacktestEngine(cfg)
+    selected_legs_data = [
+        {"cfg": LegConfig(action="BUY", option_type="UNDERLYING", contracts=1), "row": {"strike": 4400.0, "expire_date": None}, "mid": 4400.0},
+        {"cfg": LegConfig(action="BUY", option_type="P", target_delta=0.20, target_dte=30, contracts=1), "row": {"strike": 4200.0, "expire_date": exp}, "mid": 12.0},
+    ]
+    risk = engine._estimate_unit_risk_usd(selected_legs_data, 4400.0, engine.sub_runtimes[0])
+    # UNDERLYING risk = 4400 * 0.10 = 440; Long Put risk = 12 * 100 = 1200 -> total = 1640 (not 440 + 440 = 880!)
+    assert risk == pytest.approx(1640.0)
+
+
+def test_calendar_recenter_preserves_expiration_spacing(tmp_path):
+    """RECENTER with rule.target_dte on a Calendar/Diagonal must preserve relative DTE spacing."""
+    qd = date(2023, 6, 1)
+    idx_path = _make_index(tmp_path, [(qd, 4400.0)])
+    cfg = BacktestConfig(
+        symbol="SPX",
+        start_date=qd,
+        end_date=qd,
+        initial_capital=100_000.0,
+        slippage=0.0,
+        index_file_path=idx_path,
+        options_dir=str(tmp_path),
+        legs=[
+            LegConfig(action="SELL", option_type="P", target_delta=0.50, target_dte=15, contracts=1),
+            LegConfig(action="BUY", option_type="P", strike_offset=0.0, target_dte=45, contracts=1),
+        ],
+    )
+    engine = BacktestEngine(cfg)
+    old_legs = [
+        Leg("SELL", "P", 4350.0, date(2023, 6, 16), 10.0, 1),
+        Leg("BUY", "P", 4350.0, date(2023, 7, 16), 30.0, 1),
+    ]
+    trade = Trade("T_CAL", qd, old_legs, underlying_last=4400.0)
+    rule = RollRule(trigger_event="DTE", trigger_value=15.0, roll_action="RECENTER", target_dte=30)
+
+    df_day = pl.DataFrame([
+        {"quote_date": qd, "expire_date": date(2023, 7, 1), "option_type": "P", "strike": 4400.0, "bid": 20.0, "ask": 20.0, "last": 20.0, "delta": -0.50, "underlying_last": 4400.0},
+        {"quote_date": qd, "expire_date": date(2023, 7, 31), "option_type": "P", "strike": 4400.0, "bid": 40.0, "ask": 40.0, "last": 40.0, "delta": -0.50, "underlying_last": 4400.0},
+    ])
+    rolled = engine._construct_rolled_legs(trade, rule, qd, df_day, 4400.0)
+    assert rolled is not None
+    assert rolled[0].expire_date == date(2023, 7, 1)
+    assert rolled[1].expire_date == date(2023, 7, 31)

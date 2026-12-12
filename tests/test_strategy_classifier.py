@@ -114,7 +114,7 @@ def test_run_level_strategy_filtering_in_leaderboard(tmp_path):
         hypothesis_id=h0,
         config_dict={"legs": [{"action": "SELL", "option_type": "P", "target_delta": 0.20, "target_dte": 45}]},
         policy_code=None,
-        metrics={"sharpe_ratio": 1.1, "cagr": 12.0, "max_drawdown_pct": -18.0, "win_rate": 0.85},
+        metrics={"sharpe_ratio": 1.1, "cagr": 12.0, "max_drawdown_pct": -18.0, "win_rate": 0.85, "total_trades": 10},
         closed_trades=[],
     )
 
@@ -129,7 +129,7 @@ def test_run_level_strategy_filtering_in_leaderboard(tmp_path):
             ]
         },
         policy_code=None,
-        metrics={"sharpe_ratio": 1.5, "cagr": 14.0, "max_drawdown_pct": -7.5, "win_rate": 0.82},
+        metrics={"sharpe_ratio": 1.5, "cagr": 14.0, "max_drawdown_pct": -7.5, "win_rate": 0.82, "total_trades": 10},
         closed_trades=[],
     )
 
