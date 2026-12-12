@@ -109,6 +109,33 @@
 	let rollMinPremium = $state<number>(0.00);
 	let additionalRollRules = $state<any[]>([]);
 
+	// Optional Rebalancing State (disabled by default, opt-in)
+	let rebalanceEnabled = $state(false);
+	let rebalanceTriggerMode = $state<'CALENDAR' | 'DRIFT' | 'CALENDAR_OR_DRIFT'>('CALENDAR');
+	let rebalanceFrequency = $state<'WEEKLY' | 'MONTHLY' | 'QUARTERLY' | 'YEARLY'>('MONTHLY');
+	let rebalanceDriftThresholdPct = $state<number | null>(null);
+	let rebalanceScaleOpenOptions = $state(false);
+	let rebalanceMinDteForScaleUp = $state<number>(7);
+	let showRebalanceEvents = $state(false);
+
+	function buildRebalancePayload(): any | undefined {
+		if (!rebalanceEnabled) return undefined;
+		const driftVal =
+			rebalanceDriftThresholdPct !== null && rebalanceDriftThresholdPct !== undefined && !Number.isNaN(Number(rebalanceDriftThresholdPct)) && Number(rebalanceDriftThresholdPct) > 0
+				? Number(rebalanceDriftThresholdPct) / 100.0
+				: rebalanceTriggerMode === 'DRIFT' || rebalanceTriggerMode === 'CALENDAR_OR_DRIFT'
+					? 0.10
+					: null;
+		return {
+			enabled: true,
+			trigger_mode: rebalanceTriggerMode,
+			frequency: rebalanceFrequency,
+			drift_threshold_pct: driftVal,
+			scale_open_options: rebalanceScaleOpenOptions,
+			min_dte_for_scale_up: Math.max(0, Math.round(Number(rebalanceMinDteForScaleUp) || 0))
+		};
+	}
+
 	function buildPrimaryRollRule(): any {
 		const rule: any = {
 			trigger_event: rollTrigger,
@@ -940,6 +967,24 @@
 		} else if (options.resetMissingAdvanced) {
 			closeOpenTradesOnEnd = false;
 		}
+		if (cfg.rebalance && typeof cfg.rebalance === 'object' && cfg.rebalance.enabled) {
+			rebalanceEnabled = true;
+			rebalanceTriggerMode = cfg.rebalance.trigger_mode || 'CALENDAR';
+			rebalanceFrequency = cfg.rebalance.frequency || 'MONTHLY';
+			rebalanceDriftThresholdPct =
+				cfg.rebalance.drift_threshold_pct !== undefined && cfg.rebalance.drift_threshold_pct !== null
+					? Math.round(Number(cfg.rebalance.drift_threshold_pct) * 10000) / 100
+					: null;
+			rebalanceScaleOpenOptions = Boolean(cfg.rebalance.scale_open_options);
+			rebalanceMinDteForScaleUp = cfg.rebalance.min_dte_for_scale_up ?? 7;
+		} else if (options.resetMissingAdvanced || cfg.rebalance === null || (cfg.rebalance && cfg.rebalance.enabled === false)) {
+			rebalanceEnabled = false;
+			rebalanceTriggerMode = 'CALENDAR';
+			rebalanceFrequency = 'MONTHLY';
+			rebalanceDriftThresholdPct = null;
+			rebalanceScaleOpenOptions = false;
+			rebalanceMinDteForScaleUp = 7;
+		}
 
 		if (cfg.legs && Array.isArray(cfg.legs) && cfg.legs.length > 0) {
 			legs = cfg.legs.map((l: any, i: number) => ({
@@ -1040,7 +1085,8 @@
 			exit_rules: serializeStudioExitRules(),
 			roll_rules: buildRollRules(),
 			policy_code: policyCode.trim() ? policyCode.trim() : undefined,
-			sub_strategies: subPayload
+			sub_strategies: subPayload,
+			rebalance: buildRebalancePayload()
 		};
 
 		try {
@@ -1580,7 +1626,8 @@
 			close_open_trades_on_end: closeOpenTradesOnEnd,
 			roll_rules: buildRollRules(),
 			policy_code: policyCode || undefined,
-			sub_strategies: subPayload
+			sub_strategies: subPayload,
+			rebalance: buildRebalancePayload()
 		};
 
 		try {
@@ -1808,7 +1855,8 @@
 			sharpe_frequency: sharpeFrequency,
 			close_open_trades_on_end: closeOpenTradesOnEnd,
 			policy_code: policyCode.trim() ? policyCode.trim() : undefined,
-			sub_strategies: subPayload
+			sub_strategies: subPayload,
+			rebalance: buildRebalancePayload()
 		};
 	}
 
@@ -5557,6 +5605,120 @@
 					</div>
 					{/if}
 
+					<!-- Section 2.6: Optional Portfolio & Position-Sizing Rebalancing -->
+					<div class="rounded-xl border border-slate-800 bg-slate-900/80 p-4 shadow-xl">
+						<div class="flex items-center justify-between gap-3">
+							<div class="flex items-center gap-2">
+								<Sliders class="h-4 w-4 text-cyan-400" />
+								<div>
+									<h3 class="text-xs font-bold uppercase tracking-wider text-slate-200 flex flex-wrap items-center gap-2">
+										<span>Rebalancing (Optional)</span>
+										{#if rebalanceEnabled}
+											<span class="rounded bg-cyan-500/20 border border-cyan-500/30 px-1.5 py-0.5 text-[9px] font-bold text-cyan-300 normal-case tracking-normal">
+												Aktiv ({rebalanceTriggerMode === 'DRIFT' ? `Drift ≥ ${rebalanceDriftThresholdPct ?? 10}%` : rebalanceFrequency})
+											</span>
+										{/if}
+									</h3>
+									<p class="text-[10px] text-slate-400">
+										Optionale Allokations- &amp; Positionsgrößen-Anpassung (Underlying &amp; optional offene Optionen)
+									</p>
+								</div>
+							</div>
+							<label class="relative inline-flex items-center cursor-pointer shrink-0">
+								<input type="checkbox" bind:checked={rebalanceEnabled} class="sr-only peer" />
+								<div class="w-9 h-5 bg-slate-700 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-cyan-500"></div>
+							</label>
+						</div>
+
+						{#if rebalanceEnabled}
+							<div class="mt-3 pt-3 border-t border-slate-800 space-y-3">
+								<div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+									<div>
+										<label for="reb-trigger-mode" class="block text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+											Trigger-Modus
+										</label>
+										<select
+											id="reb-trigger-mode"
+											bind:value={rebalanceTriggerMode}
+											onchange={() => {
+												if ((rebalanceTriggerMode === 'DRIFT' || rebalanceTriggerMode === 'CALENDAR_OR_DRIFT') && (!rebalanceDriftThresholdPct || rebalanceDriftThresholdPct <= 0)) {
+													rebalanceDriftThresholdPct = 10;
+												}
+											}}
+											class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white focus:border-cyan-500 focus:outline-none"
+										>
+											<option value="CALENDAR">Kalender (periodisch)</option>
+											<option value="DRIFT">Drift-Threshold (sofort)</option>
+											<option value="CALENDAR_OR_DRIFT">Kalender oder Drift</option>
+										</select>
+									</div>
+
+									{#if rebalanceTriggerMode === 'CALENDAR' || rebalanceTriggerMode === 'CALENDAR_OR_DRIFT'}
+										<div>
+											<label for="reb-frequency" class="block text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+												Frequenz
+											</label>
+											<select
+												id="reb-frequency"
+												bind:value={rebalanceFrequency}
+												class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white focus:border-cyan-500 focus:outline-none"
+											>
+												<option value="WEEKLY">Wöchentlich</option>
+												<option value="MONTHLY">Monatlich</option>
+												<option value="QUARTERLY">Quartalsweise</option>
+												<option value="YEARLY">Jährlich</option>
+											</select>
+										</div>
+									{/if}
+
+									<div>
+										<label for="reb-drift-pct" class="block text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+											Rel. Drift-Schwelle (%) {rebalanceTriggerMode === 'CALENDAR' ? '(optional)' : ''}
+										</label>
+										<input
+											id="reb-drift-pct"
+											type="number"
+											min="0"
+											max="100"
+											step="1"
+											placeholder={rebalanceTriggerMode === 'CALENDAR' ? 'z.B. 10 (leer = immer)' : 'z.B. 10'}
+											bind:value={rebalanceDriftThresholdPct}
+											class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-white placeholder-slate-500 focus:border-cyan-500 focus:outline-none"
+										/>
+									</div>
+								</div>
+
+								<div class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2">
+									<label class="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+										<input
+											type="checkbox"
+											bind:checked={rebalanceScaleOpenOptions}
+											class="rounded border-slate-700 bg-slate-950 text-cyan-500 focus:ring-cyan-500"
+										/>
+										<span>Offene Options-Trades aktiv skalieren (Partial Close / Add-On)</span>
+									</label>
+
+									{#if rebalanceScaleOpenOptions}
+										<div class="flex items-center gap-2">
+											<label for="reb-min-dte" class="text-[11px] text-slate-400">
+												Min. DTE für Aufstockung:
+											</label>
+											<input
+												id="reb-min-dte"
+												type="number"
+												min="0"
+												max="365"
+												step="1"
+												bind:value={rebalanceMinDteForScaleUp}
+												class="w-16 rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-xs text-white focus:border-cyan-500 focus:outline-none"
+											/>
+										</div>
+									{/if}
+								</div>
+							</div>
+						{/if}
+					</div>
+
 					<!-- Section 3: Composable Python Policy Drawer -->
 					<div class="rounded-xl border border-slate-800 bg-slate-900/80 p-4 shadow-xl">
 						<div class="flex items-center justify-between">
@@ -5765,6 +5927,110 @@
 										</tbody>
 									</table>
 								</div>
+							</div>
+						{/if}
+
+						<!-- Section 4a-ter: Rebalancing Summary & Event Log -->
+						{#if backtestMetrics.rebalance_summary}
+							{@const rebSum = backtestMetrics.rebalance_summary}
+							{@const rebEvents = Array.isArray(backtestMetrics.rebalance_events) ? backtestMetrics.rebalance_events : []}
+							<div class="rounded-xl border border-cyan-900/50 bg-slate-900/90 p-4 shadow-xl space-y-3">
+								<div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2">
+									<div class="flex items-center gap-2">
+										<Sliders class="h-4 w-4 text-cyan-400" />
+										<h3 class="text-xs font-bold uppercase tracking-wider text-slate-200">
+											Rebalancing-Auswertung
+										</h3>
+									</div>
+									{#if rebEvents.length > 0}
+										<button
+											type="button"
+											onclick={() => (showRebalanceEvents = !showRebalanceEvents)}
+											class="rounded border border-cyan-500/30 bg-cyan-500/10 hover:bg-cyan-500/20 px-2 py-0.5 text-[11px] font-medium text-cyan-300 transition"
+										>
+											{showRebalanceEvents ? 'Events ausblenden' : `Event-Log anzeigen (${rebEvents.length})`}
+										</button>
+									{/if}
+								</div>
+
+								<div class="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs font-mono">
+									<div class="rounded-lg border border-slate-800 bg-slate-950/60 p-2.5">
+										<div class="font-sans text-[10px] uppercase text-slate-400">Events (Tage)</div>
+										<div class="mt-0.5 text-sm font-bold text-cyan-300">
+											{rebSum.total_events} <span class="text-[11px] font-normal text-slate-400">({rebSum.rebalance_days}d)</span>
+										</div>
+									</div>
+									<div class="rounded-lg border border-slate-800 bg-slate-950/60 p-2.5">
+										<div class="font-sans text-[10px] uppercase text-slate-400">Trim / Top-Up</div>
+										<div class="mt-0.5 text-sm font-bold text-slate-200">
+											<span class="text-amber-400">{rebSum.trim_count}</span> / <span class="text-emerald-400">{rebSum.top_up_count}</span>
+										</div>
+									</div>
+									<div class="rounded-lg border border-slate-800 bg-slate-950/60 p-2.5">
+										<div class="font-sans text-[10px] uppercase text-slate-400">Turnover</div>
+										<div class="mt-0.5 text-sm font-bold text-slate-200">
+											${Number(rebSum.total_turnover ?? 0).toLocaleString(undefined, { maximumFractionDigits: 0 })}
+										</div>
+									</div>
+									<div class="rounded-lg border border-slate-800 bg-slate-950/60 p-2.5">
+										<div class="font-sans text-[10px] uppercase text-slate-400">Slippage-Kosten</div>
+										<div class="mt-0.5 text-sm font-bold text-rose-400">
+											${Number(rebSum.total_slippage_cost ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+										</div>
+									</div>
+									<div class="rounded-lg border border-slate-800 bg-slate-950/60 p-2.5">
+										<div class="font-sans text-[10px] uppercase text-slate-400">Real. Teil-PnL</div>
+										<div class="mt-0.5 text-sm font-bold {(rebSum.total_realized_pnl ?? 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'}">
+											{(rebSum.total_realized_pnl ?? 0) >= 0 ? '+' : ''}${Number(rebSum.total_realized_pnl ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+										</div>
+									</div>
+								</div>
+
+								{#if showRebalanceEvents && rebEvents.length > 0}
+									<div class="overflow-x-auto max-h-64 overflow-y-auto border-t border-slate-800 pt-2">
+										<table class="w-full text-left text-[11px] font-mono">
+											<thead class="text-[10px] uppercase text-slate-400 border-b border-slate-800 font-sans sticky top-0 bg-slate-900">
+												<tr>
+													<th class="p-1.5">Datum</th>
+													<th class="p-1.5">Strategie</th>
+													<th class="p-1.5">Trigger</th>
+													<th class="p-1.5">Aktion</th>
+													<th class="p-1.5">Einheiten</th>
+													<th class="p-1.5">Drift</th>
+													<th class="p-1.5 text-right">Turnover</th>
+													<th class="p-1.5 text-right">Real. PnL</th>
+												</tr>
+											</thead>
+											<tbody class="divide-y divide-slate-800/60">
+												{#each rebEvents as ev}
+													<tr class="hover:bg-slate-800/40">
+														<td class="p-1.5 text-slate-300">{ev.date}</td>
+														<td class="p-1.5 font-sans text-slate-200">{ev.strategy_name || ev.strategy_id}</td>
+														<td class="p-1.5 text-slate-400">{ev.trigger}</td>
+														<td class="p-1.5">
+															<span class="rounded px-1.5 py-0.5 text-[10px] font-bold {ev.action === 'TRIM' ? 'bg-amber-500/20 text-amber-300' : 'bg-emerald-500/20 text-emerald-300'}">
+																{ev.action}
+															</span>
+														</td>
+														<td class="p-1.5 text-slate-200">
+															{ev.units_before} &rarr; {ev.units_after}
+															<span class="text-slate-400">({ev.delta_units > 0 ? `+${ev.delta_units}` : ev.delta_units})</span>
+														</td>
+														<td class="p-1.5 text-slate-300">
+															{ev.drift_before_pct}% &rarr; {ev.drift_after_pct}%
+														</td>
+														<td class="p-1.5 text-right text-slate-300">
+															${Number(ev.turnover ?? 0).toLocaleString(undefined, { maximumFractionDigits: 0 })}
+														</td>
+														<td class="p-1.5 text-right {(ev.realized_pnl ?? 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'}">
+															{(ev.realized_pnl ?? 0) >= 0 ? '+' : ''}${Number(ev.realized_pnl ?? 0).toFixed(2)}
+														</td>
+													</tr>
+												{/each}
+											</tbody>
+										</table>
+									</div>
+								{/if}
 							</div>
 						{/if}
 

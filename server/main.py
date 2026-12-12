@@ -292,6 +292,14 @@ def _build_default_hypothesis_summary(config: BacktestConfig) -> tuple[str, str]
         rationale_parts.append(f"Exits: {'; '.join(config.exit_rules.custom_exit_rules)}")
     if config.roll_rules:
         rationale_parts.append(f"Rolls: {'; '.join([f'{r.trigger_event}->{r.roll_action}' for r in config.roll_rules])}")
+    if config.rebalance and config.rebalance.enabled:
+        reb = config.rebalance
+        reb_desc = f"{reb.trigger_mode}"
+        if reb.trigger_mode in ("CALENDAR", "CALENDAR_OR_DRIFT"):
+            reb_desc += f"/{reb.frequency}"
+        if reb.drift_threshold_pct is not None and reb.drift_threshold_pct > 0:
+            reb_desc += f" (±{reb.drift_threshold_pct * 100:.0f}%)"
+        rationale_parts.append(f"Rebalance: {reb_desc}")
 
     return hypo_text, " | ".join(rationale_parts)
 

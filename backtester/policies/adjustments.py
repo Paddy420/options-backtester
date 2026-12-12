@@ -34,18 +34,23 @@ class StandardExitPolicy:
         chain: pl.DataFrame,
         market_data: dict
     ) -> List[OrderAction]:
-        premium_mag = abs(trade.initial_net_premium)
+        if getattr(trade, "rebalance_count", 0) > 0 and hasattr(trade, "get_open_pnl") and hasattr(trade, "get_open_net_premium"):
+            pnl = trade.get_open_pnl()
+            premium_mag = abs(trade.get_open_net_premium())
+        else:
+            pnl = trade.get_m2m_pnl()
+            premium_mag = abs(trade.initial_net_premium)
 
         # 1. Profit Target Check
         if self.profit_target_pct is not None and premium_mag > 0:
             target_pnl = premium_mag * self.profit_target_pct
-            if trade.get_m2m_pnl() >= target_pnl:
+            if pnl >= target_pnl:
                 return [CloseTradeAction(reason=f"Profit Target ({self.profit_target_pct * 100:.0f}%)")]
 
         # 2. Stop Loss Check
         if self.stop_loss_pct is not None and premium_mag > 0:
             loss_limit = -premium_mag * self.stop_loss_pct
-            if trade.get_m2m_pnl() <= loss_limit:
+            if pnl <= loss_limit:
                 return [CloseTradeAction(reason=f"Stop Loss ({self.stop_loss_pct * 100:.0f}%)")]
 
         # 3. DTE Limit Check (option legs only)

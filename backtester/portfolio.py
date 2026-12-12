@@ -1,5 +1,6 @@
 from datetime import date
-from typing import Any, List, Literal, Optional, Tuple
+import math
+from typing import Any, Dict, List, Literal, Optional, Tuple
 import polars as pl
 import logging
 
@@ -399,8 +400,113 @@ class Trade:
 
         # Net cash flow at entry (positive = credit received, negative = debit paid)
         self.initial_net_premium = sum(-leg.get_entry_value() for leg in self.legs)
-        # Tracks realized PnL from individual legs closed or rolled prior to full trade exit
+        # Tracks realized PnL from individual legs closed, rolled, or trimmed prior to full trade exit
         self.closed_legs_pnl: float = 0.0
+        # Tracks how many in-place rebalancing adjustments have been applied to this trade
+        self.rebalance_count: int = 0
+
+    def get_unit_structure(self) -> Tuple[int, List[int]]:
+        """
+        Returns (current_units, leg_ratios) preserving exact multi-leg ratios via GCD.
+        For example, a 1:2:1 butterfly with contracts [3, 6, 3] returns (3, [1, 2, 1]).
+        """
+        if not self.legs:
+            return 0, []
+        counts = [max(0, int(leg.contracts)) for leg in self.legs]
+        if any(c <= 0 for c in counts):
+            return 0, [0 for _ in counts]
+        g = counts[0]
+        for c in counts[1:]:
+            g = math.gcd(g, c)
+        if g <= 0:
+            return 0, [0 for _ in counts]
+        return g, [c // g for c in counts]
+
+    def get_open_pnl(self) -> float:
+        """Returns M2M P&L of currently open legs (excluding previously realized trims)."""
+        return sum(leg.get_pnl() for leg in self.legs)
+
+    def get_open_net_premium(self) -> float:
+        """Returns net entry value basis of currently open legs."""
+        return sum(-leg.get_entry_value() for leg in self.legs)
+
+    def adjust_units(self, delta_units: int, slippage: float) -> Dict[str, float]:
+        """
+        Adjusts the trade size in-place by `delta_units` whole ratio-units (positive = top-up, negative = trim).
+        Does NOT allow reducing to 0 or below (caller should close the trade instead).
+        Returns dict with: cash_flow, realized_pnl, slippage_cost, turnover, units_before, units_after.
+        """
+        current_units, ratios = self.get_unit_structure()
+        if current_units <= 0 or delta_units == 0:
+            return {
+                "cash_flow": 0.0,
+                "realized_pnl": 0.0,
+                "slippage_cost": 0.0,
+                "turnover": 0.0,
+                "units_before": current_units,
+                "units_after": current_units,
+            }
+
+        new_units = current_units + delta_units
+        if new_units <= 0:
+            raise ValueError(
+                f"Cannot adjust trade {self.id} by {delta_units} units from {current_units}; use close_trade instead."
+            )
+
+        cash_flow = 0.0
+        realized_pnl = 0.0
+        slippage_cost = 0.0
+        turnover = 0.0
+
+        if delta_units < 0:
+            k = -delta_units
+            for leg, ratio in zip(self.legs, ratios):
+                delta_c = k * ratio
+                if leg.action == "BUY":
+                    exec_px = max(0.0, leg.current_price - slippage)
+                    cf = exec_px * leg.multiplier * delta_c
+                    slice_pnl = (exec_px - leg.entry_price) * leg.multiplier * delta_c
+                else:
+                    exec_px = max(0.0, leg.current_price + slippage)
+                    cf = -exec_px * leg.multiplier * delta_c
+                    slice_pnl = (leg.entry_price - exec_px) * leg.multiplier * delta_c
+
+                leg.contracts -= delta_c
+                cash_flow += cf
+                realized_pnl += slice_pnl
+                slippage_cost += abs(exec_px - leg.current_price) * leg.multiplier * delta_c
+                turnover += abs(exec_px * leg.multiplier * delta_c)
+
+            self.closed_legs_pnl += realized_pnl
+        else:
+            k = delta_units
+            for leg, ratio in zip(self.legs, ratios):
+                delta_c = k * ratio
+                if leg.action == "BUY":
+                    exec_px = leg.current_price + slippage
+                    cf = -exec_px * leg.multiplier * delta_c
+                else:
+                    exec_px = max(0.0, leg.current_price - slippage)
+                    cf = exec_px * leg.multiplier * delta_c
+
+                new_c = leg.contracts + delta_c
+                leg.entry_price = (leg.entry_price * leg.contracts + exec_px * delta_c) / new_c
+                leg.contracts = new_c
+                cash_flow += cf
+                slippage_cost += abs(exec_px - leg.current_price) * leg.multiplier * delta_c
+                turnover += abs(exec_px * leg.multiplier * delta_c)
+
+            self.initial_net_premium += cash_flow
+
+        self.rebalance_count += 1
+        return {
+            "cash_flow": cash_flow,
+            "realized_pnl": realized_pnl,
+            "slippage_cost": slippage_cost,
+            "turnover": turnover,
+            "units_before": current_units,
+            "units_after": new_units,
+        }
 
     def update_state(self, quote_date: date, df_day: pl.DataFrame, chain_lookup: Optional[dict] = None) -> None:
         """
@@ -455,8 +561,12 @@ class Trade:
         if self.status == "CLOSED":
             return False
 
-        pnl = self.get_m2m_pnl()
-        premium_mag = abs(self.initial_net_premium)
+        if getattr(self, "rebalance_count", 0) > 0:
+            pnl = self.get_open_pnl()
+            premium_mag = abs(self.get_open_net_premium())
+        else:
+            pnl = self.get_m2m_pnl()
+            premium_mag = abs(self.initial_net_premium)
 
         # 1. Profit Target Check
         if profit_target_pct is not None and premium_mag > 0 and pnl >= profit_target_pct * premium_mag:
@@ -654,6 +764,31 @@ class Portfolio:
         
         self.active_trades.remove(trade)
         self.closed_trades.append(trade)
+
+    def adjust_trade_units(self, trade: Trade, delta_units: int, slippage: float) -> Dict[str, float]:
+        """
+        Applies an in-place unit adjustment (partial trim or top-up) to an active trade
+        and updates portfolio cash accordingly.
+        """
+        if trade not in self.active_trades:
+            raise ValueError(f"Trade {trade.id} is not active in portfolio.")
+        res = trade.adjust_units(delta_units, slippage)
+        self.cash += res["cash_flow"]
+        return res
+
+    def get_sub_strategy_underlying_value(self, strategy_id: str) -> float:
+        """
+        Returns the total absolute mark-to-market notional value of active UNDERLYING legs
+        belonging to a specific sub-strategy.
+        """
+        total = 0.0
+        for trade in self.active_trades:
+            if getattr(trade, "strategy_id", "main") != strategy_id:
+                continue
+            for leg in trade.legs:
+                if leg.option_type == "UNDERLYING" and leg.contracts > 0:
+                    total += abs(leg.get_m2m())
+        return total
 
     def roll_trade(self, trade: Trade, quote_date: date, slippage: float, reason: str, 
                    new_legs: List[Leg], new_trade_id: str, underlying_last: float = 0.0,
