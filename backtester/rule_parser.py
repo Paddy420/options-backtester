@@ -112,6 +112,49 @@ class PolarsTransformer(ast.NodeTransformer):
             left = ast.BinOp(left=left, op=ast.BitAnd(), right=right)
         return left
 
+def _normalize_decimal_commas(rule: str) -> str:
+    """
+    Replaces European decimal commas (e.g. 1,5 -> 1.5) while preserving argument-separator commas
+    inside whitelisted multi-argument function calls like min(10,20), max(1,2), round(x,2).
+    """
+    out = []
+    i = 0
+    n = len(rule)
+    fn_paren_depths: list[int] = []
+    depth = 0
+    while i < n:
+        ch = rule[i]
+        if ch == "(":
+            # Check if preceded by min/max/round identifier
+            prefix = rule[:i].rstrip()
+            m = re.search(r"\b(min|max|round)$", prefix, re.IGNORECASE)
+            depth += 1
+            if m:
+                fn_paren_depths.append(depth)
+            out.append(ch)
+            i += 1
+        elif ch == ")":
+            if fn_paren_depths and fn_paren_depths[-1] == depth:
+                fn_paren_depths.pop()
+            depth = max(0, depth - 1)
+            out.append(ch)
+            i += 1
+        elif (
+            ch == ","
+            and not fn_paren_depths
+            and i > 0
+            and i + 1 < n
+            and rule[i - 1].isdigit()
+            and rule[i + 1].isdigit()
+        ):
+            out.append(".")
+            i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
 def parse_and_rewrite_rule(rule: str) -> tuple[str, str, dict]:
     """
     Parses a custom rule string (e.g. "(price - ema(21)) / atr(14) > 1.5")
@@ -120,8 +163,8 @@ def parse_and_rewrite_rule(rule: str) -> tuple[str, str, dict]:
       - python_expr_str: for exit evaluation in Python (e.g. "(underlying_last - ema_21) / atr_14 > 1.5")
       - indicators: dictionary of indicator types and periods found, e.g. {"sma": [50], "ema": [21], "atr": [14]}
     """
-    # Replace decimal commas with periods (e.g. 1,5 -> 1.5)
-    rule = re.sub(r"(\d+),(\d+)", r"\1.\2", rule)
+    # Replace decimal commas with periods (e.g. 1,5 -> 1.5) without breaking min(10,20)/max(1,2)/round(x,2)
+    rule = _normalize_decimal_commas(rule)
     
     # Find all indicators with optional spaces
     indicators = {
@@ -138,6 +181,8 @@ def parse_and_rewrite_rule(rule: str) -> tuple[str, str, dict]:
         pattern = re.compile(rf"\b{ind}\s*\(\s*(\d+)\s*\)", re.IGNORECASE)
         for match in pattern.finditer(rule):
             period = int(match.group(1))
+            if period <= 0:
+                raise ValueError(f"Indicator '{ind}({period})' must have a positive period >= 1.")
             if period not in indicators[ind]:
                 indicators[ind].append(period)
                 

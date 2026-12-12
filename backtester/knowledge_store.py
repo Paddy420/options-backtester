@@ -124,6 +124,15 @@ def classify_hypothesis_bucket(meta: Dict[str, Any]) -> str:
     return "OPEN"
 
 
+class _ClosingConnection(sqlite3.Connection):
+    """sqlite3.Connection subclass that closes the connection when exiting a `with` block."""
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        try:
+            return super().__exit__(exc_type, exc_val, exc_tb)
+        finally:
+            self.close()
+
+
 class KnowledgeStore:
     """
     Manages the Karpathy-style modular LLM-Wiki knowledge base:
@@ -171,10 +180,9 @@ class KnowledgeStore:
         self.sync_all_indexes()
 
     def _get_conn(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=15.0)
+        conn = sqlite3.connect(self.db_path, timeout=15.0, factory=_ClosingConnection)
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("PRAGMA synchronous=NORMAL;")
         except Exception:
             pass
@@ -188,6 +196,10 @@ class KnowledgeStore:
             if db_dir:
                 os.makedirs(db_dir, exist_ok=True)
             with self._get_conn() as conn:
+                try:
+                    conn.execute("PRAGMA journal_mode=WAL;")
+                except Exception:
+                    pass
                 conn.execute("""
                     CREATE TABLE IF NOT EXISTS knowledge_entries (
                         id TEXT PRIMARY KEY,

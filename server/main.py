@@ -996,7 +996,10 @@ def recheck_corrupt_runs(
 
     affected = store.find_corrupt_pricing_runs(min_return_pct=min_return_pct)
     if run_ids:
-        wanted = {int(x.strip()) for x in run_ids.split(",") if x.strip()}
+        try:
+            wanted = {int(x.strip()) for x in run_ids.split(",") if x.strip()}
+        except ValueError:
+            raise HTTPException(status_code=400, detail="run_ids must be a comma-separated list of integers")
         affected = [r for r in affected if r["run_id"] in wanted]
     total_affected = len(affected)
     if limit and limit > 0:
@@ -1042,7 +1045,7 @@ def recheck_corrupt_runs(
         try:
             cfg_dict = json.loads(raw_cfg) if isinstance(raw_cfg, str) else raw_cfg
             cfg = _prepare_backtest_config(BacktestConfig(**cfg_dict))
-            _, closed_trades, metrics = execute_backtest_with_metrics(cfg)
+            daily_records, closed_trades, metrics = execute_backtest_with_metrics(cfg)
             run_metrics = {
                 **metrics,
                 "start_date": metrics.get("start_date") or str(cfg.start_date),
@@ -1051,6 +1054,11 @@ def recheck_corrupt_runs(
                 "win_rate": metrics.get("win_rate", (metrics.get("win_rate_pct", 0.0) / 100.0) if "win_rate_pct" in metrics else 0.0),
             }
             store.update_run_result(run_id=run_id, metrics=run_metrics, closed_trades=closed_trades)
+            if daily_records:
+                try:
+                    cache_run_regime_from_backtest(store, run_id, daily_records, metrics.get("benchmark"))
+                except Exception as cache_err:
+                    logger.debug(f"Could not refresh regime cache for recalculated run {run_id}: {cache_err}")
             recalculated.append({
                 "run_id": run_id,
                 "old_cagr": r["cagr"],

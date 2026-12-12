@@ -51,8 +51,7 @@ def add_standard_indicators(df: pl.DataFrame) -> pl.DataFrame:
             col = f"atr_{p}"
             if col not in df.columns:
                 atr_col = (
-                    tr_expr.rolling_mean(window_size=p)
-                    .backward_fill()
+                    tr_expr.rolling_mean(window_size=p, min_samples=1)
                     .forward_fill()
                     .fill_null(1.0)
                 )
@@ -141,11 +140,11 @@ class SignalEngine:
                 df_vix = df_vix.select([
                     pl.col("quote_date"),
                     pl.col(vix_col).cast(pl.Float64).alias("vix")
-                ])
+                ]).unique(subset=["quote_date"], keep="last").sort("quote_date")
                 if "vix" in df.columns:
                     df = df.drop("vix")
                 df = df.join(df_vix, on="quote_date", how="left")
-                df = df.with_columns(pl.col("vix").forward_fill().backward_fill())
+                df = df.with_columns(pl.col("vix").forward_fill())
                 logger.info("Successfully merged VIX data into index history.")
             else:
                 logger.warning("VIX data found but no close/vix column identified.")
@@ -198,11 +197,11 @@ class SignalEngine:
                 df_vix3m = df_vix3m.select([
                     pl.col("quote_date"),
                     pl.col(vix3m_col).cast(pl.Float64).alias("vix3m")
-                ])
+                ]).unique(subset=["quote_date"], keep="last").sort("quote_date")
                 if "vix3m" in df.columns:
                     df = df.drop("vix3m")
                 df = df.join(df_vix3m, on="quote_date", how="left")
-                df = df.with_columns(pl.col("vix3m").forward_fill().backward_fill())
+                df = df.with_columns(pl.col("vix3m").forward_fill())
                 logger.info("Successfully merged VIX3M data into index history.")
             else:
                 logger.warning("VIX3M data found but no close/vix3m column identified.")
@@ -281,6 +280,9 @@ class SignalEngine:
         if rename_cols:
             df = df.rename(rename_cols)
 
+        # Sort chronologically BEFORE merging & forward-filling external series to prevent lookahead bias
+        df = df.sort("quote_date")
+
         df = self._merge_vix_data(df)
         df = self._merge_vix3m_data(df)
 
@@ -328,11 +330,11 @@ class SignalEngine:
                     df_rfr = df_rfr.select([
                         pl.col("quote_date"),
                         pl.col(rfr_col).cast(pl.Float64).alias("rfr")
-                    ])
+                    ]).unique(subset=["quote_date"], keep="last").sort("quote_date")
                     # Join with main index df
                     df = df.join(df_rfr, on="quote_date", how="left")
-                    # Forward-fill / backward-fill RFR to avoid gaps, defaulting to 0.0 if entirely empty
-                    df = df.with_columns(pl.col("rfr").forward_fill().backward_fill().fill_null(0.0))
+                    # Forward-fill RFR only (no backward_fill lookahead), defaulting early missing values to 0.0
+                    df = df.with_columns(pl.col("rfr").forward_fill().fill_null(0.0))
                     logger.info("Successfully merged RFR data into index history.")
                 else:
                     logger.warning("RFR data found but no close/rfr column identified.")
@@ -459,12 +461,11 @@ class SignalEngine:
             if f"ema_{p}" not in df.columns:
                 with_cols.append(pl.col("underlying_last").ewm_mean(span=p, adjust=False).alias(f"ema_{p}"))
             
-        # ATRs (only compute missing periods)
+        # ATRs (only compute missing periods; min_samples=1 avoids lookahead backward_fill)
         if tr_expr is not None and needed_atrs:
             for p in needed_atrs:
                 atr_col = (
-                    tr_expr.rolling_mean(window_size=p)
-                    .backward_fill()
+                    tr_expr.rolling_mean(window_size=p, min_samples=1)
                     .forward_fill()
                     .fill_null(1.0)
                 )
@@ -495,7 +496,16 @@ class SignalEngine:
         if "vix" in df.columns:
             vix_min = pl.col("vix").rolling_min(window_size=252)
             vix_max = pl.col("vix").rolling_max(window_size=252)
-            vix_rank_expr = pl.when(vix_max > vix_min).then((pl.col("vix") - vix_min) / (vix_max - vix_min)).otherwise(0.0).alias("vix_rank")
+            vix_rank_expr = (
+                pl.when(vix_min.is_not_null() & vix_max.is_not_null())
+                .then(
+                    pl.when(vix_max > vix_min)
+                    .then((pl.col("vix") - vix_min) / (vix_max - vix_min))
+                    .otherwise(0.0)
+                )
+                .otherwise(None)
+                .alias("vix_rank")
+            )
             with_cols.append(vix_rank_expr)
             
             # VIX SMAs
@@ -585,12 +595,37 @@ class SignalEngine:
 
         # 4. Custom Entry Rules
         from backtester.rule_parser import parse_and_rewrite_rule
+
+        def _pl_abs(x):
+            return x.abs() if isinstance(x, pl.Expr) else abs(x)
+
+        def _pl_round(x, ndigits=0):
+            return x.round(int(ndigits)) if isinstance(x, pl.Expr) else round(x, int(ndigits))
+
+        def _pl_min(*args):
+            if any(isinstance(a, pl.Expr) for a in args):
+                return pl.min_horizontal(*[a if isinstance(a, pl.Expr) else pl.lit(a) for a in args])
+            return min(*args)
+
+        def _pl_max(*args):
+            if any(isinstance(a, pl.Expr) for a in args):
+                return pl.max_horizontal(*[a if isinstance(a, pl.Expr) else pl.lit(a) for a in args])
+            return max(*args)
+
+        pl_eval_env = {
+            "__builtins__": {},
+            "pl": pl,
+            "abs": _pl_abs,
+            "round": _pl_round,
+            "min": _pl_min,
+            "max": _pl_max,
+        }
         for rule in self.filters.custom_entry_rules:
             if not rule.strip():
                 continue
             try:
                 pl_expr_str, _, _ = parse_and_rewrite_rule(rule)
-                expr = eval(pl_expr_str, {"__builtins__": {}, "pl": pl})
+                expr = eval(pl_expr_str, pl_eval_env)
                 if isinstance(expr, tuple):
                     raise ValueError(f"Rule evaluated to a tuple: {expr}. Ensure you did not use a comma (,) instead of a period (.) for a decimal number.")
                 exprs.append(expr)

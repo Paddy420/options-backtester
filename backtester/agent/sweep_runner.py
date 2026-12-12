@@ -724,16 +724,20 @@ def run_autonomous_sweep(
         fast_rejected_zero_trades = eval_res["fast_rejected_zero_trades"]
 
         effective_policy_code = active_cfg_dict.get("policy_code")
-        run_id = exp_store.save_run_result(
-            hypothesis_id=hypo_id,
-            config_dict=active_cfg_dict,
-            policy_code=effective_policy_code,
-            metrics=metrics,
-            closed_trades=closed_trades,
-            shock_results=shock_results,
-            config_hash=cfg_hash,
-            mutations=synthesis.config_overrides,
-        )
+        if skipped_backtest and deduplicated_from_run_id is not None:
+            # Reuse the existing persisted run_id instead of inserting an empty duplicate row with closed_trades=[]
+            run_id = int(deduplicated_from_run_id)
+        else:
+            run_id = exp_store.save_run_result(
+                hypothesis_id=hypo_id,
+                config_dict=active_cfg_dict,
+                policy_code=effective_policy_code,
+                metrics=metrics,
+                closed_trades=closed_trades,
+                shock_results=shock_results,
+                config_hash=cfg_hash,
+                mutations=synthesis.config_overrides,
+            )
         if not skipped_backtest and "error" not in metrics:
             if daily_records:
                 try:
