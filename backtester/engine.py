@@ -1377,33 +1377,39 @@ class BacktestEngine:
         Long/Short Butterflies, Calendars/Diagonals, Short Strangles, and Naked legs) and
         stop-loss-adjusted notional risk for UNDERLYING units.
         """
-        if any(d["cfg"].option_type == "UNDERLYING" for d in selected_legs_data):
-            total_risk = 0.0
-            sl = sub.cfg.exit_rules.stop_loss_pct
-            for d in selected_legs_data:
-                ratio = max(1, int(d["cfg"].contracts))
-                total_risk += ((spot_price * sl) if (sl is not None and sl > 0) else spot_price) * ratio
-            return total_risk
+        underlying_risk = 0.0
+        option_unit_legs: List[Leg] = []
+        sl = sub.cfg.exit_rules.stop_loss_pct
+        for d in selected_legs_data:
+            ratio = max(1, int(d["cfg"].contracts))
+            if d["cfg"].option_type == "UNDERLYING":
+                underlying_risk += ((spot_price * sl) if (sl is not None and sl > 0) else spot_price) * ratio
+            else:
+                option_unit_legs.append(
+                    Leg(
+                        action=d["cfg"].action,
+                        option_type=d["cfg"].option_type,
+                        strike=d["row"]["strike"],
+                        expire_date=d["row"]["expire_date"],
+                        entry_price=d["mid"],
+                        contracts=ratio,
+                    )
+                )
 
-        unit_legs = [
-            Leg(
-                action=d["cfg"].action,
-                option_type=d["cfg"].option_type,
-                strike=d["row"]["strike"],
-                expire_date=d["row"]["expire_date"],
-                entry_price=d["mid"],
-                contracts=max(1, int(d["cfg"].contracts)),
-            )
-            for d in selected_legs_data
-        ]
-        margin_req = calculate_legs_margin(unit_legs, self.config.margin_mode, spot_price)
+        if not option_unit_legs:
+            return underlying_risk
+
+        margin_req = calculate_legs_margin(option_unit_legs, self.config.margin_mode, spot_price)
         # Preserve minimum $5 floor (0.05 pts) for zero-cost / credit butterflies to avoid division-by-zero
         if margin_req <= 0.0:
-            bfly_risk_pts = self._get_defined_butterfly_risk_points(selected_legs_data)
+            bfly_risk_pts = self._get_defined_butterfly_risk_points(
+                [d for d in selected_legs_data if d["cfg"].option_type != "UNDERLYING"]
+            )
             if bfly_risk_pts is not None:
-                return bfly_risk_pts * 100.0
-            return 5.0
-        return margin_req
+                margin_req = bfly_risk_pts * 100.0
+            else:
+                margin_req = 5.0
+        return underlying_risk + margin_req
 
     def _select_legs_for_entry(
         self,
@@ -1757,11 +1763,22 @@ class BacktestEngine:
                     anchor_orig_delta = leg_cfg.target_delta
                     break
             
+            orig_dtes = [
+                int(l.target_dte)
+                for l in sub_legs
+                if l.option_type != "UNDERLYING" and l.target_dte is not None
+            ]
+            has_multi_dte = len(set(orig_dtes)) > 1
+            dte_shift = (int(rule.target_dte) - min(orig_dtes)) if (rule.target_dte is not None and has_multi_dte) else None
+
             is_first_delta_leg = True
             for leg_cfg in sub_legs:
                 new_kwargs = leg_cfg.model_dump()
-                if rule.target_dte is not None:
-                    new_kwargs["target_dte"] = rule.target_dte
+                if rule.target_dte is not None and leg_cfg.option_type != "UNDERLYING":
+                    if dte_shift is not None and leg_cfg.target_dte is not None:
+                        new_kwargs["target_dte"] = max(1, int(leg_cfg.target_dte) + dte_shift)
+                    else:
+                        new_kwargs["target_dte"] = rule.target_dte
                 if rule.target_delta is not None and leg_cfg.target_delta is not None:
                     if is_first_delta_leg:
                         new_kwargs["target_delta"] = rule.target_delta
