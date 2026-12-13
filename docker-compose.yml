@@ -11,10 +11,10 @@ services:
       - THETADATA_EMAIL=${THETADATA_EMAIL:-}
       - THETADATA_PASSWORD=${THETADATA_PASSWORD:-}
     volumes:
-      - mvp3_historical_data:/app/historical_data
-      - mvp3_data:/app/data
+      - options_backtester_historical_data:/app/historical_data
+      - options_backtester_data:/app/data
     restart: unless-stopped
 
 volumes:
-  mvp3_historical_data:
-  mvp3_data:
+  options_backtester_historical_data:
+  options_backtester_data:
