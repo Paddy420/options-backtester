@@ -11,8 +11,8 @@ BASIC_AUTH_USER = os.getenv("BASIC_AUTH_USER", os.getenv("BASIC_AUTH_USERNAME", 
 BASIC_AUTH_PASSWORD = os.getenv("BASIC_AUTH_PASSWORD", os.getenv("APP_PASSWORD", "options2026"))
 BASIC_AUTH_ENABLED = os.getenv("BASIC_AUTH_ENABLED", "true").strip().lower() not in ("0", "false", "no", "disabled")
 
-COOKIE_SECRET = os.getenv("AUTH_SECRET", f"{BASIC_AUTH_USER}:{BASIC_AUTH_PASSWORD}:options_mvp3_salt")
-COOKIE_NAME = "mvp3_auth"
+COOKIE_SECRET = os.getenv("AUTH_SECRET", f"{BASIC_AUTH_USER}:{BASIC_AUTH_PASSWORD}:options_backtester_salt")
+COOKIE_NAME = "options_backtester_auth"
 
 
 def get_auth_token() -> str:
@@ -69,7 +69,7 @@ class BasicAuthASGIMiddleware:
       - OPTIONS requests (CORS preflights)
     Authenticates via:
       1. HTTP Basic Authorization header (standard browser modal dialog)
-      2. Session Cookie (`mvp3_auth`)
+      2. Session Cookie (`options_backtester_auth`)
     """
     def __init__(self, app):
         self.app = app

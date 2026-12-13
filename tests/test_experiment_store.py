@@ -339,7 +339,7 @@ class TestExperimentStoreAndStress(unittest.TestCase):
         cfg2 = {
             "entry_filters": {"weekdays": [4, 0, 2]},
             "legs": [{"action": "SELL", "option_type": "P", "target_dte": 30, "target_delta": 0.2}],
-            "options_dir": "/workspace/mvp3/historical_data/SPX",  # different path
+            "options_dir": "/workspace/options-backtester/historical_data/SPX",  # different path
             "symbol": "SPX",
             "initial_capital": 100000.0,
             "end_date": "2023-12-31",
