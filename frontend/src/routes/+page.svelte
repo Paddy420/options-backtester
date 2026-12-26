@@ -46,7 +46,7 @@
 		Copy,
 		Clock,
 		Filter
-	} from 'lucide-svelte';
+	} from '@lucide/svelte';
 
 	// Navigation Tabs
 	let activeTab = $state<'studio' | 'lab' | 'experiments' | 'knowledge' | 'data'>('studio');
@@ -3449,19 +3449,55 @@
 		}
 	}
 
+	const KB_DOMAIN_LABELS: Record<string, string> = {
+		'00_strategy_general': 'Allgemein',
+		'01_setup_and_legs': 'Setup & Legs',
+		'02_entry_and_filters': 'Entry & Filter',
+		'03_exit_and_rolling': 'Exit & Rolling',
+		'04_sizing_and_risk': 'Sizing & Risiko',
+		'05_regime_and_stress': 'Regime & Stress',
+		'06_custom_policy': 'Custom Policy',
+		'07_multi_factor': 'Multi-Faktor'
+	};
+
+	function formatDomainLabel(slug?: string | null): string {
+		if (!slug) return '';
+		if (KB_DOMAIN_LABELS[slug]) return KB_DOMAIN_LABELS[slug];
+		return slug.replace(/^\d+_/, '').replace(/_/g, ' ');
+	}
+
+	function formatDateOnly(val?: string | null): string {
+		if (!val) return '';
+		return String(val).split(/[ T]/)[0];
+	}
+
 	function getCoreParamPills(exp: any): { label: string; cls: string; tip?: string }[] {
 		const cfg = exp.config || {};
 		const pills: { label: string; cls: string; tip?: string }[] = [];
 
 		if (Array.isArray(cfg.sub_strategies) && cfg.sub_strategies.length > 1) {
-			for (const s of cfg.sub_strategies) {
-				const allocPct = Math.round(Number(s.allocation_pct ?? 0.5) * 100);
-				const actTxt = Array.isArray(s.activation_rules) && s.activation_rules.length > 0 ? ` [${s.activation_rules.join(', ')}]` : '';
-				pills.push({
-					label: `🧩 ${s.name || s.id} (${allocPct}%)${actTxt}`,
-					cls: 'bg-purple-500/15 text-purple-300 border-purple-500/30'
-				});
-			}
+			const subs = cfg.sub_strategies;
+			const fullTip = subs
+				.map((s: any) => {
+					const allocPct = Math.round(Number(s.allocation_pct ?? 0.5) * 100);
+					const actTxt = Array.isArray(s.activation_rules) && s.activation_rules.length > 0 ? ` [${s.activation_rules.join(', ')}]` : '';
+					return `${s.name || s.id} (${allocPct}%)${actTxt}`;
+				})
+				.join(' | ');
+			const preview = subs
+				.slice(0, 2)
+				.map((s: any) => {
+					const rawName = String(s.name || s.id || '').trim();
+					const shortName = rawName.length > 22 ? `${rawName.slice(0, 21)}…` : rawName;
+					return shortName;
+				})
+				.join(' + ');
+			const rest = subs.length > 2 ? ` +${subs.length - 2}` : '';
+			pills.push({
+				label: `${subs.length} Sub-Strategien: ${preview}${rest}`,
+				cls: 'bg-purple-500/15 text-purple-300 border-purple-500/30',
+				tip: fullTip
+			});
 		}
 
 		// 1. Legs / Structure (DTE & Delta / Wings)
@@ -3965,7 +4001,7 @@
 									<h2 class="text-xs font-semibold uppercase tracking-wider text-white">
 										Strategy Co-Pilot
 									</h2>
-									<p class="text-[10px] text-slate-400">Gemini 3.8 Flash &bull; Bidirektional synchronisiert</p>
+									<p class="text-[10px] text-slate-400">{healthStatus?.model || 'Gemini Co-Pilot'} &bull; Bidirektional synchronisiert</p>
 								</div>
 							</div>
 							<div class="flex items-center gap-1">
@@ -4151,7 +4187,7 @@
 											applyPreset(val as PresetKey);
 										}
 									}}
-									class="flex-1 sm:flex-initial min-w-0 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 sm:py-1.5 text-xs font-medium text-white focus:border-sky-500 focus:outline-none"
+									class="flex-1 sm:flex-initial min-w-[180px] rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 sm:py-1.5 text-xs font-medium text-white focus:border-sky-500 focus:outline-none"
 								>
 									<optgroup label="Standard-Presets">
 										<option value="BULL_PUT_SPREAD">Bull Put Spread (Credit)</option>
@@ -4233,7 +4269,7 @@
 							<button
 								onclick={runActiveBacktest}
 								disabled={isRunningBacktest || isRunningStressTest}
-								class="flex-1 sm:flex-initial flex items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-bold text-white shadow-md hover:bg-emerald-500 active:scale-95 disabled:opacity-50 transition"
+								class="hidden lg:flex items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-bold text-white shadow-md hover:bg-emerald-500 active:scale-95 disabled:opacity-50 transition whitespace-nowrap"
 							>
 								{#if isRunningBacktest}
 									<RefreshCw class="h-4 w-4 animate-spin" />
@@ -4332,7 +4368,7 @@
 									class="flex items-center gap-1 rounded-lg bg-purple-600/30 border border-purple-500/40 px-2.5 py-1 text-[11px] font-semibold text-purple-200 hover:bg-purple-600 hover:text-white transition"
 								>
 									<Plus class="h-3.5 w-3.5" />
-									<span>+ Sub-Strategie</span>
+									<span>Sub-Strategie</span>
 								</button>
 								<select
 									bind:value={addSubStrategySelectValue}
@@ -9111,23 +9147,6 @@
 					</table>
 				</div>
 
-				<!-- Mobile Floating Chat Button -->
-				{#if !isLeaderboardChatOpen}
-					<button
-						type="button"
-						onclick={() => (isLeaderboardChatOpen = true)}
-						class="md:hidden fixed bottom-4 right-4 z-30 flex items-center gap-2 rounded-full bg-sky-600 px-4 py-3 text-xs font-bold text-white shadow-2xl border border-sky-400/40 active:scale-95 transition"
-					>
-						<Bot class="h-4 w-4" />
-						<span>Chat</span>
-						{#if selectedCompareRuns.length >= 2}
-							<span class="rounded-full bg-emerald-500 px-1.5 py-0.5 text-[10px] font-bold text-slate-950 leading-none">
-								{selectedCompareRuns.length}
-							</span>
-						{/if}
-					</button>
-				{/if}
-
 				<!-- Responsive Leaderboard Chat Drawer (Desktop Side Drawer / Mobile Full Sheet) -->
 				{#if isLeaderboardChatOpen}
 					<div class="fixed inset-0 md:inset-auto md:top-16 md:right-4 md:bottom-4 z-50 md:w-[420px] flex flex-col bg-slate-950 md:rounded-2xl border-0 md:border border-slate-700/90 shadow-2xl overflow-hidden">
@@ -9285,7 +9304,7 @@
 							bind:value={kbSearchQuery}
 							oninput={loadKnowledgeBase}
 							placeholder="Suche in Hxxx / Ixxx / Blindspots..."
-							class="flex-1 min-w-0 md:flex-initial rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 sm:py-1.5 text-xs text-white placeholder-slate-500 focus:border-sky-500 focus:outline-none md:w-56"
+							class="w-full sm:w-auto sm:flex-1 md:flex-initial rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 sm:py-1.5 text-xs text-white placeholder-slate-500 focus:border-sky-500 focus:outline-none md:w-56"
 						/>
 						<button
 							type="button"
@@ -9367,10 +9386,11 @@
 					{#each kbDomains as dom}
 						<button
 							type="button"
+							title={dom.slug}
 							onclick={() => { kbSelectedDomain = dom.slug; loadKnowledgeBase(); }}
-							class="rounded-lg px-2.5 py-1.5 sm:py-1 text-[11px] font-mono transition {kbSelectedDomain === dom.slug ? 'bg-sky-600 text-white font-bold' : 'text-slate-400 hover:text-white hover:bg-slate-800'}"
+							class="rounded-lg px-2.5 py-1.5 sm:py-1 text-[11px] font-medium transition {kbSelectedDomain === dom.slug ? 'bg-sky-600 text-white font-semibold' : 'text-slate-400 hover:text-white hover:bg-slate-800'}"
 						>
-							{dom.slug}
+							{formatDomainLabel(dom.slug)}
 						</button>
 					{/each}
 				</div>
@@ -9419,14 +9439,14 @@
 
 								<div class="text-xs font-bold text-white mb-1">{item.title}</div>
 
-								<div class="flex flex-wrap items-center gap-1.5 text-[10px] font-mono text-slate-400 mb-2">
-									<span class="rounded bg-slate-950 px-1.5 py-0.5 border border-slate-800 text-slate-300">
-										{item.primary_domain}
+								<div class="flex flex-wrap items-center gap-1.5 text-[10px] text-slate-400 mb-2">
+									<span title={item.primary_domain} class="rounded bg-slate-950 px-1.5 py-0.5 border border-slate-800 text-slate-300 font-medium">
+										{formatDomainLabel(item.primary_domain)}
 									</span>
 									{#if item.secondary_domains?.length}
 										{#each item.secondary_domains as sd}
-											<span class="rounded bg-slate-950/60 px-1.5 py-0.5 border border-slate-800/60 text-slate-400">
-												+{sd}
+											<span title={sd} class="rounded bg-slate-950/60 px-1.5 py-0.5 border border-slate-800/60 text-slate-400">
+												+{formatDomainLabel(sd)}
 											</span>
 										{/each}
 									{/if}
@@ -9434,8 +9454,8 @@
 
 								{#if item.category === 'hypotheses'}
 									<div class="flex items-center gap-3 text-[11px] text-slate-300">
-										<span class="text-emerald-400 font-semibold">Supporting Runs: {item.supporting_runs?.length || 0}</span>
-										<span class="text-rose-400 font-semibold">Contradicting Runs: {item.contradicting_runs?.length || 0}</span>
+										<span class="text-emerald-400 font-semibold">Gestützt: {item.supporting_runs?.length || 0}</span>
+										<span class="text-rose-400 font-semibold">Widerlegt: {item.contradicting_runs?.length || 0}</span>
 									</div>
 									{#if item.failure_reason}
 										<div class="mt-1.5 rounded bg-rose-950/50 border border-rose-800/60 p-2 text-[11px] text-rose-200">
@@ -9996,7 +10016,7 @@
 							<span class="text-[11px] font-medium text-slate-400 uppercase tracking-wider">Historien-Spanne</span>
 							<p class="text-sm font-semibold text-white mt-1">
 								{#if dataStatus?.date_range?.start}
-									{dataStatus.date_range.start} &rarr; {dataStatus.date_range.end}
+									{formatDateOnly(dataStatus.date_range.start)} &rarr; {formatDateOnly(dataStatus.date_range.end)}
 								{:else}
 									<span class="text-slate-400">Keine Daten vorhanden</span>
 								{/if}

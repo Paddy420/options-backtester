@@ -57,7 +57,7 @@ async def lifespan(app: FastAPI):
                 needs_sync = True
         if needs_sync:
             logger.info("Startup: SPX index history missing or lacks OHLC. Downloading from Yahoo Finance...")
-            data_service.download_index_from_yahoo("SPX", start_date="2010-01-01")
+            await asyncio.to_thread(data_service.download_index_from_yahoo, "SPX", start_date="2010-01-01")
     except Exception as e:
         logger.warning(f"Startup index sync check failed: {e}")
     yield
@@ -71,10 +71,12 @@ app = FastAPI(
 )
 
 app.add_middleware(BasicAuthASGIMiddleware)
+_cors_origins_env = os.getenv("CORS_ALLOWED_ORIGINS", "*").strip()
+_cors_origins = [o.strip() for o in _cors_origins_env.split(",") if o.strip()] or ["*"]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=_cors_origins,
+    allow_credentials=("*" not in _cors_origins),
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -1149,7 +1151,8 @@ async def upload_parquet_files(
                 tmp_path = tmp.name
 
             try:
-                res = data_service.process_and_merge_parquet(
+                res = await asyncio.to_thread(
+                    data_service.process_and_merge_parquet,
                     file_source=tmp_path,
                     original_filename=filename,
                     symbol=symbol,
