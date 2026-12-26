@@ -125,13 +125,18 @@ class BasicAuthASGIMiddleware:
                 return
 
             # If user is authenticated, attach session cookie if not already set
+            is_https = (
+                scope.get("scheme") == "https"
+                or headers.get("x-forwarded-proto", "").split(",")[0].strip().lower() == "https"
+            )
             async def send_wrapper(message):
                 if message["type"] == "http.response.start":
                     res_headers = list(message.get("headers", []))
                     has_cookie = any(h[0].lower() == b"set-cookie" and COOKIE_NAME.encode() in h[1] for h in res_headers)
                     if not has_cookie:
                         token = get_auth_token()
-                        cookie_hdr = f"{COOKIE_NAME}={token}; Path=/; SameSite=Lax; HttpOnly"
+                        secure_attr = "; Secure" if is_https else ""
+                        cookie_hdr = f"{COOKIE_NAME}={token}; Path=/; SameSite=Lax; HttpOnly{secure_attr}"
                         res_headers.append((b"set-cookie", cookie_hdr.encode("latin-1")))
                     message["headers"] = res_headers
                 await send(message)
