@@ -90,3 +90,15 @@ export function formatCreatedAt(val?: string | null): string {
 	if (Number.isNaN(dt.getTime())) return val;
 	return dt.toLocaleString('de-DE', { dateStyle: 'short', timeStyle: 'short' });
 }
+
+export function inferSymbolFromConfig(cfg: any): string | null {
+	if (!cfg || typeof cfg !== 'object') return null;
+	if (typeof cfg.symbol === 'string' && cfg.symbol.trim()) {
+		return cfg.symbol.trim().toUpperCase();
+	}
+	if (typeof cfg.options_dir === 'string' && cfg.options_dir.trim()) {
+		const parts = cfg.options_dir.replace(/\\/g, '/').split('/').filter((p: string) => p && p !== 'parquet');
+		if (parts.length > 0) return parts[parts.length - 1].toUpperCase();
+	}
+	return null;
+}
