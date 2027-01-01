@@ -64,6 +64,13 @@ async def lifespan(app: FastAPI):
             await asyncio.to_thread(data_service.download_index_from_yahoo, "SPX", start_date="2010-01-01")
     except Exception as e:
         logger.warning(f"Startup index sync check failed: {e}")
+    try:
+        rfr_path = os.path.join(data_service.base_data_dir, "RFR", "rfr_index_history.parquet")
+        if not os.path.exists(rfr_path):
+            logger.info("Startup: RFR (^IRX) interest rate history missing. Downloading from Yahoo Finance...")
+            await asyncio.to_thread(data_service.download_index_from_yahoo, "RFR", start_date="2010-01-01")
+    except Exception as e:
+        logger.warning(f"Startup RFR sync check failed: {e}")
     yield
 
 
