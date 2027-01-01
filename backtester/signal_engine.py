@@ -331,6 +331,12 @@ class SignalEngine:
                         pl.col("quote_date"),
                         pl.col(rfr_col).cast(pl.Float64).alias("rfr")
                     ]).unique(subset=["quote_date"], keep="last").sort("quote_date")
+                    # Defensive normalization: if RFR values are in percentage points (e.g. ^IRX 4.31), convert to decimal
+                    max_rfr = df_rfr["rfr"].max()
+                    if max_rfr is not None and max_rfr > 0.5:
+                        logger.warning(f"RFR dataset appears to be in percentage points (max={max_rfr:.2f}); dividing by 100.0.")
+                        df_rfr = df_rfr.with_columns((pl.col("rfr") / 100.0).alias("rfr"))
+                    df_rfr = df_rfr.with_columns(pl.col("rfr").clip(lower_bound=0.0).alias("rfr"))
                     # Join with main index df
                     df = df.join(df_rfr, on="quote_date", how="left")
                     # Forward-fill RFR only (no backward_fill lookahead), defaulting early missing values to 0.0

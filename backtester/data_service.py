@@ -744,6 +744,12 @@ class DataService:
                 open_val = float(o) if o is not None else close_val
                 high_val = float(h) if h is not None else max(open_val, close_val)
                 low_val = float(l) if l is not None else min(open_val, close_val)
+                if sym == "RFR":
+                    # Yahoo ^IRX is quoted in percentage points (e.g. 4.31 = 4.31% p.a.); store as decimal annualized rate
+                    close_val = max(0.0, close_val / 100.0)
+                    open_val = max(0.0, open_val / 100.0)
+                    high_val = max(0.0, high_val / 100.0)
+                    low_val = max(0.0, low_val / 100.0)
                 vol_val = int(v) if v is not None else 0
                 dt_val = datetime.fromtimestamp(ts, tz=timezone.utc).date()
                 records.append({
@@ -760,7 +766,7 @@ class DataService:
 
         df = pl.DataFrame(records).unique(subset=["quote_date"]).sort("quote_date")
 
-        from backtester.signal_engine import add_standard_indicators
+        from backtester.signal_engine import SignalEngine, add_standard_indicators
         df = add_standard_indicators(df)
 
         symbol_dir = os.path.join(self.base_data_dir, sym)
@@ -770,6 +776,7 @@ class DataService:
 
         df.write_parquet(parquet_path, compression="snappy")
         df.write_csv(csv_path)
+        SignalEngine._GLOBAL_INDEX_CACHE.clear()
 
         logger.info(f"Successfully downloaded {df.height} OHLCV trading days for {sym} to {parquet_path}")
 
